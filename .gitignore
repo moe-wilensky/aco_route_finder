@@ -1,0 +1,15 @@
+.claude
+.venv
+__pycache__/
+*.pyc
+.env
+.DS_Store
+_archive/
+data/
+output_optimized/
+output_production/
+backup/
+*.md
+test_output.txt
+test_output2.txt
+repomix-output.json
