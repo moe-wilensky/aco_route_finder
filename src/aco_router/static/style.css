@@ -303,6 +303,12 @@ summary {
   color: #52675e
 }
 
+.route .coarse-only {
+  font-size: .8rem;
+  line-height: 1.4;
+  margin: .4rem 0
+}
+
 .route .proof {
   font-size: .8rem;
   line-height: 1.4

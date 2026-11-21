@@ -9,7 +9,7 @@ import psutil
 from scipy.ndimage import distance_transform_edt
 from rasterio.features import rasterize
 from rasterio.transform import Affine
-from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, cache_key, polygon_mask, _png
+from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
 from .search import SearchResult, search, heading_index, decimate, primitive_keys
 from .settings import AUTO, PROFILES, Constraints, harder_profile
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
@@ -503,6 +503,13 @@ REFINE_SEED_SHARE = .3
 REFINE_SEED_WEIGHT = 3
 # Search outcomes after which a wider corridor cannot help.
 REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
+# Status of a piece left at the coarse spacing although the fine data show its coarse line breaking a limit.
+KEPT_BREAKS = "kept coarse (breaks limit on finer data)"
+
+
+def rejects(piece):
+    """True when the finer data reject a piece record: its coarse line breaks a limit there, or no fine route exists."""
+    return piece.get("status") in (KEPT_BREAKS,"infeasible","corridor_exhausted")
 
 
 def route_vertices(terrain, segments, limits, start_state=(0, 0)):
@@ -703,7 +710,10 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             remaining_length = max(remaining_length-(along[v]-along[u]),1e-9)
             outcome = _search_piece(u,v,points,headings,states,line,line_along,along,last,fine_terrain,meta_f,offset,settings,limits,weights,
                                     accepted,new,cursor,compose,segments,metadata,budget,cancelled,progress,live_for,info,fine_res,fine_h)
-            record["pieces"].append({k:v_ for k,v_ in outcome.items() if k!="piece"})
+            piece_record = {k:v_ for k,v_ in outcome.items() if k!="piece"}
+            if outcome["status"]!="refined" and outcome.get("coarse_line_on_fine_data") not in ("valid",None):
+                piece_record.update(search_status=outcome["status"],status=KEPT_BREAKS)
+            record["pieces"].append(piece_record)
             if outcome.get("piece") is None:
                 continue
             outcome["piece"].seam_slope_diff_pct = max(checks[u][1],checks[v][1])
@@ -717,8 +727,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             cursor = new[-1][2]
             checkpoint(compose(accepted,cursor))
         else:
-            record["status"] = ("infeasible on finer data" if any(o.get("status") in ("infeasible","corridor_exhausted") for o in failed)
-                                else "kept coarse")
+            record["status"] = "infeasible on finer data" if any(map(rejects,failed)) else "kept coarse"
         if failed:
             reasons = sorted({o.get("reason") or o.get("status") for o in failed})
             record["reason"] = "; ".join(reasons)
@@ -1035,6 +1044,15 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
             warnings_.append("The refined route failed the export check; the coarse route is reported instead.")
         route.update(optimal=found.optimal and route["validated"] and not refined,status=found.status,
                      corridor_id=entry["corridor"]["id"] if entry.get("corridor") else None,search=corridor_record)
+        if refine_requested and route["validated"] and not cancelled():
+            check = fine_check(route,terrain,metadata,route_settings,cancelled)
+            if check:
+                route["fine_check"] = check
+                if not check["passed"]:
+                    # Breaks a limit on the finest data: never optimal; a plain "valid" becomes exportable-but-unverified.
+                    route["optimal"] = False
+                    if route["status"]=="valid":
+                        route["status"] = "valid_coarse_only"
         if refined:
             corridor_record["coarse_optimal"] = found.optimal
             note = sampling_note(route)
@@ -1081,6 +1099,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         for route in keep[1:]:
             route.pop("search",None)
         result["warnings"] += best.pop("warnings")
+        for route in keep:
+            result["warnings"] += fine_check_warnings(route)
         if best.pop("sampling_note",None):
             result["warnings"] = [sampling_note(best) if w==sampling_warning else w for w in result["warnings"]]
         if best.get("escalated_from"):
@@ -1252,7 +1272,7 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
                         cancelled, progress, stage, local_stage, live_for, coarse_live, publish, solve=None):
     """Refine the coarse route; if finer data reject a stretch, re-solve pass 1 around it and refine again.
 
-    Each re-solve blocks the coarse cells under the rejected stretches (search only) and gets a
+    Each re-solve blocks the coarse cells under the rejected pieces (search only) and gets a
     fresh time_limit_s; refinement shares one time_limit_s across all attempts. The attempt with
     the fewest rejected stretches (then the lowest cost) wins. solve (corridor, h_field) keeps the
     re-solves inside the route's corridor. Returns (pieces, refined).
@@ -1270,7 +1290,9 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         progress({"phase":"refining stretches on finer data"+(f" (re-solve {attempt})" if attempt else "")})
         pieces,records,warnings_ = refine_route(coarse,route_settings,segments,layers,refine_deadline,cancelled,progress,stage,live_for,checkpoint,
                                                 h_field=solve.get("h_field"))
-        rejected = [r for r in records if r["status"]=="infeasible on finer data"]
+        # Stretches the finer data reject, wholly or in some pieces.
+        rejected = [r for r in records if r["status"]=="infeasible on finer data" or
+                    (r["status"]=="partly refined" and any(map(rejects,r.get("pieces",[]))))]
         route = describe_route(pieces,route_settings,metadata)
         score = (len(rejected),not route["validated"],route["cost"])
         attempts.append({"attempt":attempt,"stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
@@ -1286,8 +1308,8 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
             keep |= np.hypot((rr-r0)*terrain.dy,(cc-c0)*terrain.dx) <= 2*terrain.dx
         line = np.concatenate([s.points for s in segments])
         along = np.r_[0,np.cumsum(np.linalg.norm(np.diff(line,axis=0),axis=1))]
-        for r in rejected:
-            inner = line[(along > r["from_m"]+2*terrain.dx) & (along < r["to_m"]-2*terrain.dx)]
+        for piece in (p for r in rejected for p in r["pieces"] if rejects(p)):
+            inner = line[(along > piece["from_m"]+2*terrain.dx) & (along < piece["to_m"]-2*terrain.dx)]
             for p in inner:
                 blocked[terrain.cell(p)] = True
         restricted = restricted.with_blocked(blocked & ~keep | (restricted.blocked & keep))
@@ -1302,6 +1324,69 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
     record["refinement"] = attempts
     result["warnings"] += warnings_
     return pieces,any(p.refined for p in pieces)
+
+
+def fine_check(route, terrain, metadata, settings, cancelled):
+    """Independent check of a reported route on each refinable dataset under it (validation.fine_check).
+
+    Every run of route vertices whose coarse cell came from a refinable tier is checked on that tier
+    alone, at its refinement spacing, in a window around the run. Returns
+    {passed, resolution_m, stretches, violations} (metres along the route), or None when no
+    refinable data lie under the route.
+    """
+    tiers = refinable_tiers(metadata,settings)
+    if not tiers or terrain.datasets is None:
+        return None
+    coords = route["coordinates"]
+    distance = [p[0] for p in route["metrics"]["profile"]]
+    local = from_wgs84(coords,metadata)
+    rows, cols = terrain.elevation.shape
+    tier_at = []
+    for p in local:
+        r, c = terrain.cell(p)
+        tier_at.append(int(terrain.datasets[min(max(r,0),rows-1),min(max(c,0),cols-1)]))
+    k = metadata.get("grid_scale_factor",1.)
+    stretches, violations = [], []
+    i, last = 0, len(coords)-1
+    while i <= last:
+        t, j = tier_at[i], i
+        while j < last and tier_at[j+1]==t:
+            j += 1
+        if t in tiers and not cancelled():
+            a, b = max(i-1,0), min(j+1,last)  # include the segments into and out of the run
+            info = metadata["tiers"][t]
+            stretch = {"dataset":info["label"],"from_m":float(distance[a]),"to_m":float(distance[b])}
+            try:
+                bounds,fine_res = fine_window(_to_proj(local[a:b+1],metadata),metadata,tiers[t],2*terrain.dx*k)
+                window = {"bounds":bounds,"resolution_m":fine_res,"grid_scale_factor":metadata["grid_scale_factor"]}
+                dem,meta_f,_,_ = prepare_dem(settings,cancelled,window=window,tiers=[info["key"]])
+            except (MemoryError,InterruptedError) as exc:
+                stretch["unchecked"] = "the fine grid does not fit the memory budget" if isinstance(exc,MemoryError) else "cancelled"
+            else:
+                stretch["resolution_m"] = fine_res
+                for v in validation.fine_check(coords[a:b+1],np.asarray(dem),meta_f,settings.constraints,lidar=info["lidar"]):
+                    violations.append({"dataset":info["label"]} | v | {"from_m":v["from_m"]+distance[a],"to_m":v["to_m"]+distance[a]})
+            stretches.append(stretch)
+        i = j+1
+    if not stretches:
+        return None
+    spacing = [s["resolution_m"] for s in stretches if "resolution_m" in s]
+    return {"passed":not violations,"resolution_m":min(spacing) if spacing else None,"stretches":stretches,"violations":violations}
+
+
+def fine_check_warnings(route):
+    """One warning per limit a route breaks on finer data (route["fine_check"])."""
+    check = route.get("fine_check") or {}
+    out = []
+    for key,name in (("max_grade_pct","max grade"),("max_side_slope_pct","max side slope")):
+        found = [v for v in check.get("violations",[]) if key in v]
+        if found:
+            worst = max(found,key=lambda v:v[key])
+            datasets = ", ".join(sorted({v["dataset"] for v in found}))
+            length = sum(v["to_m"]-v["from_m"] for v in found)
+            out.append(f"{max(length,1):.0f} m of route {route.get('rank',1)} breaks {name} on {datasets} (worst {worst[key]:.0f}% at "
+                       f"{worst['from_m']/1000:.2f} km); the stretch was kept at the coarse spacing.")
+    return out
 
 
 def exportable(result):

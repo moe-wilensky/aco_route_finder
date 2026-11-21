@@ -978,6 +978,7 @@ def test_auto_resolution_refines_lidar_stretch_and_reports_pieces(two_tier):
     assert result['status'] == 'valid', result['warnings']
     route = result['routes'][0]
     assert route['validated'] and not route['optimal'] and result['search']['coarse_optimal'] is not None
+    assert route['fine_check']['passed'] is True and route['fine_check']['resolution_m'] == 4 and route['status'] != 'valid_coarse_only'
     pieces = route['pieces']
     # Coarse, then the LiDAR stretch in ~500 m pieces at 4 m, then coarse again.
     assert len(pieces) >= 3 and [p['refined'] for p in pieces] == [False]+[True]*(len(pieces)-2)+[False]
@@ -1034,7 +1035,13 @@ def test_refinement_rejects_a_wall_the_coarse_grid_smooths_over(two_tier):
     from aco_router.planner import MAX_REFINE_RETRIES
     assert 2 <= len(attempts) <= 1+MAX_REFINE_RETRIES and all(a['rejected'] for a in attempts)
     assert any('kept at 20 m: the finer data show no route' in w and 'breaks a limit' in w for w in result['warnings'])
-    assert result['routes'][0]['validated'] and not any(p['refined'] for p in result['routes'][0]['pieces'])
+    route = result['routes'][0]
+    assert route['validated'] and not any(p['refined'] for p in route['pieces'])
+    # The kept coarse line is checked on the LiDAR alone: both walls break max grade there.
+    assert route['fine_check']['passed'] is False and route['status'] == 'valid_coarse_only' and route['optimal'] is False
+    assert route['fine_check']['resolution_m'] == 4 and len([v for v in route['fine_check']['violations'] if 'max_grade_pct' in v]) >= 2
+    assert any('of route 1 breaks max grade on cached LiDAR' in w for w in result['warnings'])
+    assert geojson(result)['features'][0]['properties']['status'] == 'valid_coarse_only'  # still exportable
 
 
 def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
@@ -1054,11 +1061,18 @@ def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
     wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
     result = find_routes(two_tier(lidar=wall, corridor_width_m=60))
     pieces = [p for a in result['search']['refinement'] for s in a['stretches'] for p in s.get('pieces', [])]
-    assert pieces and all(p['status'] == 'time_limit' and p['corridor_multiplier'] == 1 for p in pieces)
+    assert pieces and all(p['search_status'] == 'time_limit' and p['corridor_multiplier'] == 1 for p in pieces)
     assert len(calls) == 2*len(pieces) and {m for _, m, _ in calls} == {1}
     assert sorted(w for _, _, w in calls) == [1.]*len(pieces)+[planner.REFINE_SEED_WEIGHT]*len(pieces)
     assert planner.REFINE_CORRIDOR_MULTIPLIERS == (1, 2)
-    assert result['routes'][0]['validated']
+    # Timed-out pieces whose coarse line breaks a limit on the LiDAR: the stretch counts as rejected
+    # (pass 1 is re-solved around it), and the reported route is valid at the coarse spacing only.
+    assert all(p['status'] == planner.KEPT_BREAKS for p in pieces)
+    attempts = result['search']['refinement']
+    assert attempts[0]['stretches'][0]['status'] == 'infeasible on finer data' and len(attempts) >= 2
+    route = result['routes'][0]
+    assert route['validated'] and route['status'] == 'valid_coarse_only' and route['fine_check']['passed'] is False
+    assert any('of route 1 breaks max grade' in w and 'kept at the coarse spacing' in w for w in result['warnings'])
 
 
 def test_piece_search_keeps_the_weighted_seed_after_a_time_out(two_tier, monkeypatch):
@@ -1087,6 +1101,23 @@ def test_piece_search_keeps_the_weighted_seed_after_a_time_out(two_tier, monkeyp
     us = [u for u, _ in exact]
     assert len(us) == len(set(us)) == len(pieces) and {m for _, m in exact} == {1}
     assert result['routes'][0]['validated']
+
+
+def test_fine_check_reports_a_ramp_on_fine_data():
+    from aco_router.validation import fine_check, FINE_CHECK_WINDOW_M
+    x0, y0 = 450000, 5500200
+    x = x0+np.arange(300)+.5
+    z = np.tile(.02*(x-x0)+np.clip(x-(x0+100), 0, 10), (40, 1))  # a 2% plane with a 10 m step-ramp at 100–110 m (100% grade)
+    meta = {'transform': [1, 0, x0, 0, -1, y0], 'crs': 'EPSG:32611'}
+    coords = [list(lonlat(x0+20, y0-20.5)), list(lonlat(x0+250, y0-20.5))]
+    c = PROFILES['reasonably_fit']
+    found = fine_check(coords, z, meta, Constraints(**c))
+    assert len(found) == 1 and found[0]['max_grade_pct'] == pytest.approx(102, abs=1) and found[0]['limit'] == c['max_grade_pct']
+    assert found[0]['from_m'] == pytest.approx(80, abs=FINE_CHECK_WINDOW_M) and found[0]['to_m'] == pytest.approx(90, abs=FINE_CHECK_WINDOW_M)
+    # A one-pixel spike is smoothed by the window; unknown cells are not judged.
+    spike = .02*(x-x0)+np.where(np.abs(x-(x0+100.5)) < .1, .4, 0)
+    assert fine_check(coords, np.tile(spike, (40, 1)), meta, Constraints(**c)) == []
+    assert fine_check(coords, np.where(np.abs(x-(x0+105)) < 20, np.nan, z), meta, Constraints(**c)) == []
 
 
 def test_measured_coverage_masks_replace_bounding_boxes(two_tier):

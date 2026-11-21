@@ -15,6 +15,10 @@ RADIUS_TOLERANCE = 0.02
 DISTANCE_TOLERANCE = 1e-3
 VERSION = "independent-v3"
 SEAM_TOLERANCE_M = 1e-3
+# fine_check measures grade over max(FINE_CHECK_WINDOW_CELLS raster cells, FINE_CHECK_WINDOW_M metres),
+# centred on each sample, so single-pixel noise in fine data does not count as a breach.
+FINE_CHECK_WINDOW_M = 2.
+FINE_CHECK_WINDOW_CELLS = 2
 
 
 def _pixels(coordinates, metadata):
@@ -52,6 +56,75 @@ def _bilinear(elevation, blocked, row, col):
             total += w*float(elevation[rr, cc])
         z[i] = total
     return z, None
+
+
+def _sample(elevation, row, col):
+    """Bilinear samples; NaN outside the raster or where a weighted neighbour is unknown."""
+    rows, cols = elevation.shape
+    z = np.full(len(row), np.nan)
+    inside = (row >= -1e-6) & (col >= -1e-6) & (row <= rows-1+1e-6) & (col <= cols-1+1e-6)
+    r, c = np.clip(row[inside], 0, rows-1), np.clip(col[inside], 0, cols-1)
+    r0, c0 = np.minimum(np.floor(r).astype(int), max(rows-2, 0)), np.minimum(np.floor(c).astype(int), max(cols-2, 0))
+    fr, fc = r-r0, c-c0
+    total = np.zeros(len(r))
+    for dr, dc, w in ((0, 0, (1-fr)*(1-fc)), (1, 0, fr*(1-fc)), (0, 1, (1-fr)*fc), (1, 1, fr*fc)):
+        rr, cc = np.minimum(r0+dr, rows-1), np.minimum(c0+dc, cols-1)
+        value = np.asarray(elevation, float)[rr, cc]
+        total += np.where(w > 1e-6, w*value, 0.)
+        total[(w > 1e-6) & ~np.isfinite(value)] = np.nan
+    z[inside] = total
+    return z
+
+
+def _runs(bad, s, value, key, limit):
+    """Contiguous runs of bad samples as {from_m, to_m, key: worst value, limit}."""
+    edges = np.flatnonzero(np.diff(np.r_[0, bad.astype(np.int8), 0]))
+    return [{"from_m": float(s[a]), "to_m": float(s[b-1]), key: float(value[a:b].max()), "limit": float(limit)}
+            for a, b in zip(edges[::2], edges[1::2])]
+
+
+def fine_check(coordinates, elevation, metadata, limits, lidar=True):
+    """Grade and side-slope breaches of an exported route on one fine raster (unknown cells NaN).
+
+    The route is densified to a quarter cell and sampled bilinearly. Grade is the height change
+    over a window of max(FINE_CHECK_WINDOW_CELLS cells, FINE_CHECK_WINDOW_M) centred on each
+    sample; side slope uses _slope at the nearest cell. Samples whose window or stencil touches
+    unknown elevation are not judged. lidar=False tightens both limits by coarse_grade_margin_pct.
+    Returns runs {from_m, to_m, max_grade_pct | max_side_slope_pct, limit}, in metres along the
+    route from its first coordinate.
+    """
+    t = rasterio.Affine(*metadata["transform"])
+    k = metadata.get("grid_scale_factor", 1.)
+    dx, dy = abs(t.a)/k, abs(t.e)/k
+    row, col = _densify(*_pixels(coordinates, metadata))
+    if len(row) < 2:
+        return []
+    s = np.r_[0., np.cumsum(np.hypot(np.diff(col)*dx, np.diff(row)*dy))]
+    z = _sample(elevation, row, col)
+    margin = 0. if lidar else limits.coarse_grade_margin_pct
+    half = max(FINE_CHECK_WINDOW_CELLS*max(dx, dy), FINE_CHECK_WINDOW_M)/2
+    lo, hi = s-half, s+half
+    unknown = np.r_[0, np.cumsum(~np.isfinite(z))]
+    first, last = np.searchsorted(s, lo, side="right")-1, np.searchsorted(s, hi, side="left")
+    judged = (lo >= -1e-9) & (hi <= s[-1]+1e-9) & (unknown[np.minimum(last, len(s)-1)+1]-unknown[np.maximum(first, 0)] == 0)
+    filled = np.where(np.isfinite(z), z, 0.)
+    grade = np.where(judged, np.abs(np.interp(hi, s, filled)-np.interp(lo, s, filled))/(2*half)*100, 0.)
+    grade_limit = limits.max_grade_pct-margin
+    violations = _runs(grade > grade_limit+GRADE_TOLERANCE_PCT, s, grade, "max_grade_pct", grade_limit)
+    rows, cols = elevation.shape
+    near_r, near_c = np.floor(row+.5).astype(int), np.floor(col+.5).astype(int)
+    step_c, step_r = np.diff(col)*dx, np.diff(row)*dy
+    heading = np.arctan2(np.r_[step_r, step_r[-1:]], np.r_[step_c, step_c[-1:]])
+    side = np.zeros(len(row))
+    for i in range(len(row)):
+        r, c = near_r[i], near_c[i]
+        if 0 <= r < rows and 0 <= c < cols and np.isfinite(z[i]):
+            gx, gy = _slope(elevation, r, c, dx, dy)
+            value = abs(-gx*math.sin(heading[i]) + gy*math.cos(heading[i]))*100
+            side[i] = value if math.isfinite(value) else 0.
+    side_limit = limits.max_side_slope_pct-margin
+    violations += _runs(side > side_limit+GRADE_TOLERANCE_PCT, s, side, "max_side_slope_pct", side_limit)
+    return sorted(violations, key=lambda v: v["from_m"])
 
 
 def _slope(elevation, r, c, dx, dy, source=None):

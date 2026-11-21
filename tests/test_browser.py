@@ -141,6 +141,20 @@ def test_map_workflow(server, page, tmp_path):
     expect(page.locator('#summary .chip.ok')).to_have_count(1)
     expect(page.locator('#provenance')).to_contain_text('grid scale factor')
     expect(page.locator('#chart')).to_be_visible()
+    # A route whose coarse stretch breaks a limit on finer data carries a visible badge and its status.
+    expect(page.locator('.route .coarse-only')).to_have_count(0)
+    page.evaluate("""render({...lastResult, routes: [{...lastResult.routes[0], status: 'valid_coarse_only',
+        fine_check: {passed: false, violations: [{from_m: 10, to_m: 30, max_grade_pct: 40, limit: 25}]}}]})""")
+    expect(page.locator('.route .coarse-only')).to_contain_text('Coarse only')
+    expect(page.locator('.route .coarse-only .chip.warn')).to_have_count(1)
+    expect(page.locator('.route .proof')).to_contain_text('(valid_coarse_only)')
+    # The badge follows the failed fine check, not the status: a time-limited route keeps its own status.
+    page.evaluate("""render({...lastResult, routes: [{...lastResult.routes[0], status: 'time_limit', optimal: false,
+        fine_check: {passed: false, violations: [{from_m: 10, to_m: 30, max_grade_pct: 40, limit: 25}]}}]})""")
+    expect(page.locator('.route .coarse-only .chip.warn')).to_have_count(1)
+    expect(page.locator('.route .proof')).to_contain_text('(time_limit)')
+    page.evaluate('render(lastResult)')
+    expect(page.locator('.route .coarse-only')).to_have_count(0)
     # The phase log keeps the search's stages; the live layers are cleared once the result arrives.
     assert page.locator('#phaseLog li').count() >= 2
     assert page.evaluate('liveStages.getLayers().length') == 0
