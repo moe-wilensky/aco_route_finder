@@ -1010,6 +1010,21 @@ def test_refined_cost_is_pieces_plus_junction_terms(two_tier):
     assert route['cost'] >= junction
 
 
+def test_fine_grid_field_expands_no_more_than_the_upsampled_one(two_tier, monkeypatch):
+    from aco_router import planner
+    # A wall the coarse grid smooths over, with a 30 m gap north of the line: the fine search must detour.
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) & ((y < 5501050) | (y > 5501080)), 4., 0.)
+    settings = two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60)
+    def pieces(result):
+        return [p for s in result['search']['refinement'][0]['stretches'] for p in s['pieces']]
+    with_field = pieces(find_routes(settings))
+    monkeypatch.setattr(planner, 'piece_field', lambda *a, **k: None)
+    upsampled = pieces(find_routes(settings))
+    assert len(with_field) == len(upsampled) and all(p['status'] == 'refined' for p in with_field)
+    assert all(p['field_s'] >= 0 for p in with_field)
+    assert sum(p['expanded'] for p in with_field) <= sum(p['expanded'] for p in upsampled)
+
+
 def test_no_transition_agreement_keeps_coarse_stretch(two_tier):
     # 40 m ridges: a 20 m cell's average is about 2/3 of the crest the 4 m data show at its centre.
     rough = lambda x, y: plane(x, y)+.6*np.cos(2*np.pi*(x-450600)/40)

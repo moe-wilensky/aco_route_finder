@@ -748,12 +748,22 @@ def upsample_field(field, coarse, fine, offset):
     return np.where(unreached,0.,values)
 
 
+def piece_field(terrain, stretch, goal, width, limits, weights):
+    """SCREEN_SAFETY x the relaxed cost to goal over terrain within width of stretch (0 where unreached)."""
+    bounded = terrain.with_blocked(terrain.blocked | ~corridor_mask(stretch.tolist(),terrain.elevation.shape,terrain.dx,terrain.dy,width))
+    dist,_ = screen.field(bounded,goal,limits,weights,reverse=True)
+    h = screen.SCREEN_SAFETY*dist
+    h[~np.isfinite(h)] = 0.
+    return h
+
+
 def _search_piece(u, v, points, headings, states, line, line_along, along, last, fine_terrain, meta_f, offset, settings, limits, weights,
                   accepted, new, cursor, compose, segments, metadata, budget, cancelled, progress, live_for, info, fine_res, fine_h=None):
     """Search one fine piece between coarse vertices u and v, widening its corridor when it is exhausted; accept it only if the composite validates.
 
-    fine_h (the screen's cost-to-goal on the fine grid) guides it: the cost from x to the piece's end
-    v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate."""
+    fine_h (the screen's cost-to-goal upsampled to the fine grid) guides it: the cost from x to the piece's end
+    v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate. The larger of that
+    and piece_field (the relaxed field on the fine data itself) is the heuristic."""
     start_f, goal_f = fine_terrain.cell(points[u]+offset), fine_terrain.cell(points[v]+offset)
     outcome = {"from_m":float(along[u]),"to_m":float(along[v]),"status":"not searched"}
     if not (fine_terrain.valid_cell(*start_f) and fine_terrain.valid_cell(*goal_f)):
@@ -784,6 +794,12 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     piece_h = None
     if fine_h is not None and (v == last or fine_h[goal_f] > 0):
         piece_h = np.where(fine_h > 0, np.maximum(fine_h-fine_h[goal_f], 0.), 0.)
+    # The relaxed cost-to-goal on the fine data within the widest corridor; never weaker than the pass-1 guide.
+    clock = time.monotonic()
+    own = piece_field(restricted,stretch,goal_f,settings.corridor_width_m*max(REFINE_CORRIDOR_MULTIPLIERS),limits,weights)
+    outcome["field_s"] = time.monotonic()-clock
+    if own is not None:
+        piece_h = own if piece_h is None else np.maximum(piece_h,own)
     # The coarse stretch re-measured on the fine data: when it holds there it is the incumbent to beat;
     # when it breaks a limit, the finer data have shown the coarse line is not buildable as drawn.
     # Re-sampled at the fine spacing, so its checks see the fine terrain between coarse samples.
