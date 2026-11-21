@@ -1,0 +1,325 @@
+"""A* on implicit grid/state-lattice graphs with bounded resources."""
+from dataclasses import dataclass, field
+from functools import lru_cache
+import math
+import time
+import numpy as np
+import psutil
+from . import kernels
+from .terrain import straight, bezier, translated, validate_route, lower_bound
+
+# Seconds between live-view snapshots (explored-area counts and the leading partial route).
+LIVE_VIEW_S = 2.
+# Explored-area grid: at most this many cells per side.
+VISITS_SIDE = 256
+# Points kept in a live-view partial route.
+FRONTIER_POINTS = 500
+
+
+@dataclass
+class SearchResult:
+    status: str
+    segments: list = field(default_factory=list)
+    metrics: dict | None = None
+    optimal: bool = False
+    expanded: int = 0
+    runtime_s: float = 0
+    peak_memory_mb: float = 0
+    lower_bound: float | None = None
+
+
+@lru_cache(maxsize=64)
+def one_step_turn(dx, dy, offset, heading0, heading1, spacing, radius):
+    """The tightest cubic from a cell onto the neighbouring lattice step offset, or None.
+
+    Arms grow from 5% to 50% of the chord; the first whose curvature (checked at 16x the
+    sampling density) respects radius is kept, so the bend hugs the grid corner.
+    """
+    dr,dc = offset
+    chord = math.hypot(dc*dx,dr*dy)
+    for share in np.linspace(.05,.5,19):
+        dense = bezier((0,0),(dc*dx,dr*dy),heading0,heading1,spacing/16,arm=share*chord)
+        if not radius or dense.curvature.max() <= 1/radius+1e-9:
+            return bezier((0,0),(dc*dx,dr*dy),heading0,heading1,spacing,arm=share*chord)
+    return None
+
+
+def primitives(dx, dy, radius):
+    """Small reusable library: straight, 22.5-135 degree turns and 180 degree switchbacks.
+
+    Without switchbacks, reversing direction takes two 90 degree turns (legs at least two cells
+    apart); a closer return leg was then only reachable by a loop that crossed its own track.
+    Each turn comes twice: a wide one (footprint of two or more cells) and, where radius allows,
+    a one-step bend onto the new heading's own lattice step. Without the one-step bends the
+    tightest turn was about two cells whatever min_turn_radius_m allowed, so on coarse grids
+    (23 m) over steep ground the search could not follow lines a plain 8-neighbour grid found.
+    """
+    # Sixteen rational headings reduce contour-following bias without a dense graph.
+    offsets = [(0,1),(1,2),(1,1),(2,1),(1,0),(2,-1),(1,-1),(1,-2),
+               (0,-1),(-1,-2),(-1,-1),(-2,-1),(-1,0),(-2,1),(-1,1),(-1,2)]
+    library = [[] for _ in offsets]
+    spacing = min(dx,dy)/4
+    angles = [math.atan2(dr*dy,dc*dx) for dr,dc in offsets]
+    for heading,(dr,dc) in enumerate(offsets):
+        library[heading].append((dr,dc,heading,straight((0,0),(dc*dx,dr*dy),spacing)))
+        for turn in (-6,-4,-2,-1,1,2,4,6):
+            end_heading = (heading+turn)%len(offsets)
+            a,b = angles[heading], angles[end_heading]
+            # Increase footprint until the complete sampled curve respects radius.
+            for scale in (2,4,8,16):
+                length = max(dx,dy,radius)*scale
+                delta = length*(np.array([math.cos(a),math.sin(a)])+np.array([math.cos(b),math.sin(b)]))/2
+                cc,rr = int(round(delta[0]/dx)),int(round(delta[1]/dy))
+                if not (rr or cc):
+                    continue
+                segment = bezier((0,0),(cc*dx,rr*dy),a,b,spacing)
+                if not radius or segment.curvature.max() <= 1/radius+1e-9:
+                    library[heading].append((rr,cc,end_heading,segment))
+                    break
+            step = offsets[end_heading]
+            if all((e[0],e[1],e[2]) != (*step,end_heading) for e in library[heading]):
+                segment = one_step_turn(dx,dy,step,a,b,spacing,radius)
+                if segment is not None:
+                    library[heading].append((*step,end_heading,segment))
+        # Switchbacks: reverse onto a parallel leg offset to either side by a multiple of the
+        # perpendicular lattice vector. Arms of 0.75 x width maximise the cubic's minimum radius
+        # (about 0.95 x half-width); the narrowest width meeting min_turn_radius is kept.
+        reverse = (heading+len(offsets)//2)%len(offsets)
+        for side in (-1,1):
+            for scale in (1,2,3,4,6,8,12,16,24,32):
+                rr,cc = side*dc*scale,-side*dr*scale
+                width = math.hypot(cc*dx,rr*dy)
+                segment = bezier((0,0),(cc*dx,rr*dy),angles[heading],angles[reverse],spacing,arm=.75*width)
+                if not radius or segment.curvature.max() <= 1/radius+1e-9:
+                    library[heading].append((rr,cc,reverse,segment))
+                    break
+    return library
+
+
+@lru_cache(maxsize=16)
+def packed_library(dx, dy, radius, construction):
+    """Flat arrays for the kernel plus the Segment for each global edge index."""
+    if construction:
+        library = primitives(dx,dy,radius)
+    else:
+        spacing = min(dx,dy)/4
+        library = [[(dr,dc,0,straight((0,0),(dc*dx,dr*dy),spacing)) for dr in (-1,0,1) for dc in (-1,0,1) if dr or dc]]
+    return pack(library)
+
+
+def pack(library):
+    """Kernel arrays for a library (per heading: (dr, dc, next heading, Segment)) and the Segment of each global edge."""
+    edges = [edge for heading in library for edge in heading]
+    lengths = np.array([len(e[3].points) for e in edges],np.int64)
+    h_count = np.array([len(h) for h in library],np.int64)
+    points = np.concatenate([e[3].points for e in edges])
+    headings = np.concatenate([e[3].headings for e in edges])
+    return dict(
+        h_start=np.r_[0,np.cumsum(h_count)[:-1]].astype(np.int64), h_count=h_count,
+        e_dr=np.array([e[0] for e in edges],np.int64), e_dc=np.array([e[1] for e in edges],np.int64),
+        e_nh=np.array([e[2] for e in edges],np.int64),
+        e_start=np.r_[0,np.cumsum(lengths)[:-1]].astype(np.int64), e_len=lengths,
+        px=np.ascontiguousarray(points[:,0]), py=np.ascontiguousarray(points[:,1]),
+        psin=np.sin(headings), pcos=np.cos(headings),
+        pk=np.concatenate([e[3].curvature for e in edges]).astype(np.float64),
+    ), [e[3] for e in edges], len(library), int(h_count.max())
+
+
+class _Store:
+    """Kernel-owned hash table and heap, grown by doubling."""
+    def __init__(self, capacity=1<<16):
+        self.keys = np.full(capacity,kernels.EMPTY,np.int64)
+        self.g = np.full(capacity,np.inf)
+        self.parent = np.full(capacity,kernels.EMPTY,np.int64)
+        self.edge = np.full(capacity,kernels.EMPTY,np.int64)
+        self.hf, self.hg = np.empty(capacity), np.empty(capacity)
+        self.hk, self.hs = np.empty(capacity,np.int64), np.empty(capacity,np.int64)
+
+    def grow(self, count, heap_n, max_edges):
+        if (count+max_edges)*2 > len(self.keys):
+            size = len(self.keys)*2
+            new = (np.full(size,kernels.EMPTY,np.int64),np.full(size,np.inf),np.full(size,kernels.EMPTY,np.int64),np.full(size,kernels.EMPTY,np.int64))
+            kernels.rehash(self.keys,self.g,self.parent,self.edge,*new)
+            self.keys,self.g,self.parent,self.edge = new
+        if heap_n+max_edges > len(self.hf):
+            extra = len(self.hf)
+            self.hf,self.hg = np.r_[self.hf,np.empty(extra)],np.r_[self.hg,np.empty(extra)]
+            self.hk,self.hs = np.r_[self.hk,np.empty(extra,np.int64)],np.r_[self.hs,np.empty(extra,np.int64)]
+
+    def insert(self, key, g):
+        slot = kernels.find(self.keys,key)
+        self.keys[slot], self.g[slot] = key, g
+
+    @property
+    def nbytes(self):
+        return sum(a.nbytes for a in (self.keys,self.g,self.parent,self.edge,self.hf,self.hg,self.hk,self.hs))
+
+
+def heading_index(angle, dx, dy, construction=True):
+    """Nearest of the 16 lattice headings to angle (radians, x east / y south); -1 in grid mode."""
+    if not construction:
+        return -1
+    offsets = [(0,1),(1,2),(1,1),(2,1),(1,0),(2,-1),(1,-1),(1,-2),(0,-1),(-1,-2),(-1,-1),(-2,-1),(-1,0),(-2,1),(-1,1),(-1,2)]
+    angles = [math.atan2(dr*dy,dc*dx) for dr,dc in offsets]
+    return int(min(range(16),key=lambda i:abs(math.atan2(math.sin(angle-angles[i]),math.cos(angle-angles[i])))))
+
+
+def decimate(points, limit=FRONTIER_POINTS):
+    points = np.asarray(points,float)
+    if len(points) <= limit:
+        return points
+    keep = np.unique(np.r_[np.linspace(0,len(points)-1,limit).round().astype(int),len(points)-1])
+    return points[keep]
+
+
+def primitive_keys(terrain, segments, limits, construction=True):
+    """Kernel key (start cell * edge count + edge) of each route segment, for search(forbid=...).
+
+    Each segment is matched to the library primitive it was translated from."""
+    _, library, _, _ = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
+    cols = terrain.elevation.shape[1]
+    keys = []
+    for segment in segments:
+        r, c = terrain.cell(segment.points[0])
+        relative = segment.points-np.array([c*terrain.dx,r*terrain.dy])
+        match = [e for e,shape in enumerate(library) if len(shape.points)==len(relative)
+                 and np.allclose(shape.points,relative,atol=1e-6) and np.allclose(shape.headings,segment.headings,atol=1e-9)]
+        if len(match) != 1:
+            raise ValueError("segment is not a library primitive")
+        keys.append((r*cols+c)*len(library)+match[0])
+    return keys
+
+
+def search(terrain, start, goal, limits, weights, *,
+           construction=True, time_limit_s=1800, memory_limit_mb=None,
+           cancelled=lambda:False, progress=lambda info:None, corridor=None,
+           heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
+           start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None):
+    """A* from start to goal cells.
+
+    start_heading/goal_heading (lattice heading indices) fix the direction at either end;
+    start_state (steep, recovery) is the steep state carried in, and goal_state requires an
+    arrival state no worse than it, so a route piece joins its neighbours with continuous tangents
+    and without worsening the steep state the rest of the route was validated with. forbid lists
+    primitive keys (primitive_keys) the search may not use. h_field (cells) raises the heuristic to
+    at least its value (screen.heuristic_field); it is not proven admissible, so a search using it
+    never claims optimality. live(visits, partial_points) is called at
+    most every LIVE_VIEW_S with the explored-area counts and the leading partial route.
+    """
+    began = time.monotonic()
+    process = psutil.Process()
+    memory_limit_mb = memory_limit_mb or psutil.virtual_memory().available*.6/1024**2
+    result = SearchResult("infeasible")
+    if not math.isfinite(heuristic_weight) or heuristic_weight<1:
+        raise ValueError("heuristic_weight must be finite and at least one")
+    if not terrain.valid_cell(*start) or not terrain.valid_cell(*goal):
+        return SearchResult("missing_data" if any(not np.isfinite(terrain.elevation[p]) for p in (start,goal) if 0<=p[0]<terrain.elevation.shape[0] and 0<=p[1]<terrain.elevation.shape[1]) else "infeasible")
+    if not construction and limits.min_turn_radius_m:
+        raise ValueError("Grid search requires min_turn_radius_m=0; use construction search for turn constraints")
+    if incumbent is not None:
+        result.metrics = validate_route(terrain,incumbent,start,goal,limits,weights,start_state)
+        result.segments = incumbent
+    if start == goal:
+        return SearchResult("valid",metrics=validate_route(terrain,[],start,goal,limits,weights,start_state),optimal=corridor is None)
+    arrays, segments, n_heading, max_edges = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
+    rows, cols = terrain.elevation.shape
+    dims = np.array([cols,n_heading,int(math.floor(limits.max_steep_m))+2,int(math.floor(limits.recovery_m))+2],np.int64)
+    if float(rows)*cols*dims[1]*dims[2]*dims[3] >= 2**62:
+        raise ValueError("State space too large to index; increase resolution_m or reduce the extent")
+    def unpack(key):
+        rest = key//(dims[2]*dims[3])//dims[1]
+        return int(rest//cols), int(rest%cols)
+    store = _Store()
+    scalars = np.zeros(7)
+    scalars[kernels.BEST] = result.metrics["objective_cost"] if result.metrics else math.inf
+    scalars[kernels.BEST_KEY] = -1
+    z_goal = float(terrain.elevation[goal])
+    hfield = np.ascontiguousarray(h_field,dtype=float) if h_field is not None else np.zeros((1,1))
+    h = lambda row,col: heuristic_weight*max(lower_bound(math.hypot((row-goal[0])*terrain.dy,(col-goal[1])*terrain.dx),z_goal-float(terrain.elevation[row,col]),
+                                                         weights.grade,weights.ascent,weights.descent,limits.max_grade_pct),
+                                             float(hfield[row,col]) if h_field is not None else 0.) if heuristic else 0.
+    seeds = [start_heading] if construction and start_heading is not None and start_heading >= 0 else range(n_heading)
+    s0, r0 = (int(v) for v in start_state)
+    if not (0 <= s0 < dims[2] and 0 <= r0 < dims[3]):
+        raise ValueError("start_state outside the steep-state range")
+    for i,heading in enumerate(seeds):
+        key = (((start[0]*cols+start[1])*n_heading+heading)*dims[2]+s0)*dims[3]+r0
+        store.insert(key,0.)
+        store.hf[i],store.hg[i],store.hk[i],store.hs[i] = h(*start),0.,key,i
+    scalars[kernels.HEAP_N] = scalars[kernels.COUNT] = scalars[kernels.SERIAL] = len(seeds)
+    goal_h = goal_heading if construction and goal_heading is not None and goal_heading >= 0 else -1
+    forbid = np.unique(np.asarray(list(forbid) if forbid is not None else [],np.int64))
+    visits = np.zeros((min(rows,VISITS_SIDE),min(cols,VISITS_SIDE)) if live else (1,1),np.int32)
+    lidar = np.ascontiguousarray(terrain.lidar)
+    def path_to(key):
+        parents, edges = kernels.trace(store.keys,store.parent,store.edge,int(key))
+        path = []
+        for parent,edge in zip(parents,edges):
+            r,col = unpack(int(parent))
+            path.append(translated(segments[edge],(col*terrain.dx,r*terrain.dy)))
+        return path
+    last_live = began
+    mask = np.ascontiguousarray(corridor,dtype=bool) if corridor is not None else np.ones((1,1),bool)
+    elevation = np.ascontiguousarray(terrain.elevation)
+    gx, gy = np.ascontiguousarray(terrain.gx), np.ascontiguousarray(terrain.gy)
+    c = limits
+    limit_array = np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float)
+    weight_array = np.array([weights.grade,weights.ascent,weights.descent,weights.side_slope,weights.curvature,weights.stream_crossing],float)
+    peak = 0.
+    last_report = began
+    budget = 1024
+    while True:
+        now = time.monotonic()
+        peak = max(peak,process.memory_info().rss/1024**2)
+        if cancelled():
+            result.status = "cancelled"; break
+        if now-began >= time_limit_s or peak >= memory_limit_mb:
+            result.status = "time_limit" if now-began >= time_limit_s else "memory_limit"; break
+        if now-last_report >= .5:
+            best = scalars[kernels.BEST]
+            progress({"expanded":result.expanded,"elapsed_s":now-began,"memory_mb":peak,"candidate_cost":None if best==math.inf else best})
+            last_report = now
+        if live and now-last_live >= LIVE_VIEW_S and scalars[kernels.HEAP_N] > 0:
+            # The heap top is the partial route A* currently rates best.
+            partial = path_to(store.hk[0])
+            points = np.concatenate([p.points for p in partial]) if partial else np.array([[start[1]*terrain.dx,start[0]*terrain.dy]])
+            live(visits.copy(),decimate(points))
+            last_live = time.monotonic()
+        tick = time.monotonic()
+        status = kernels.astar_chunk(budget,store.keys,store.g,store.parent,store.edge,store.hf,store.hg,store.hk,store.hs,scalars,
+                                     elevation,terrain.blocked,terrain.streams,gx,gy,float(terrain.dx),float(terrain.dy),mask,corridor is not None,
+                                     arrays["h_start"],arrays["h_count"],arrays["e_dr"],arrays["e_dc"],arrays["e_nh"],arrays["e_start"],arrays["e_len"],
+                                     arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,
+                                     goal[0],goal[1],float(heuristic_weight),bool(heuristic),dims,max_edges,
+                                     int(goal_h),int(goal_state[0]) if goal_state is not None else -1,
+                                     int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None)
+        # Aim for ~0.1 s per chunk so time, memory and cancellation stay responsive.
+        elapsed = time.monotonic()-tick
+        budget = int(min(max(budget*(2 if elapsed<.05 else .5 if elapsed>.2 else 1),256),1<<22))
+        result.expanded = int(scalars[kernels.EXPANDED])
+        result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
+        if status == kernels.GROW:
+            store.grow(int(scalars[kernels.COUNT]),int(scalars[kernels.HEAP_N]),max_edges)
+        elif status == kernels.IMPROVED:
+            path = path_to(scalars[kernels.BEST_KEY])
+            # Validation reruns on geometry, never trusting accumulated search scores.
+            metrics = validate_route(terrain,path,start,goal,limits,weights,start_state)
+            cost = scalars[kernels.BEST]
+            if not math.isclose(metrics["objective_cost"],cost,rel_tol=1e-8):
+                raise RuntimeError("Search and validation cost mismatch")
+            result.segments,result.metrics = path,metrics
+            candidate(path,metrics)
+            progress({"candidate_cost":cost,"expanded":result.expanded})
+        elif status == kernels.PROVED:
+            result.status = "valid"
+            result.optimal = corridor is None and heuristic_weight==1 and h_field is None
+            break
+        elif status == kernels.EXHAUSTED:
+            result.status = "valid" if result.metrics else "infeasible"
+            result.optimal = result.metrics is not None and corridor is None and heuristic_weight==1 and h_field is None
+            break
+    if corridor is not None and result.status=="infeasible":
+        result.status = "corridor_exhausted"
+    result.runtime_s = time.monotonic()-began
+    result.peak_memory_mb = max(peak,process.memory_info().rss/1024**2)
+    return result

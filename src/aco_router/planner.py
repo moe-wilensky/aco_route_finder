@@ -1,0 +1,1320 @@
+"""The public routing entry point and common output formats."""
+from dataclasses import dataclass, replace
+import heapq
+import math
+import time
+import xml.etree.ElementTree as ET
+import numpy as np
+import psutil
+from scipy.ndimage import distance_transform_edt
+from rasterio.features import rasterize
+from rasterio.transform import Affine
+from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, cache_key, polygon_mask, _png
+from .search import SearchResult, search, heading_index, decimate, primitive_keys
+from .settings import AUTO, PROFILES, Constraints, harder_profile
+from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
+from . import screen, validation
+
+# Route outcomes that move a route up to the next harder hiking profile.
+ESCALATE = ("infeasible", "corridor_exhausted", "time_limit")
+# Re-searches (branches forbidding one pass through a self-crossing) before a crossing route is reported as invalid.
+MAX_LOOP_REPAIRS = 16
+# Above this many self-crossings, repair also tries branches that forbid one pass at every crossing.
+BULK_CROSSINGS = 3
+# Budget (s, at most time_limit_s) of the 8-neighbour check run when the lattice search finds no route.
+GRID_CHECK_S = 120
+# Grid spacings offered by budget recommendations (metres).
+NICE_RESOLUTIONS_M = (.5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200)
+
+
+def corridor_mask(points, shape, dx, dy, width):
+    line = {"type":"LineString","coordinates":points}
+    line_mask = rasterize([line],out_shape=shape,transform=Affine(dx,0,-dx/2,0,dy,-dy/2),all_touched=True,dtype="uint8")
+    return distance_transform_edt(~line_mask.astype(bool),sampling=(dy,dx)) <= width
+
+
+def coarsen(terrain, factor):
+    """Aggregate factor x factor blocks: any barrier or unknown cell blocks the block."""
+    shape = terrain.elevation.shape
+    rows, cols = (-(-n//factor)*factor for n in shape)
+    pad = ((0,rows-shape[0]),(0,cols-shape[1]))
+    blocks = lambda a: a.reshape(rows//factor,factor,cols//factor,factor)
+    z = blocks(np.pad(terrain.elevation,pad,constant_values=np.nan))
+    finite = np.isfinite(z)
+    count = finite.sum(axis=(1,3))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        elevation = np.where(finite,z,0).sum(axis=(1,3))/count
+    blocked = blocks(np.pad(terrain.blocked,pad,constant_values=True)).any(axis=(1,3)) | (count==0)
+    streams = blocks(np.pad(terrain.streams,pad,constant_values=False)).any(axis=(1,3))
+    if (count==0).any() and (count>0).any():
+        # Guidance only: give unknown blocks their nearest known elevation so slopes beside
+        # them stay defined. They remain blocked, so no route may enter them.
+        _,(rows_,cols_) = distance_transform_edt(count==0,return_indices=True)
+        elevation = elevation[rows_,cols_]
+    return Terrain(elevation,terrain.dx*factor,terrain.dy*factor,blocked,streams)
+
+
+def solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate=lambda segments,metrics:None,
+                stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None):
+    """One A* attempt until deadline: inside `corridor` (a screen band) guided by h_field, or over
+    the whole area. Only a completed whole-area search with the analytic heuristic (no h_field)
+    is optimal. Returns (result, attempt records)."""
+    result = search(terrain,start,goal,settings.constraints,settings.weights,construction=settings.construction,
+                    time_limit_s=max(0.,deadline-time.monotonic()),memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,
+                    progress=progress,candidate=candidate,live=live,forbid=forbid,corridor=corridor,h_field=h_field,incumbent=incumbent)
+    phase = "corridor" if corridor is not None else "full domain"
+    return result,[{"phase":phase,"status":result.status,"expanded":result.expanded}]
+
+
+# The first incumbent is searched in a band this wide (m, at least 3 cells) around the best relaxed
+# route, widened by these factors, then over the whole area guided by the screen.
+INCUMBENT_BAND_M = 200
+INCUMBENT_WIDEN = (1, 4)
+
+
+def usable(found):
+    return found.metrics is not None and not found.metrics["self_crossings"]
+
+
+def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candidate, stage, live):
+    """Screen the whole area (screen.py), then solve each distinct viable corridor in its own band.
+
+    1. Relaxed fields F, B; no finite F at the goal means no route (with a diagnosis).
+    2. Incumbent U: lattice A* in a band around the best relaxed route (widened, then whole area).
+    3. Viable region V and its corridors; each corridor's band is solved with a fresh
+       time_limit_s, guided by the screen (h_field), with loop repair inside the band.
+    4. Proof: whole-area A* with the analytic heuristic, seeded with the best route, for another
+       time_limit_s. If it completes without finding better, the best route is optimal on this
+       grid; a cheaper non-crossing route it finds is added as a corridor the screen missed.
+
+    Returns (solved, record): solved lists {"found","repairs","attempts","corridor"} (corridor
+    None when a route lies outside every listed corridor).
+    """
+    began = time.monotonic()
+    shape = terrain.elevation.shape
+    record = {"resolution_m":float(terrain.dx),"safety":screen.SCREEN_SAFETY,"margins_pct":list(screen.SCREEN_MARGIN_PCT),
+              "threshold_pct":settings.max_cost_increase_pct,"separation_m":settings.alternative_separation_m,"overlap_pct":settings.max_overlap_pct}
+    if not terrain.valid_cell(*start) or not terrain.valid_cell(*goal):
+        nodata = any(not np.isfinite(terrain.elevation[p]) for p in (start,goal)
+                     if 0<=p[0]<shape[0] and 0<=p[1]<shape[1])
+        record.update(status="missing_data" if nodata else "infeasible")
+        return [], record
+    progress({"phase":"screening: relaxed cost fields over the whole area"})
+    f = screen.fields(terrain,start,goal,settings.constraints,settings.weights)
+    record["fields_s"] = time.monotonic()-began
+    if not np.isfinite(f.forward[goal]):
+        record.update(status="infeasible",diagnosis=screen.diagnose(terrain,start,goal,settings.constraints,settings.weights))
+        return [], record
+    h_field = screen.heuristic_field(f)
+    best_points = screen.to_points(screen.trace(f.forward_parent,goal)[::-1],terrain)
+    stage("screen: best relaxed route",best_points)
+    solve = lambda deadline,corridor,incumbent=None: solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate,stage,live,
+                                                               corridor=corridor,h_field=h_field,incumbent=incumbent)
+    def solved_in(corridor,deadline,incumbent=None,label=""):
+        progress({"phase":label})
+        found,attempts = solve(deadline,corridor,incumbent)
+        found,repairs = repair_loops(terrain,start,goal,settings,found,attempts,deadline,cancelled,progress,candidate,stage,live,
+                                     corridor=corridor,h_field=h_field)
+        return {"found":found,"repairs":repairs,"attempts":attempts,"solve":{"corridor":corridor,"h_field":h_field}}
+    deadline = time.monotonic()+settings.time_limit_s
+    width = max(INCUMBENT_BAND_M,3*max(terrain.dx,terrain.dy))
+    for factor in INCUMBENT_WIDEN+(None,):
+        band = corridor_mask(best_points.tolist(),shape,terrain.dx,terrain.dy,width*factor) & ~terrain.blocked if factor else None
+        first = solved_in(band,deadline,label=f"incumbent: band of {width*factor:.0f} m" if factor else "incumbent: whole area")
+        if usable(first["found"]) or first["found"].status in ("cancelled","memory_limit") or time.monotonic() >= deadline or cancelled():
+            break
+    if not usable(first["found"]):
+        record.update(status=first["found"].status)
+        return [first|{"corridor":None}], record
+    upper = first["found"].metrics["objective_cost"]
+    mask = screen.viable(f,upper,settings.max_cost_increase_pct)
+    progress({"phase":"screening: corridors of the viable region"})
+    corridors, info = screen.corridors(terrain,f,mask,settings.alternative_separation_m,settings.max_overlap_pct,
+                                       screen.MAX_CORRIDORS if settings.alternatives else 1)
+    relaxed = screen.SCREEN_SAFETY*float(f.forward[goal])
+    record.update(info,status="screened",upper_bound=upper,relaxed_bound=relaxed,bound_ratio=relaxed/upper,screen_s=time.monotonic()-began,
+                  viable_mask=mask)
+    for c in corridors:
+        stage(f"corridor {c['id']+1} of {len(corridors)} (screen)",c["points"])
+    owner = next((c for c in corridors if screen.same_corridor(screen.route_shape(first["found"].metrics["points"],terrain),c,
+                                                               settings.alternative_separation_m,settings.max_overlap_pct)),None)
+    solved = []
+    for c in corridors:
+        if cancelled():
+            break
+        deadline = time.monotonic()+settings.time_limit_s
+        incumbent = first["found"].segments if c is owner and not first["repairs"] else None
+        entry = solved_in(c["band"],deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)}")
+        if entry["found"].metrics is None and entry["found"].status=="corridor_exhausted" and time.monotonic() < deadline and not cancelled():
+            # The relaxed route ignores turns and the steep rule; give the lattice room around it.
+            wider = c["band"] | (screen.route_buffer(c["points"],terrain,screen.band_width(terrain,settings.alternative_separation_m,4)) & ~terrain.blocked)
+            entry = solved_in(wider,deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)} (wider band)")
+            entry["widened"] = True
+        if c is owner and not usable(entry["found"]):
+            entry = first
+        solved.append(entry|{"corridor":c})
+    if owner is None or not any(e["corridor"] is owner for e in solved):
+        # The incumbent lies outside every listed corridor, or the run stopped before its corridor was solved.
+        solved.insert(0,first|{"corridor":owner})
+    # Solved bands can converge on the same line (a widened band reaches a neighbour's); keep the cheapest
+    # result of each corridor by the same overlap rule the screen uses.
+    kept = []
+    for e in sorted((e for e in solved if usable(e["found"])),key=lambda e:e["found"].metrics["objective_cost"]):
+        shape_ = screen.route_shape(e["found"].metrics["points"],terrain)
+        twin = next((k for k in kept if screen.same_corridor(shape_,k["shape"],settings.alternative_separation_m,settings.max_overlap_pct)),None)
+        if twin is None:
+            kept.append(e|{"shape":shape_})
+        else:
+            e["duplicate_of"] = twin["corridor"]["id"] if twin.get("corridor") else None
+    record["corridor_results"] = [{"corridor_id":e["corridor"]["id"] if e.get("corridor") else None,
+                                   "screen_bound":e["corridor"]["bound"] if e.get("corridor") else None,"status":e["found"].status,
+                                   "cost":e["found"].metrics["objective_cost"] if e["found"].metrics else None,
+                                   "self_crossings":e["found"].metrics["self_crossings"] if e["found"].metrics else None,
+                                   "expanded":e["found"].expanded,"runtime_s":e["found"].runtime_s,"loop_repairs":e["repairs"],
+                                   "widened":e.get("widened",False),"duplicate_of":e.get("duplicate_of")} for e in solved]
+    solved = [e for e in solved if "duplicate_of" not in e]
+    best = min((e for e in solved if usable(e["found"])),key=lambda e:e["found"].metrics["objective_cost"],default=None)
+    if best is not None and not cancelled():
+        progress({"phase":"proof: whole-area A* seeded with the best route"})
+        proof = search(terrain,start,goal,settings.constraints,settings.weights,construction=settings.construction,
+                       time_limit_s=settings.time_limit_s,memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,progress=progress,
+                       candidate=candidate,live=live,incumbent=None if best["repairs"] else best["found"].segments)
+        cost = best["found"].metrics["objective_cost"]
+        record["proof"] = {"status":proof.status,"optimal":proof.optimal,"expanded":proof.expanded,"runtime_s":proof.runtime_s,
+                           "lower_bound":proof.lower_bound,"cost":proof.metrics["objective_cost"] if proof.metrics else None}
+        if proof.metrics is not None and proof.metrics["objective_cost"] < cost*(1-1e-9):
+            if usable(proof):
+                # A cheaper line: it improves the corridor it shares, or is one the screen missed.
+                shape_ = screen.route_shape(proof.metrics["points"],terrain)
+                twin = next((e for e in solved if usable(e["found"]) and screen.same_corridor(
+                    shape_,screen.route_shape(e["found"].metrics["points"],terrain),settings.alternative_separation_m,settings.max_overlap_pct)),None)
+                entry = {"found":proof,"repairs":0,"attempts":[{"phase":"proof","status":proof.status,"expanded":proof.expanded}],
+                         "solve":{"h_field":h_field}|({"corridor":twin["solve"].get("corridor")} if twin else {})}
+                if twin is not None:
+                    record["proof"]["improved_corridor"] = twin["corridor"]["id"] if twin.get("corridor") else None
+                    solved[solved.index(twin)] = entry|{"corridor":twin.get("corridor")}
+                else:
+                    record["missed_by_screen"] = True
+                    solved.append(entry|{"corridor":None})
+            else:
+                record["proof"]["note"] = "the unrestricted optimum crosses itself"
+        elif proof.optimal and not best["repairs"]:
+            best["found"].optimal = True
+    record["total_s"] = time.monotonic()-began
+    return solved, record
+
+
+def exit_bound(terrain, start, goal, weights, margin=0., max_grade_pct=math.inf):
+    """Lower bound on the cost of any route that leaves the searched rectangle.
+
+    A route touching the boundary is at least as long as the shortest start-boundary-goal path
+    (by reflection, clamped to each side); terrain.lower_bound turns that length and the net rise
+    into a bound on its cost. If this bound exceeds a proven optimum, enlarging the search area
+    cannot produce a cheaper route. margin evaluates a rectangle grown on every side.
+    """
+    rows, cols = terrain.elevation.shape
+    s, g = np.array([start[1]*terrain.dx+margin,start[0]*terrain.dy+margin]), np.array([goal[1]*terrain.dx+margin,goal[0]*terrain.dy+margin])
+    extent = ((cols-1)*terrain.dx+2*margin,(rows-1)*terrain.dy+2*margin)
+    bound = math.inf
+    for axis in (0,1):
+        other = 1-axis
+        for value in (0.,extent[axis]):
+            mirrored = g.copy(); mirrored[axis] = 2*value-g[axis]
+            step = mirrored[axis]-s[axis]
+            t = (value-s[axis])/step if step else 0.
+            point = np.empty(2); point[axis] = value
+            point[other] = min(max(s[other]+t*(mirrored[other]-s[other]),0.),extent[other])
+            bound = min(bound,float(np.linalg.norm(point-s)+np.linalg.norm(g-point)))
+    rise = float(terrain.elevation[goal])-float(terrain.elevation[start])
+    return lower_bound(bound,rise,weights.grade,weights.ascent,weights.descent,max_grade_pct)
+
+
+def proving_margin(terrain, start, goal, weights, cost):
+    """Smallest growth on every side for which exit_bound reaches cost (bisection; bound is monotone)."""
+    low, high = 0., max(1.,cost)
+    if exit_bound(terrain,start,goal,weights)>=cost:
+        return 0.
+    for _ in range(50):
+        middle = (low+high)/2
+        low, high = (low,middle) if exit_bound(terrain,start,goal,weights,middle)>=cost else (middle,high)
+    return high
+
+
+def edge_distance(points, terrain):
+    points = np.asarray(points,float)
+    rows, cols = terrain.elevation.shape
+    return float(min(points[:,0].min(),points[:,1].min(),(cols-1)*terrain.dx-points[:,0].max(),(rows-1)*terrain.dy-points[:,1].max()))
+
+
+def cost_terms(metrics, weights):
+    """The route cost split into its length and each weighted penalty (equivalent metres)."""
+    return {"distance":metrics["distance_m"],"grade":weights.grade*metrics["grade_exposure_m"],"ascent":weights.ascent*metrics["ascent_m"],
+            "descent":weights.descent*metrics["descent_m"],"side_slope":weights.side_slope*metrics["side_exposure_m"],
+            "curvature":weights.curvature*metrics["curvature_rad"],"stream_crossing":weights.stream_crossing*metrics["stream_crossings"]}
+
+
+@dataclass
+class Piece:
+    """A stretch of a route searched on one raster; consecutive pieces share their junction vertex."""
+    terrain: Terrain
+    metadata: dict
+    start: tuple
+    goal: tuple
+    segments: list
+    dataset: str = ""
+    native_m: float = 0.
+    resolution_m: float = 0.
+    refined: bool = False
+    seam_slope_diff_pct: float | None = None
+    # Steep state (steep, recovery) the piece was searched from; combine chains the actual states.
+    start_state: tuple = (0, 0)
+
+
+def frame_offset(meta_from, meta_to):
+    """Shift from one grid's local metres to another's (same CRS and grid scale factor)."""
+    a = Affine(*meta_from["transform"])*(.5,.5)
+    b = Affine(*meta_to["transform"])*(.5,.5)
+    k = meta_to.get("grid_scale_factor",1.)
+    return np.array([(a[0]-b[0])/k,(b[1]-a[1])/k])
+
+
+ADDITIVE = ("distance_m","ascent_m","descent_m","side_exposure_m","grade_exposure_m","curvature_rad","stream_crossings")
+
+
+def combine(pieces, settings, frame):
+    """Validate each piece and join them: sums, maxima, one profile, self-crossings in frame metres.
+
+    A junction's elevation step counts as ascent or descent and is charged like any climb, so the
+    composite cost is the sum of the piece costs plus those terms.
+    """
+    parts, state = [], (0, 0)
+    for p in pieces:
+        # Each piece continues from the steep state the previous one ended in.
+        parts.append(validate_route(p.terrain,p.segments,p.start,p.goal,settings.constraints,settings.weights,tuple(state)))
+        state = parts[-1]["end_state"]
+    metrics = {k:sum(m[k] for m in parts) for k in ADDITIVE}
+    cost = sum(m["objective_cost"] for m in parts)
+    w = settings.weights
+    profile, frame_points, seams, coordinates, crossings = [], [], [], [], []
+    along = 0.
+    for i,(piece,m) in enumerate(zip(pieces,parts)):
+        coords = to_wgs84(m["points"],piece.metadata)
+        points = np.asarray(m["points"],float)+frame_offset(piece.metadata,frame)
+        samples = [[d+along,z,g] for d,z,g in m["profile"]]
+        step = 0.
+        if i:
+            step = samples[0][1]-profile[-1][1]
+            metrics["ascent_m"] += max(step,0.); metrics["descent_m"] += max(-step,0.)
+            cost += w.ascent*max(step,0.)+w.descent*max(-step,0.)
+            samples, points = samples[1:], points[1:]
+        seams.append(step)
+        coordinates.append(coords)
+        profile += samples
+        frame_points += points.tolist()
+        crossings += to_wgs84(m["crossing_points"],piece.metadata) if m["crossing_points"] else []
+        along += m["distance_m"]
+    radii = [m["min_turn_radius_m"] for m in parts if m["min_turn_radius_m"] is not None]
+    distances = np.diff([p[0] for p in profile]) if len(profile)>1 else np.array([])
+    grades = np.array([p[2] for p in profile[1:]])/100
+    loops = self_crossings(frame_points)
+    metrics.update(max_grade_pct=max(m["max_grade_pct"] for m in parts),max_side_slope_pct=max(m["max_side_slope_pct"] for m in parts),
+                   max_steep_m=max(m["max_steep_m"] for m in parts),min_turn_radius_m=min(radii) if radii else None,
+                   steep_sections=steep_sections(distances,grades,settings.constraints),self_crossings=len(loops),profile=profile)
+    return metrics,cost,coordinates,crossings,loops,seams,frame_points
+
+
+def describe_route(pieces, settings, frame=None):
+    """Validate geometry (one piece or several), export it, and check the export independently."""
+    pieces = [pieces] if isinstance(pieces,Piece) else pieces
+    frame = frame or pieces[0].metadata
+    metrics,cost,per_piece,crossings,loops,seams,_ = combine(pieces,settings,frame)
+    coordinates = per_piece[0]+[p for coords in per_piece[1:] for p in coords[1:]]
+    errors = validation.check_route([{"coordinates":coords,"elevation":p.terrain.elevation,"blocked":p.terrain.blocked,"metadata":p.metadata,
+                                      "source":p.terrain.source,"lidar":p.terrain.lidar} for p,coords in zip(pieces,per_piece)],settings,metrics)
+    # "profile": the hard limits this geometry was validated against.
+    route = {"id":cache_key([[round(v,8) for v in p] for p in coordinates])[:12],"profile":settings.profile,"validated":not errors,"coordinates":coordinates,
+             "crossings":crossings,"self_crossings":to_wgs84(loops,frame) if loops else [],"metrics":metrics,
+             "cost":cost,"cost_terms":cost_terms(metrics,settings.weights)}
+    along, summary = 0., []
+    for piece,step,coords in zip(pieces,seams,per_piece):
+        length = sum(float(np.linalg.norm(np.diff(s.points,axis=0),axis=1).sum()) for s in piece.segments)
+        summary.append({"from_m":along,"to_m":along+length,"dataset":piece.dataset,"native_m":piece.native_m,"resolution_m":piece.resolution_m,
+                        "refined":piece.refined,"seam_step_m":step,"seam_slope_diff_pct":piece.seam_slope_diff_pct})
+        along += length
+    route["pieces"] = summary
+    if errors:
+        route["validation_errors"] = errors
+    return route
+
+
+def tier_summary(terrain, metadata, points):
+    """Datasets under a coarse route's vertices: labels (finest first) and the coarse class spacing."""
+    tiers = metadata.get("tiers") or []
+    if terrain.datasets is None or not tiers:
+        present = metadata.get("tiers_present") or []
+        return ", ".join(tiers[i]["label"] for i in present if i < len(tiers)) or "elevation"
+    found = sorted({int(terrain.datasets[terrain.cell(p)]) for p in points} - {-1}, key=lambda i:tiers[i]["native_m"])
+    return ", ".join(tiers[i]["label"] for i in found) or "elevation"
+
+
+def sampling_note(route):
+    """'Elevation sampling varies along the route: …' when pieces differ in spacing; else None."""
+    pieces = route.get("pieces") or []
+    if len({p["resolution_m"] for p in pieces}) < 2:
+        return None
+    totals = {}
+    for p in pieces:
+        key = (p["resolution_m"],p["dataset"])
+        totals[key] = totals.get(key,0.)+p["to_m"]-p["from_m"]
+    parts = [f"{length/1000:.1f} km at {res:.3g} m ({label})" for (res,label),length in sorted(totals.items())]
+    return "Elevation sampling varies along the route: "+", ".join(parts)+"."
+
+
+def nice_resolution(value, native=0.):
+    """Smallest offered grid spacing at or above value and the native data pixel."""
+    value = max(value,native)
+    return next((r for r in NICE_RESOLUTIONS_M if r >= value-1e-9),math.ceil(value))
+
+
+def memory_recommendation(settings, native=0.):
+    """Resolution whose prepared raster fits the memory preflight in prepare_dem."""
+    _,bounds,_ = search_bounds(settings)
+    area = (bounds[2]-bounds[0])*(bounds[3]-bounds[1])
+    cells = settings.memory_limit_mb*1024**2*.6/32
+    return {"resolution_m":nice_resolution(1.1*math.sqrt(area/cells),native),"buffer_m":settings.buffer_m,"estimate":True,
+            "reason":"the elevation raster does not fit the memory budget at this resolution"}
+
+
+def budget_recommendation(settings, record, cost, h0, extent, native=0.):
+    """Resolution and buffer that should let an unfinished route search finish within its budget.
+
+    A* progress is estimated from how far the lower bound has climbed from the straight-line
+    distance h0 towards the incumbent cost (0.25 when no candidate exists). Work is assumed
+    proportional to the number of cells, (W+2b)(H+2b)/resolution^2, where W x H is the endpoint box.
+    The buffer shrinks first (only when the area was proven sufficient), then resolution coarsens.
+    """
+    expanded, runtime = record.get("expanded") or 0, record.get("runtime_s") or 0
+    if not expanded or not runtime:
+        return None
+    bound = record.get("lower_bound")
+    progress = .25
+    if cost is not None and bound is not None and cost > h0:
+        progress = min(max((bound-h0)/(cost-h0),.05),1.)
+    needed = expanded/progress
+    capacity = expanded/runtime*settings.time_limit_s
+    if record.get("status")=="memory_limit" and record.get("peak_memory_mb"):
+        capacity = min(capacity,expanded*settings.memory_limit_mb/record["peak_memory_mb"])
+    factor = max(1.5*needed/capacity,1.5)
+    width,height = extent
+    buffer = settings.buffer_m
+    if not settings.bounds and record.get("area_sufficient") and record.get("edge_distance_m") is not None:
+        buffer = max(settings.auto_buffer_min_m,math.ceil((settings.buffer_m-record["edge_distance_m"]/2)/100)*100)
+        buffer = min(buffer,settings.buffer_m)
+        factor /= (width+2*settings.buffer_m)*(height+2*settings.buffer_m)/((width+2*buffer)*(height+2*buffer))
+    resolution = settings.resolution_m if factor <= 1 else nice_resolution(settings.resolution_m*math.sqrt(factor),native)
+    if resolution == settings.resolution_m and factor > 1:
+        resolution = nice_resolution(settings.resolution_m*1.01,native)
+    return {"resolution_m":resolution,"buffer_m":buffer,"estimate":True,
+            "reason":f"the search stopped at {record.get('status')} "+("with its proof nearly complete" if progress >= .95 else
+                                                                      f"after an estimated {progress*100:.0f}% of the search")}
+
+
+def _passes(segments, point, tol=1e-4):
+    """Runs of consecutive segment indices whose geometry passes through point (one run per pass)."""
+    point = np.asarray(point,float)
+    hits = []
+    for i,segment in enumerate(segments):
+        a, b = segment.points[:-1], segment.points[1:]
+        d = b-a
+        t = np.clip(np.einsum("ij,ij->i",point-a,d)/np.maximum(np.einsum("ij,ij->i",d,d),1e-18),0,1)
+        if np.min(np.linalg.norm(a+t[:,None]*d-point,axis=1)) <= tol:
+            hits.append(i)
+    runs = []
+    for i in hits:
+        if runs and i == runs[-1][-1]+1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
+
+
+def repair_loops(terrain, start, goal, settings, found, attempts, deadline, cancelled, progress, candidate, stage=lambda label,points:None, live=None, **solve):
+    """Branch and bound on self-crossings by forbidding the primitives of one pass.
+
+    Exact non-crossing is path-dependent and cannot be part of the A* state. For a route's first
+    crossing, one branch forbids the primitives of the earlier pass through it and the other those
+    of the later pass (search-only: the terrain stays open, so narrow passages survive). Branches
+    are re-solved cheapest parent first, up to MAX_LOOP_REPAIRS re-solves within the route's
+    deadline; a branch whose parent costs at least the best non-crossing route found is pruned.
+    A repaired route is optimal only for the restricted graph, so it never claims optimality.
+    solve (corridor, h_field) is passed to every re-solve.
+    """
+    if found.metrics is None or not found.metrics["self_crossings"]:
+        return found, 0
+    heap, serial, best, repairs = [(found.metrics["objective_cost"],0,frozenset(),found)], 1, None, 0
+    while heap and repairs < MAX_LOOP_REPAIRS and time.monotonic() < deadline and not cancelled():
+        cost,_,forbidden,result = heapq.heappop(heap)
+        if best is not None and cost >= best.metrics["objective_cost"]:
+            break
+        keys = primitive_keys(terrain,result.segments,settings.constraints,settings.construction)
+        # Branch on the first crossing: forbid its earlier or its later pass. With many crossings (a retraced
+        # leg touches at every sample) two more branches forbid that pass at every crossing at once.
+        points = result.metrics["self_crossing_points"]
+        branches = []
+        for group in ([points[:1]]+([points] if len(points) > BULK_CROSSINGS else [])):
+            for pick in (0,-1):
+                chosen = frozenset(keys[i] for point in group for runs in [_passes(result.segments,point)] if runs for i in runs[pick])
+                if chosen and chosen not in branches:
+                    branches.append(chosen)
+        branches.sort(key=len,reverse=True)  # the bulk branches first
+        stage(f"self-crossing route before repair {repairs+1}",result.metrics["points"])
+        for branch in branches:
+            if repairs >= MAX_LOOP_REPAIRS or time.monotonic() >= deadline or cancelled():
+                break
+            repairs += 1
+            progress({"phase":"removing self-crossing","repair":repairs})
+            child,more = solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate,stage,live,forbid=forbidden|branch,**solve)
+            attempts += [a|{"loop_repair":repairs} for a in more]
+            if child.metrics is None:
+                continue
+            if not child.metrics["self_crossings"]:
+                if best is None or child.metrics["objective_cost"] < best.metrics["objective_cost"]:
+                    best = child
+            else:
+                heapq.heappush(heap,(child.metrics["objective_cost"],serial,forbidden|branch,child))
+                serial += 1
+    if best is None:
+        return found, repairs
+    best.optimal = False
+    return best, repairs
+
+
+# --- Variable resolution: re-search stretches on finer data ------------------------------
+# Transition vertices are looked for within this distance of a fine stretch's ends (metres).
+REFINE_SEARCH_M = 500
+# Fine stretches are cut into pieces of about this length at vertices where the datasets agree (metres).
+REFINE_PIECE_M = 500
+# Times pass 1 is re-solved around a stretch the finer data show infeasible.
+MAX_REFINE_RETRIES = 2
+
+
+def route_vertices(terrain, segments, limits, start_state=(0, 0)):
+    """Segment-boundary vertices: local points, headings, along distance, and steep state (steep, recovery)."""
+    points = [segments[0].points[0]]+[s.points[-1] for s in segments]
+    headings = [segments[0].headings[0]]+[s.headings[-1] for s in segments]
+    along, states = [0.], [tuple(start_state)]
+    steep, recovery = start_state
+    for segment in segments:
+        m = evaluate_segment(terrain,segment,limits)
+        steep,recovery,_ = advance_steep(m,limits,steep,recovery)
+        along.append(along[-1]+m["distance_m"]); states.append((steep,recovery))
+    return np.asarray(points,float),headings,np.asarray(along),states
+
+
+def refinable_tiers(metadata, settings):
+    """{tier index: n} for datasets under the coarse grid that are at least 2x finer (n = coarse/fine cells)."""
+    coarse = metadata["resolution_m"]
+    found = {}
+    for tier in metadata.get("tiers") or []:
+        if tier["index"] in (metadata.get("tiers_present") or []):
+            n = int(math.floor(coarse/max(tier["native_m"],settings.refine_resolution_min_m)+1e-9))
+            if n >= 2:
+                found[tier["index"]] = n
+    return found
+
+
+def fine_window(points_proj, metadata, n, margin):
+    """Window bounds and spacing of a fine grid whose cell centres include every coarse cell centre."""
+    t = Affine(*metadata["transform"])
+    coarse = abs(t.a)
+    fine = coarse/n
+    offset = fine/2 if n % 2 == 0 else 0.
+    x0, y0 = t.c+offset, t.f-offset
+    left = x0+math.floor((points_proj[:,0].min()-margin-x0)/fine)*fine
+    right = x0+math.ceil((points_proj[:,0].max()+margin-x0)/fine)*fine
+    top = y0-math.floor((y0-points_proj[:,1].max()-margin)/fine)*fine
+    bottom = y0-math.ceil((y0-points_proj[:,1].min()+margin)/fine)*fine
+    meta_bounds = metadata["bounds"]
+    # Stay inside the search area (whole fine cells, same alignment).
+    left = max(left,x0+math.ceil((meta_bounds[0]-x0)/fine-1e-9)*fine)
+    right = min(right,x0+math.floor((meta_bounds[2]-x0)/fine+1e-9)*fine)
+    top = min(top,y0-math.ceil((y0-meta_bounds[3])/fine-1e-9)*fine)
+    bottom = max(bottom,y0-math.floor((y0-meta_bounds[1])/fine+1e-9)*fine)
+    return (left,bottom,right,top),fine
+
+
+def _to_proj(points, metadata):
+    t = Affine(*metadata["transform"])
+    origin = t*(.5,.5)
+    k = metadata.get("grid_scale_factor",1.)
+    points = np.asarray(points,float)
+    return np.column_stack([origin[0]+points[:,0]*k,origin[1]-points[:,1]*k])
+
+
+def _polyline_at(points, along, s):
+    """Point at along-distance s on a polyline (clamped)."""
+    s = min(max(s,0.),along[-1])
+    i = int(np.searchsorted(along,s,side="right"))-1
+    i = min(max(i,0),len(points)-2)
+    span = along[i+1]-along[i]
+    t = 0. if span<=0 else (s-along[i])/span
+    return points[i]+t*(points[i+1]-points[i])
+
+
+def _agreement(vertex, s, fine, offset, coarse, line, line_along, step):
+    """(height difference, grade difference %) between coarse and fine data at a vertex; None if unsampled."""
+    try:
+        zc = coarse.sample(vertex[None])[0][0]
+        zf = fine.sample((vertex+offset)[None])[0][0]
+        diff = 0.
+        for direction in (-1,1):
+            q = _polyline_at(line,line_along,s+direction*step)
+            length = float(np.linalg.norm(q-vertex))
+            if length < 1e-6:
+                continue
+            gc = (coarse.sample(q[None])[0][0]-zc)/length
+            gf = (fine.sample((q+offset)[None])[0][0]-zf)/length
+            diff = max(diff,abs(gc-gf)*100)
+    except InvalidRoute:
+        return None
+    return abs(float(zf-zc)),diff
+
+
+def refine_route(coarse, settings, segments, layers, deadline, cancelled, progress, stage, live_for, checkpoint, h_field=None):
+    """Pass 2: re-search each stretch of the coarse route that lies on finer data, on that data alone.
+
+    coarse = {"terrain", "metadata", "start", "goal", "native_m", "label"}. Stretches are runs of
+    route vertices whose coarse cell came from a refinable tier. Each is entered and left at
+    transition vertices inside the fine data where the two grids agree in height
+    (seam_tolerance_m) and along-route grade (seam_slope_tolerance_pct). Headings are fixed at both
+    ends so tangents stay continuous; a piece starts from the coarse route's steep state and must
+    arrive in one no worse, so the rest of the route stays valid. A piece is accepted when the
+    composite route passes describe_route; otherwise the coarse stretch is kept.
+    Returns (pieces, records, warnings).
+    """
+    terrain, metadata = coarse["terrain"], coarse["metadata"]
+    limits, weights = settings.constraints, settings.weights
+    tiers = refinable_tiers(metadata,settings)
+    points, headings, along, states = route_vertices(terrain,segments,limits)
+    last = len(points)-1
+    line = np.concatenate([segments[0].points[:1]]+[s.points[1:] for s in segments])
+    line_along = np.r_[0,np.cumsum(np.linalg.norm(np.diff(line,axis=0),axis=1))]
+    cells = [terrain.cell(p) for p in points]
+    tier_at = [int(terrain.datasets[c]) if terrain.datasets is not None else -1 for c in cells]
+    coarse_step = terrain.dx
+    inside = {t:distance_transform_edt(np.asarray(terrain.datasets)==t)*terrain.dx for t in set(tier_at) if t in tiers} if terrain.datasets is not None else {}
+    def coarse_piece(i, j):
+        return Piece(terrain,metadata,cells[i],cells[j],segments[i:j],dataset=tier_summary(terrain,metadata,points[i:j+1]),
+                     native_m=coarse["native_m"],resolution_m=metadata["resolution_m"])
+    def compose(accepted, cursor, extra=(), tail=True):
+        """accepted pieces (ending at vertex cursor), then extra (entry, piece, exit) with coarse gaps, then the coarse rest."""
+        pieces = list(accepted)
+        position = cursor
+        for entry,piece,exit_ in extra:
+            if entry > position:
+                pieces.append(coarse_piece(position,entry))
+            pieces.append(piece); position = exit_
+        if tail and position < last:
+            pieces.append(coarse_piece(position,last))
+        return pieces
+    # Runs of vertices on one refinable tier.
+    runs, i = [], 0
+    while i <= last:
+        t = tier_at[i]
+        j = i
+        while j+1 <= last and tier_at[j+1]==t:
+            j += 1
+        if t in tiers and j > i:
+            runs.append((t,i,j))
+        i = j+1
+    records, warnings_, accepted, cursor = [], [], [], 0
+    total = sum(along[b]-along[a] for _,a,b in runs) or 1.
+    remaining_length = total
+    for tier,a,b in runs:
+        if cancelled() or time.monotonic() >= deadline:
+            break
+        info = metadata["tiers"][tier]
+        n = tiers[tier]
+        km = f"{along[a]/1000:.2f}–{along[b]/1000:.2f} km"
+        record = {"from_m":float(along[a]),"to_m":float(along[b]),"dataset":info["label"],"native_m":info["native_m"],"status":"kept coarse"}
+        records.append(record)
+        def inside_ok(j):
+            return tier in inside and inside[tier][cells[j]] >= coarse_step-1e-9
+        entries = [a] if a==0 else [j for j in range(a,b+1) if along[j]-along[a] <= REFINE_SEARCH_M and inside_ok(j)]
+        exits = [last] if b==last else [j for j in range(b,a-1,-1) if along[b]-along[j] <= REFINE_SEARCH_M and inside_ok(j)]
+        if not entries or not exits or max(exits) <= min(entries):
+            record["reason"] = "no route vertex at least one cell inside the finer data near the stretch ends"
+            warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
+            continue
+        progress({"phase":f"refining {info['label']} stretch {km}"})
+        margin = 2*settings.corridor_width_m*metadata.get("grid_scale_factor",1.)
+        span = points[min(entries):max(exits)+1]
+        try:
+            bounds,fine_res = fine_window(_to_proj(span,metadata),metadata,n,margin)
+            window = {"bounds":bounds,"resolution_m":fine_res,"grid_scale_factor":metadata["grid_scale_factor"]}
+            dem,meta_f,_,src = prepare_dem(settings,cancelled,window=window,tiers=[info["key"]])
+        except MemoryError:
+            record["reason"] = "the fine grid does not fit the memory budget"
+            warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
+            continue
+        fine_terrain = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon)
+        offset = frame_offset(metadata,meta_f)
+        fine_h = upsample_field(h_field,terrain,fine_terrain,offset) if h_field is not None else None
+        def choose(candidates):
+            for j in candidates:
+                check = _agreement(points[j],along[j],fine_terrain,offset,terrain,line,line_along,coarse_step)
+                if check and check[0] <= settings.seam_tolerance_m and check[1] <= settings.seam_slope_tolerance_pct:
+                    return j,check
+            return None,None
+        entry,entry_check = (a,(0.,0.)) if a==0 else choose(entries)
+        exit_,exit_check = (last,(0.,0.)) if b==last else choose(exits)
+        record.update(transition_steps_m=[c[0] if c else None for c in (entry_check,exit_check)],
+                      transition_slope_diff_pct=[c[1] if c else None for c in (entry_check,exit_check)])
+        if entry is None or exit_ is None or exit_ <= entry:
+            record["reason"] = f"no transition point within {settings.seam_tolerance_m:g} m / {settings.seam_slope_tolerance_pct:g}% agreement"
+            warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
+            continue
+        # Cut the stretch into pieces of about REFINE_PIECE_M at vertices where the datasets agree, so
+        # each fine search stays small and a piece that fails keeps only itself at the coarse spacing.
+        checks = {entry:entry_check,exit_:exit_check}
+        cuts = [entry]
+        spacing = (along[exit_]-along[entry])/math.ceil((along[exit_]-along[entry])/REFINE_PIECE_M-1e-9)
+        for j in range(entry+1,exit_):
+            if along[j]-along[cuts[-1]] >= spacing and along[exit_]-along[j] >= spacing/2 and inside_ok(j):
+                check = _agreement(points[j],along[j],fine_terrain,offset,terrain,line,line_along,coarse_step)
+                if check and check[0] <= settings.seam_tolerance_m and check[1] <= settings.seam_slope_tolerance_pct:
+                    cuts.append(j); checks[j] = check
+        cuts.append(exit_)
+        record.update(from_m=float(along[entry]),to_m=float(along[exit_]),resolution_m=fine_res,pieces=[])
+        new = []
+        for u,v in zip(cuts[:-1],cuts[1:]):
+            if cancelled() or time.monotonic() >= deadline:
+                break
+            share = (along[v]-along[u])/max(remaining_length,1e-9)
+            budget = max(0.,deadline-time.monotonic())*min(share,1.)
+            remaining_length = max(remaining_length-(along[v]-along[u]),1e-9)
+            outcome = _search_piece(u,v,points,headings,states,line,line_along,along,last,fine_terrain,meta_f,offset,settings,limits,weights,
+                                    accepted,new,cursor,compose,segments,metadata,budget,cancelled,progress,live_for,info,fine_res,fine_h)
+            record["pieces"].append({k:v_ for k,v_ in outcome.items() if k!="piece"})
+            if outcome.get("piece") is None:
+                continue
+            outcome["piece"].seam_slope_diff_pct = max(checks[u][1],checks[v][1])
+            new.append((u,outcome["piece"],v))
+            stage(f"{info['label']} piece {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m",
+                  to_wgs84([p for s in outcome["piece"].segments for p in s.points[::4]],meta_f))
+        failed = [o for o in record["pieces"] if o.get("status")!="refined"]
+        if new:
+            record["status"] = "refined" if not failed else "partly refined"
+            accepted = compose(accepted,cursor,new,tail=False)
+            cursor = new[-1][2]
+            checkpoint(compose(accepted,cursor))
+        else:
+            record["status"] = ("infeasible on finer data" if any(o.get("status") in ("infeasible","corridor_exhausted") for o in failed)
+                                else "kept coarse")
+        if failed:
+            reasons = sorted({o.get("reason") or o.get("status") for o in failed})
+            record["reason"] = "; ".join(reasons)
+            done = f": {len(new)} of {len(record['pieces'])} pieces refined, the rest" if new else ""
+            warnings_.append(f"{info['label']} stretch at {km}{done} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
+    return compose(accepted,cursor),records,warnings_
+
+
+def upsample_field(field, coarse, fine, offset):
+    """A coarse-grid field bilinearly sampled at each fine cell centre (fine local = coarse local + offset);
+    0 wherever any surrounding coarse value is 0 (unreached), so it never raises a heuristic there."""
+    from scipy.ndimage import map_coordinates
+    rows, cols = np.mgrid[:fine.elevation.shape[0],:fine.elevation.shape[1]]
+    y = (rows*fine.dy-offset[1])/coarse.dy
+    x = (cols*fine.dx-offset[0])/coarse.dx
+    values = map_coordinates(field,[y,x],order=1,mode="nearest")
+    unreached = map_coordinates((field <= 0).astype(float),[y,x],order=1,mode="nearest") > 0
+    return np.where(unreached,0.,values)
+
+
+def _search_piece(u, v, points, headings, states, line, line_along, along, last, fine_terrain, meta_f, offset, settings, limits, weights,
+                  accepted, new, cursor, compose, segments, metadata, budget, cancelled, progress, live_for, info, fine_res, fine_h=None):
+    """Search one fine piece between coarse vertices u and v, widening its corridor; accept it only if the composite validates.
+
+    fine_h (the screen's cost-to-goal on the fine grid) guides it: the cost from x to the piece's end
+    v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate."""
+    start_f, goal_f = fine_terrain.cell(points[u]+offset), fine_terrain.cell(points[v]+offset)
+    outcome = {"from_m":float(along[u]),"to_m":float(along[v]),"status":"not searched"}
+    if not (fine_terrain.valid_cell(*start_f) and fine_terrain.valid_cell(*goal_f)):
+        outcome.update(status="infeasible",reason="a transition cell has no fine data or is blocked")
+        return outcome
+    # The rest of the route is a barrier (search only), so the splice cannot cross it.
+    lo, hi = along[u], along[v]
+    rest = [line[line_along <= lo+1e-9]+offset, line[line_along >= hi-1e-9]+offset]
+    for p in accepted:
+        rest.append(np.concatenate([s.points for s in p.segments])+frame_offset(p.metadata,meta_f))
+    for _,p,_ in new:
+        rest.append(np.concatenate([s.points for s in p.segments])+frame_offset(p.metadata,meta_f))
+    shape = fine_terrain.elevation.shape
+    dx, dy = fine_terrain.dx, fine_terrain.dy
+    lines = [{"type":"LineString","coordinates":r.tolist()} for r in rest if len(r) >= 2]
+    restricted = fine_terrain
+    if lines:
+        mask = rasterize(lines,out_shape=shape,transform=Affine(dx,0,-dx/2,0,dy,-dy/2),all_touched=True,dtype="uint8").astype(bool)
+        rr, cc = np.ogrid[:shape[0],:shape[1]]
+        clear = 1.5*metadata["resolution_m"]/metadata.get("grid_scale_factor",1.)
+        for r0,c0 in (start_f,goal_f):
+            mask &= np.hypot((rr-r0)*dy,(cc-c0)*dx) > clear
+        restricted = fine_terrain.with_blocked(fine_terrain.blocked | mask)
+    stretch = line[(line_along >= lo-1e-9) & (line_along <= hi+1e-9)]+offset
+    h_start = None if u==0 else heading_index(headings[u],dx,dy,settings.construction)
+    h_goal = None if v==last else heading_index(headings[v],dx,dy,settings.construction)
+    deadline = time.monotonic()+budget
+    piece_h = None
+    if fine_h is not None and (v == last or fine_h[goal_f] > 0):
+        piece_h = np.where(fine_h > 0, np.maximum(fine_h-fine_h[goal_f], 0.), 0.)
+    # The coarse stretch re-measured on the fine data: when it holds there it is the incumbent to beat;
+    # when it breaks a limit, the finer data have shown the coarse line is not buildable as drawn.
+    # Re-sampled at the fine spacing, so its checks see the fine terrain between coarse samples.
+    shifted = [resample(translated(seg,offset),min(dx,dy)/4) for seg in segments[u:v]]
+    # Start from the coarse route's steep state at u; arrive no worse than its state at v.
+    start_state, goal_state = states[u], (None if v==last else states[v])
+    incumbent = None
+    try:
+        end = validate_route(restricted,shifted,start_f,goal_f,limits,weights,start_state)["end_state"]
+        if goal_state is None or end[0]==0 or (end[0] <= goal_state[0] and end[1] >= goal_state[1]):
+            incumbent = shifted
+    except InvalidRoute as exc:
+        outcome["coarse_line_on_fine_data"] = str(exc)
+    outcome.setdefault("coarse_line_on_fine_data","valid" if incumbent else "arrives in a worse steep state")
+    for attempt,multiplier in enumerate((1,2,4)):
+        remaining = max(0.,deadline-time.monotonic())
+        if cancelled() or remaining <= 0:
+            outcome.setdefault("reason","refinement time ran out")
+            if outcome["status"]=="not searched":
+                outcome["status"] = "time_limit"
+            return outcome
+        corridor = corridor_mask(stretch.tolist(),shape,dx,dy,settings.corridor_width_m*multiplier)
+        progress({"phase":f"refining {info['label']} {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m"+(f" (×{multiplier} corridor)" if multiplier>1 else "")})
+        args = dict(construction=settings.construction,memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,progress=progress,
+                    corridor=corridor,start_heading=h_start,goal_heading=h_goal,start_state=start_state,goal_state=goal_state,
+                    live=live_for(fine_terrain,meta_f),h_field=piece_h)
+        share = remaining/(3-attempt)
+        seed = None
+        if incumbent is None:
+            # A quick weighted search supplies an incumbent that prunes the exact corridor search.
+            seed = search(restricted,start_f,goal_f,limits,weights,time_limit_s=share*.3,heuristic_weight=3,**args)
+        start_route = incumbent if incumbent is not None else (seed.segments if seed is not None and seed.metrics else None)
+        found = search(restricted,start_f,goal_f,limits,weights,time_limit_s=max(0.,share-(seed.runtime_s if seed else 0.)),
+                       incumbent=start_route,**args)
+        outcome.update(status=found.status,expanded=found.expanded+(seed.expanded if seed else 0),
+                       runtime_s=found.runtime_s+(seed.runtime_s if seed else 0.),corridor_multiplier=multiplier)
+        if found.metrics is None:
+            continue
+        piece = Piece(fine_terrain,meta_f,start_f,goal_f,found.segments,dataset=info["label"],native_m=info["native_m"],resolution_m=fine_res,
+                      refined=True,start_state=start_state)
+        trial = compose(accepted,cursor,list(new)+[(u,piece,v)])
+        route = describe_route(trial,settings,metadata)
+        if route["validated"] and not route["metrics"]["self_crossings"]:
+            outcome.update(status="refined",cost=route["cost"])
+            outcome["piece"] = piece
+            return outcome
+        outcome.update(status="validation_failed",reason="; ".join(route.get("validation_errors") or ["the spliced route crosses itself"]))
+    if "reason" not in outcome:
+        line_note = outcome.get("coarse_line_on_fine_data")
+        outcome["reason"] = ("the finer data show no route within the corridor" if outcome["status"] in ("infeasible","corridor_exhausted")
+                             else f"the fine search ended with {outcome['status']}")
+        if line_note and line_note != "valid":
+            outcome["reason"] += f" (the coarse line breaks a limit there: {line_note})"
+    return outcome
+
+
+def live_snapshot(visits, points, terrain, metadata):
+    """Explored-area heat map (PNG data URL) and the leading partial route, in WGS84, for the live view."""
+    import base64
+    rows, cols = terrain.elevation.shape
+    v_rows, v_cols = visits.shape
+    t = Affine(*metadata["transform"])
+    transform = Affine(t.a*cols/v_cols,0,t.c,0,t.e*rows/v_rows,t.f)
+    seen = visits > 0
+    level = np.zeros(visits.shape)
+    if seen.any():
+        level[seen] = np.log1p(visits[seen])/np.log1p(visits.max())
+    rgba = np.zeros((4,)+visits.shape,np.uint8)
+    rgba[0], rgba[1], rgba[2] = 230, (180-120*level).astype(np.uint8), 40
+    rgba[3] = np.where(seen,60+140*level,0).astype(np.uint8)
+    image = _png(rgba,transform,metadata["crs"])
+    return {"visits":{"url":"data:image/png;base64,"+base64.b64encode(image["png"]).decode(),"bounds":image["bounds"]},
+            "frontier":to_wgs84(points,metadata),"expanded":int(visits.sum())}
+
+
+def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, publish=lambda x:None, session=None,
+                min_resolution_m=None, escalate=ESCALATE):
+    """One validated route minimising the weighted cost; it escalates to a harder profile when none is found.
+
+    min_resolution_m coarsens the resolved resolution to at least that value (never finer than the
+    data); escalate lists the search statuses that retry under a harder profile. With
+    resolution_m = auto (and no min_resolution_m), stretches on data at least 2x finer than the
+    search grid are re-searched at that data's spacing (refine_route).
+    """
+    settings.validate()
+    requested = settings
+    settings = replace(settings,memory_limit_mb=settings.memory_limit_mb or psutil.virtual_memory().available*.6/1024**2)
+    began = time.monotonic()
+    refine_requested = requested.resolution_m==AUTO and not min_resolution_m
+    phases = ["whole-area screen: relaxed forward/backward cost fields","incumbent: lattice A* in a band around the best relaxed route",
+              "viable region and distinct corridors (alternatives)","lattice A* per corridor band, guided by the screen (never claims optimality)",
+              "whole-area A* proof seeded with the best route (optimal only if it completes)"]
+    if refine_requested:
+        phases.append("re-search of stretches on finer data at their own spacing (never claims optimality)")
+    profiles = list(PROFILES)
+    attempts_max = len(profiles)-profiles.index(settings.profile)
+    budget_note = (f"time_limit_s per corridor and for the proof of each profile attempt; at most {screen.MAX_CORRIDORS if settings.alternatives else 1} "
+                   f"corridors, {attempts_max} profile attempt(s)")
+    if refine_requested:
+        budget_note += (f"; refinement adds up to one more time_limit_s, and each of up to {MAX_REFINE_RETRIES} re-solves around a stretch "
+                        "the finer data reject adds one more")
+    result = {"status":"preparing","settings":requested.to_dict(),"model":{"version":"4.0.0","graph":"16-heading state lattice" if settings.construction else "8-neighbor grid","steep_state_quantum_m":1,"phases":phases,"validator":validation.VERSION,
+              "budget":budget_note},
+              "routes":[],"warnings":["Hiking profiles are provisional planning presets; alignments require field assessment."]}
+    native = 0.
+    try:
+        progress({"phase":"preparing data"})
+        settings,layers,acquisition = acquire_data(settings,cancelled=cancelled,progress=progress,session=session)
+        native = acquisition["auto"].get("native_m") or 0.
+        if min_resolution_m and settings.resolution_m < min_resolution_m:
+            settings = replace(settings,resolution_m=float(min_resolution_m))
+            acquisition["auto"]["resolution_m"] = settings.resolution_m
+        if refine_requested:
+            # The whole-area screen and corridor searches run on a grid of at least SCREEN_MIN_M and at most
+            # SCREEN_MAX_CELLS cells; finer data are averaged into it and re-searched per stretch.
+            screen_m = max(settings.resolution_m,screen.SCREEN_MIN_M)
+            while grid_estimate(replace(settings,resolution_m=screen_m))["cells"] > screen.SCREEN_MAX_CELLS:
+                screen_m = nice_resolution(screen_m*1.25)
+            if screen_m != settings.resolution_m:
+                acquisition["auto"]["screen_from_m"] = settings.resolution_m
+                settings = replace(settings,resolution_m=float(screen_m))
+                acquisition["auto"]["resolution_m"] = settings.resolution_m
+        result.update(auto=acquisition["auto"],acquisition={k:v for k,v in acquisition.items() if k not in ("auto","warnings")})
+        result["warnings"] += acquisition["warnings"]
+        result["acquisition_s"] = time.monotonic()-began
+        progress({"phase":"preparing elevation"})
+        dem,metadata,(start,goal),source = prepare_dem(settings,cancelled)
+        if cancelled():
+            raise InterruptedError("Cancelled")
+        terrain = terrain_with_layers(dem,metadata,layers,source,settings.search_polygon)
+    except FileNotFoundError as exc:
+        return result | {"status":"missing_data","error":str(exc)}
+    except MemoryError as exc:
+        return result | {"status":"memory_limit","error":str(exc),"recommendation":memory_recommendation(settings,native)}
+    except InterruptedError:
+        return result | {"status":"cancelled"}
+    result.update(metadata=metadata,layers=layers,preparation_s=time.monotonic()-began,status="searching")
+    result.setdefault("auto",{})["availability"] = [{"tier":t["index"],"label":t["label"],"native_m":t["native_m"],"lidar":t["lidar"],
+                                                     "fraction":float((np.asarray(source)==t["index"]).mean())} for t in metadata["tiers"]
+                                                    if t["index"] in metadata["tiers_present"]]
+    if result.get("auto",{}).get("dataset") not in (None,"manual"):
+        auto = result["auto"]
+        result["warnings"].append(f"Automatic terrain: {auto['dataset']} → resolution {settings.resolution_m:g} m, buffer {settings.buffer_m:g} m.")
+    unavailable = [name for name,layer in layers.items() if layer["status"]!="available"]
+    if unavailable:
+        result["warnings"].append("Unavailable geographic layers: "+", ".join(unavailable)+". Routes are evaluated only against loaded data.")
+    if metadata.get("skipped_sources"):
+        result["warnings"].append("Skipped elevation sources: "+"; ".join(f"{s['path']} ({s['reason']})" for s in metadata["skipped_sources"]))
+    if any(t["label"]==MRDEM_LABEL for t in metadata["tiers"] if t["index"] in metadata["tiers_present"]):
+        result["warnings"].append("The national 30 m DEM fills gaps in finer data; where it meets CDED both are coarse, and the join is corrected but not verified ground.")
+    inside_area = polygon_mask(settings.search_polygon,metadata,terrain.elevation.shape) if settings.search_polygon else None
+    blocked_endpoint = False
+    for label,cell in (("Start",start),("End",goal)):
+        if terrain.blocked[cell]:
+            blocked_endpoint = True
+            reason = ("unknown elevation" if not np.isfinite(terrain.elevation[cell]) else
+                      "the drawn search area's edge (its cell centre lies outside)" if inside_area is not None and not inside_area[cell] else
+                      "mapped water or another barrier")
+            result["warnings"].append(f"{label} cell is blocked by {reason}; move the endpoint.")
+    sampling_warning = f"Elevation sampling is {settings.resolution_m:g} m; finer output geometry does not create finer terrain information."
+    result["warnings"].append(sampling_warning)
+    if settings.resolution_m > 10:
+        result["warnings"].append(f"Optimality holds for this {settings.resolution_m:g} m terrain model only: benches, gullies and rock bands narrower than "
+                                  f"about {2*settings.resolution_m:g} m are invisible. Re-check a chosen corridor at 5–10 m with LiDAR before relying on it.")
+    publish(result)
+    def stage(label, coordinates):
+        progress({"stage":{"label":label,"coordinates":[[round(x,7),round(y,7)] for x,y in decimate(coordinates)]}})
+    local_stage = lambda label,points: stage(label,to_wgs84(points,metadata)) if len(points) else None
+    def live_for(grid_terrain, grid_metadata):
+        if not settings.live_view:
+            return None
+        return lambda visits,points: progress({"live":live_snapshot(visits,points,grid_terrain,grid_metadata)})
+    coarse_live = live_for(terrain,metadata)
+    search_began = time.monotonic()
+    h0 = math.hypot((goal[0]-start[0])*terrain.dy,(goal[1]-start[1])*terrain.dx)
+    extent = (abs(goal[1]-start[1])*terrain.dx,abs(goal[0]-start[0])*terrain.dy)
+    route_settings = settings
+    tried = []
+    coarse_label = lambda segments: tier_summary(terrain,metadata,[s.points[0] for s in segments]+[segments[-1].points[-1]]) if segments else ""
+    while True:
+        progress({"phase":"searching","profile":route_settings.profile})
+        def publish_candidate(segments,metrics,route_settings=route_settings):
+            # Checkpoints keep the newest valid geometry even if the worker exits.
+            route = describe_route(Piece(terrain,metadata,start,goal,segments,dataset=coarse_label(segments),native_m=native,
+                                         resolution_m=settings.resolution_m),route_settings)
+            stage(f"candidate · cost {route['cost']:.0f} ({route_settings.profile})",route["coordinates"])
+            if route["validated"]:
+                publish(result | {"routes":[route | {"optimal":False,"status":"searching"}]})
+        # Every corridor (and the proof) of each profile attempt gets the full time_limit_s.
+        solved,screened = screen_and_solve(terrain,start,goal,route_settings,cancelled,progress,publish_candidate,local_stage,coarse_live)
+        primary = min((e for e in solved if usable(e["found"])),key=lambda e:e["found"].metrics["objective_cost"],default=solved[0] if solved else None)
+        found = primary["found"] if primary else SearchResult(screened["status"])
+        tried.append({"profile":route_settings.profile,"status":found.status,"expanded":sum(e["found"].expanded for e in solved),
+                      "runtime_s":screened.get("total_s"),"loop_repairs":sum(e["repairs"] for e in solved),"corridors":len(solved),
+                      "diagnosis":screened.get("diagnosis")})
+        harder = harder_profile(route_settings.profile)
+        if found.metrics is not None or found.status not in escalate or blocked_endpoint or harder is None or cancelled():
+            break
+        progress({"phase":f"no route under {route_settings.profile}; trying {harder}"})
+        limits = Constraints(**PROFILES[harder])
+        if not settings.construction:
+            limits = replace(limits,min_turn_radius_m=0)  # grid search has no turn constraint
+        route_settings = replace(route_settings,profile=harder,constraints=limits)
+    mask = screened.pop("viable_mask",None)
+    result["screen"] = screened
+    if mask is not None:
+        result["screen"]["overlay"] = viable_overlay(mask,metadata)
+    diagnosis = screened.get("diagnosis")
+    if diagnosis:
+        needed = diagnosis["min_max_grade_pct"]
+        result["warnings"].append(f"Under {route_settings.profile} no line joins the endpoints even with relaxed turns: " + (
+            f"the gentlest possible route needs a maximum grade of at least {needed:.1f}% (limit {route_settings.constraints.max_grade_pct:g}%)."
+            if needed is not None else "barriers or side slopes separate them at every grade."
+            if not diagnosis["reachable_without_side_slope_limit"] else "the side-slope limit separates them."))
+    record = {"profile":route_settings.profile,"status":found.status,"optimal":found.optimal,"expanded":found.expanded,"runtime_s":found.runtime_s,
+              "peak_memory_mb":found.peak_memory_mb,"lower_bound":found.lower_bound,"corridor_attempts":primary["attempts"] if primary else [],
+              "profile_attempts":tried}
+    result["search"] = record
+    unusable = found.status=="infeasible" if found.metrics is None else bool(found.metrics["self_crossings"])
+    if unusable and settings.construction and not blocked_endpoint and not cancelled():
+        record["grid_check"],grid_route = grid_check(terrain,start,goal,route_settings,cancelled,progress)
+        result["warnings"].append(grid_check_warning(record["grid_check"],route_settings,settings.resolution_m))
+        rounded = grid_fallback(terrain,start,goal,route_settings,grid_route,cancelled)
+        record["grid_check"]["fallback"] = rounded is not None
+        if rounded is not None:
+            found = SearchResult("grid_fallback",segments=rounded[0],metrics=rounded[1])
+            primary = {"found":found,"repairs":primary["repairs"] if primary else 0,"attempts":[],"corridor":None,"solve":{}}
+            solved = [primary]
+            result["warnings"].append(f"Reported route: the 8-direction route with its corners rounded to {route_settings.constraints.min_turn_radius_m:g} m "
+                                      "and re-validated. It is a fallback, not an optimised trail alignment.")
+    status = found.status
+    cost = None
+
+    def finish(entry):
+        """Route dict for one corridor's result: refinement on finer data, validation and its warnings."""
+        found, repairs, warnings_ = entry["found"], entry["repairs"], []
+        own = {"warnings":warnings_}
+        corridor_record = {}
+        coarse_piece = Piece(terrain,metadata,start,goal,found.segments,dataset=coarse_label(found.segments),native_m=native,resolution_m=settings.resolution_m)
+        pieces = [coarse_piece]
+        refined = False
+        if (refine_requested and refinable_tiers(metadata,route_settings) and found.segments and not found.metrics["self_crossings"]
+                and found.status not in ("cancelled","memory_limit") and not cancelled()):
+            pieces,refined = refine_with_retries(terrain,metadata,start,goal,route_settings,found,layers,native,settings,corridor_record,own,
+                                                 cancelled,progress,stage,local_stage,live_for,coarse_live,publish,solve=entry.get("solve"))
+        route = describe_route(pieces,route_settings,metadata)
+        if refined and not route["validated"]:
+            pieces, refined = [coarse_piece], False
+            route = describe_route(pieces,route_settings,metadata)
+            warnings_.append("The refined route failed the export check; the coarse route is reported instead.")
+        route.update(optimal=found.optimal and route["validated"] and not refined,status=found.status,
+                     corridor_id=entry["corridor"]["id"] if entry.get("corridor") else None,search=corridor_record)
+        if refined:
+            corridor_record["coarse_optimal"] = found.optimal
+            note = sampling_note(route)
+            if note:
+                route["sampling_note"] = note
+        if route_settings.profile != settings.profile:
+            route["escalated_from"] = settings.profile
+        if repairs:
+            route["loop_repairs"] = repairs
+            warnings_.append("The route crossed its own track; " + (
+                f"a non-crossing route was found after {repairs} re-search(es) that forbid one pass through a crossing. Optimality is not proven."
+                if found.status!="grid_fallback" and not found.metrics["self_crossings"] else
+                f"{repairs} re-search(es) could not remove the crossing; the rounded 8-direction route is reported instead."
+                if found.status=="grid_fallback" else f"{repairs} re-search(es) could not remove the crossing, so the route is not exportable."))
+        route["warnings"] = warnings_
+        return route
+
+    candidates = sorted((e for e in solved if e["found"].metrics is not None),key=lambda e:(not usable(e["found"]),e["found"].metrics["objective_cost"]))
+    routes = []
+    for i,entry in enumerate(candidates):
+        if i and (cancelled() or not usable(entry["found"])):
+            continue
+        progress({"phase":f"finishing route {i+1} of {len(candidates)}"})
+        routes.append(finish(entry))
+    if routes:
+        # Rank by validated cost; alternatives must be validated and within the viability threshold of the best.
+        routes.sort(key=lambda r:(not r["validated"],r["cost"]))
+        best_cost = routes[0]["cost"]
+        keep, discarded = [routes[0]], []
+        for route in routes[1:]:
+            gap = (route["cost"]/best_cost-1)*100
+            if route["validated"] and gap <= settings.max_cost_increase_pct+1e-9:
+                keep.append(route)
+            else:
+                discarded.append({"corridor_id":route["corridor_id"],"cost":route["cost"],"validated":route["validated"],"gap_pct":gap})
+        result["screen"]["discarded"] = discarded
+        for rank,route in enumerate(keep,1):
+            route.update(rank=rank,gap_pct=(route["cost"]/best_cost-1)*100)
+        best = keep[0]
+        best_entry = next(e for e in candidates if e["found"].metrics["objective_cost"] is not None and
+                          (e.get("corridor") or {}).get("id")==best["corridor_id"])
+        found = best_entry["found"]
+        record.update(best.pop("search"),optimal=found.optimal,status=found.status,loop_repairs=best_entry["repairs"])
+        for route in keep[1:]:
+            route.pop("search",None)
+        result["warnings"] += best.pop("warnings")
+        if best.pop("sampling_note",None):
+            result["warnings"] = [sampling_note(best) if w==sampling_warning else w for w in result["warnings"]]
+        if best.get("escalated_from"):
+            result["warnings"].append(f"No route under {settings.profile} ({tried[0]['status']}); found under {route_settings.profile}. "
+                                      "Escalated searches use that profile's preset limits, not custom constraint overrides.")
+        if len(keep) > 1:
+            result["warnings"].append(f"{len(keep)-1} alternative corridor(s) within {settings.max_cost_increase_pct:g}% of the best route's cost are listed after it.")
+        if not result["screen"].get("complete",True):
+            result["warnings"].append(f"More than {screen.MAX_CORRIDORS} distinct corridors are viable; only the cheapest by the screen were searched "
+                                      f"({result['screen']['unrepresented_area_km2']:.2f} km² of the viable region unrepresented).")
+        if result["screen"].get("missed_by_screen"):
+            result["warnings"].append("The whole-area proof found a cheaper route outside every screened corridor; it is reported, and the screen margins may need recalibration.")
+        result["routes"] = keep
+        cost = best["cost"]
+        if found.status not in ("cancelled","memory_limit"):
+            status = "valid" if best["validated"] else "validation_failed"
+        bound, edge = exit_bound(terrain,start,goal,route_settings.weights,max_grade_pct=route_settings.constraints.max_grade_pct), edge_distance(found.metrics["points"],terrain)
+        best["area_sufficient"] = bound>=found.metrics["objective_cost"]
+        record.update(exit_lower_bound=bound,edge_distance_m=edge,area_sufficient=best["area_sufficient"])
+        if not best["area_sufficient"]:
+            margin = proving_margin(terrain,start,goal,settings.weights,found.metrics["objective_cost"])
+            record["proving_margin_m"] = margin
+            if settings.search_polygon or settings.bounds:
+                result["warnings"].append(f"The drawn search area may be limiting the route: it comes within {edge:.0f} m of the area's edge, and a "
+                                          "completed search could not rule out a better route outside it.")
+            else:
+                result["warnings"].append(f"Search area not proven large enough; the route comes within {edge:.0f} m of its edge. Growing the area by about "
+                                          f"{math.ceil(margin/100)*100:.0f} m on every side (buffer_m ≈ {math.ceil((settings.buffer_m+margin)/100)*100:.0f}) would let a completed search rule out a better route outside it.")
+    elif len(tried) > 1:
+        result["warnings"].append(f"No route under any profile from {settings.profile} to {route_settings.profile} ("+", ".join(f"{t['profile']}: {t['status']}" for t in tried)+").")
+    if found.status in ("time_limit","memory_limit") and not found.optimal:
+        recommendation = budget_recommendation(settings,record,cost,h0,extent,native)
+        if recommendation:
+            result["recommendation"] = recommendation
+            result["warnings"].append(f"The search did not finish within its {settings.time_limit_s:g} s budget. Estimated to finish: resolution_m={recommendation['resolution_m']:g}, "
+                                      f"buffer_m={recommendation['buffer_m']:g} ({recommendation['reason']}; an estimate, not a guarantee).")
+    # An interrupted run reports the interruption; a completed candidate stays in routes.
+    result["status"] = status
+    result["search_s"] = time.monotonic()-search_began
+    result["total_s"] = time.monotonic()-began
+    return result
+
+
+# Longest side (pixels) of the viable-region overlay.
+OVERLAY_SIDE = 1000
+
+
+def viable_overlay(mask, metadata):
+    """The viable region as a translucent PNG data URL with WGS84 bounds, like the live view."""
+    import base64
+    step = max(1,math.ceil(max(mask.shape)/OVERLAY_SIDE))
+    small = mask[::step,::step]
+    t = Affine(*metadata["transform"])
+    transform = Affine(t.a*step,0,t.c,0,t.e*step,t.f)
+    rgba = np.zeros((4,)+small.shape,np.uint8)
+    rgba[0], rgba[1], rgba[2] = 214, 120, 30
+    rgba[3] = np.where(small,90,0).astype(np.uint8)
+    image = _png(rgba,transform,metadata["crs"])
+    return {"url":"data:image/png;base64,"+base64.b64encode(image["png"]).decode(),"bounds":image["bounds"]}
+
+
+def grid_check(terrain, start, goal, route_settings, cancelled, progress):
+    """8-neighbour search under the same limits, without a turn radius.
+
+    Run when the lattice search exhausts its graph, or its only route crosses itself: it tells
+    "this terrain model has no route" from "the lattice's turns could not form one". Diagnostic
+    only; its route is not reported.
+    """
+    progress({"phase":"no route found; checking with an 8-direction grid search"})
+    found = search(terrain,start,goal,replace(route_settings.constraints,min_turn_radius_m=0),route_settings.weights,construction=False,
+                   time_limit_s=min(GRID_CHECK_S,route_settings.time_limit_s),memory_limit_mb=route_settings.memory_limit_mb,cancelled=cancelled)
+    return {"status":found.status,"length_m":found.metrics["distance_m"] if found.metrics else None,
+            "self_crossings":found.metrics["self_crossings"] if found.metrics else None,"expanded":found.expanded,"runtime_s":found.runtime_s}, found
+
+
+# Fallback corners are rounded slightly wider than min_turn_radius_m, so the cubic's peak curvature stays inside it.
+ROUNDING_MARGIN = 1.05
+# Grade/side-slope tightening (percentage points) of the 8-direction re-searches tried when a rounded
+# route breaks a limit: rounding moves the line up to a metre, which can reach a steeper sample.
+FALLBACK_MARGINS_PCT = (1, 2, 4)
+
+
+def grid_fallback(terrain, start, goal, route_settings, grid_route, cancelled):
+    """Rounded 8-direction route meeting every limit, or None. When rounding breaks a grade or
+    side-slope limit, the 8-direction search is repeated under limits tightened by each of
+    FALLBACK_MARGINS_PCT (within GRID_CHECK_S), and its rounded route is validated against the real ones."""
+    limits = route_settings.constraints
+    deadline = time.monotonic()+min(GRID_CHECK_S,route_settings.time_limit_s)
+    for margin in (0,)+FALLBACK_MARGINS_PCT:
+        if margin:
+            if cancelled() or time.monotonic() >= deadline:
+                return None
+            tight = replace(limits,min_turn_radius_m=0,max_grade_pct=limits.max_grade_pct-margin,
+                            sustained_grade_pct=max(limits.sustained_grade_pct-margin,0),max_side_slope_pct=limits.max_side_slope_pct-margin)
+            grid_route = search(terrain,start,goal,tight,route_settings.weights,construction=False,time_limit_s=deadline-time.monotonic(),
+                                memory_limit_mb=route_settings.memory_limit_mb,cancelled=cancelled)
+        if grid_route.metrics is None:
+            return None
+        if grid_route.metrics["self_crossings"]:
+            continue
+        rounded = round_corners(terrain,start,goal,grid_route.segments,limits,route_settings.weights)
+        if rounded is not None and not rounded[1]["self_crossings"]:
+            return rounded
+    return None
+
+
+def round_corners(terrain, start, goal, segments, limits, weights):
+    """Turn an 8-direction route into one meeting min_turn_radius_m: straight legs joined by arcs.
+
+    Collinear grid steps are merged into legs; each corner is replaced by a cubic approximating a
+    circular arc of radius min_turn_radius_m*ROUNDING_MARGIN (tangent length R*tan(turn/2), arm
+    4/3*R*tan(turn/4)), which must fit within half of each adjacent leg. Returns (segments,
+    metrics) from validate_route, or None when a corner cannot be rounded or the rounded line
+    breaks a limit. Never optimal: it is a fallback for when the lattice finds no usable route.
+    """
+    points = [segments[0].points[0]]+[s.points[-1] for s in segments]
+    legs = [np.asarray(points[0],float)]
+    for p in points[1:]:
+        p = np.asarray(p,float)
+        if len(legs) >= 2:
+            a, b = legs[-2], legs[-1]
+            if abs((b-a)[0]*(p-b)[1]-(b-a)[1]*(p-b)[0]) < 1e-9 and np.dot(b-a,p-b) > 0:
+                legs[-1] = p
+                continue
+        legs.append(p)
+    radius = limits.min_turn_radius_m*ROUNDING_MARGIN
+    spacing = min(terrain.dx,terrain.dy)/4
+    out, cursor = [], legs[0]
+    for i in range(1,len(legs)-1):
+        a, b, c = legs[i-1], legs[i], legs[i+1]
+        h0, h1 = math.atan2(*(b-a)[::-1]), math.atan2(*(c-b)[::-1])
+        turn = abs(math.atan2(math.sin(h1-h0),math.cos(h1-h0)))
+        if radius <= 0 or turn < 1e-9:
+            continue
+        if turn > math.radians(170):
+            return None
+        tangent = radius*math.tan(turn/2)
+        if tangent > min(np.linalg.norm(b-a),np.linalg.norm(c-b))/2:
+            return None
+        p0, p1 = b-tangent*(b-a)/np.linalg.norm(b-a), b+tangent*(c-b)/np.linalg.norm(c-b)
+        if np.linalg.norm(p0-cursor) > 1e-9:
+            out.append(straight(cursor,p0,spacing))
+        out.append(bezier(p0,p1,h0,h1,spacing,arm=4/3*radius*math.tan(turn/4)))
+        cursor = p1
+    if radius <= 0:
+        out = [straight(legs[i],legs[i+1],spacing) for i in range(len(legs)-1)]
+    elif np.linalg.norm(legs[-1]-cursor) > 1e-9:
+        out.append(straight(cursor,legs[-1],spacing))
+    try:
+        return out, validate_route(terrain,out,start,goal,limits,weights)
+    except InvalidRoute:
+        return None
+
+
+def grid_check_warning(check, route_settings, resolution_m):
+    profile = route_settings.profile
+    if check["status"]=="valid":
+        crossing = " (it crosses itself too)" if check.get("self_crossings") else ""
+        return (f"No usable route was found under {profile}, but an 8-direction grid search (straight steps, no turn radius) found one of "
+                f"{check['length_m']/1000:.1f} km{crossing} within the same grade, steep-section and side-slope limits: a route probably exists that "
+                "the trail search's turns could not form here. Try a finer resolution_m or a wider search area.")
+    if check["status"]=="infeasible":
+        return (f"An 8-direction grid search under the same limits also found no route, so this {resolution_m:g} m terrain model has none "
+                f"under {profile}. Finer data, a wider search area or other endpoints may change that.")
+    return f"An 8-direction grid search under the same limits did not finish ({check['status']}), so it is unknown whether a route exists."
+
+
+def refine_with_retries(terrain, metadata, start, goal, route_settings, found, layers, native, settings, record, result,
+                        cancelled, progress, stage, local_stage, live_for, coarse_live, publish, solve=None):
+    """Refine the coarse route; if finer data reject a stretch, re-solve pass 1 around it and refine again.
+
+    Each re-solve blocks the coarse cells under the rejected stretches (search only) and gets a
+    fresh time_limit_s; refinement shares one time_limit_s across all attempts. The attempt with
+    the fewest rejected stretches (then the lowest cost) wins. solve (corridor, h_field) keeps the
+    re-solves inside the route's corridor. Returns (pieces, refined).
+    """
+    solve = solve or {}
+    refine_deadline = time.monotonic()+settings.time_limit_s
+    def checkpoint(pieces):
+        route = describe_route(pieces,route_settings,metadata)
+        if route["validated"]:
+            publish(result | {"routes":[route | {"optimal":False,"status":"refining"}]})
+    coarse = {"terrain":terrain,"metadata":metadata,"start":start,"goal":goal,"native_m":native}
+    attempts, restricted, segments = [], terrain, found.segments
+    best = None
+    for attempt in range(MAX_REFINE_RETRIES+1):
+        progress({"phase":"refining stretches on finer data"+(f" (re-solve {attempt})" if attempt else "")})
+        pieces,records,warnings_ = refine_route(coarse,route_settings,segments,layers,refine_deadline,cancelled,progress,stage,live_for,checkpoint,
+                                                h_field=solve.get("h_field"))
+        rejected = [r for r in records if r["status"]=="infeasible on finer data"]
+        route = describe_route(pieces,route_settings,metadata)
+        score = (len(rejected),not route["validated"],route["cost"])
+        attempts.append({"attempt":attempt,"stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
+        if best is None or score < best[0]:
+            best = (score,pieces,warnings_)
+        if not rejected or attempt==MAX_REFINE_RETRIES or cancelled() or time.monotonic() >= refine_deadline:
+            break
+        # Block the coarse cells under the rejected stretches and solve pass 1 again.
+        blocked = restricted.blocked.copy()
+        rr, cc = np.ogrid[:blocked.shape[0],:blocked.shape[1]]
+        keep = np.zeros(blocked.shape,bool)
+        for r0,c0 in (start,goal):
+            keep |= np.hypot((rr-r0)*terrain.dy,(cc-c0)*terrain.dx) <= 2*terrain.dx
+        line = np.concatenate([s.points for s in segments])
+        along = np.r_[0,np.cumsum(np.linalg.norm(np.diff(line,axis=0),axis=1))]
+        for r in rejected:
+            inner = line[(along > r["from_m"]+2*terrain.dx) & (along < r["to_m"]-2*terrain.dx)]
+            for p in inner:
+                blocked[terrain.cell(p)] = True
+        restricted = restricted.with_blocked(blocked & ~keep | (restricted.blocked & keep))
+        progress({"phase":f"re-solving the coarse route around {len(rejected)} stretch(es) the finer data reject"})
+        deadline = time.monotonic()+settings.time_limit_s
+        again,more = solve_route(restricted,start,goal,route_settings,deadline,cancelled,progress,stage=local_stage,live=coarse_live,**solve)
+        again,_ = repair_loops(restricted,start,goal,route_settings,again,more,deadline,cancelled,progress,lambda s,m:None,local_stage,coarse_live,**solve)
+        if again.metrics is None or again.metrics["self_crossings"]:
+            break
+        segments = again.segments
+    score,pieces,warnings_ = best
+    record["refinement"] = attempts
+    result["warnings"] += warnings_
+    return pieces,any(p.refined for p in pieces)
+
+
+def exportable(result):
+    routes = [route for route in result.get("routes",[]) if route.get("validated")]
+    if not routes:
+        raise ValueError("No validated route available for export")
+    return routes
+
+
+def geojson(result):
+    features = []
+    for route in exportable(result):
+        coordinates = [p+[route["metrics"]["profile"][i][1]] for i,p in enumerate(route["coordinates"])]
+        geometry = {"type":"LineString","coordinates":coordinates} if len(coordinates)>1 else {"type":"Point","coordinates":coordinates[0]}
+        features.append({"type":"Feature","geometry":geometry,"properties":{"id":route["id"],"metrics":{k:v for k,v in route["metrics"].items() if k!="profile"},
+                         **{key:route.get(key) for key in ("cost","cost_terms","optimal","status","profile","escalated_from","rank","corridor_id","gap_pct")}}})
+    return {"type":"FeatureCollection","features":features,"settings":result.get("settings"),"provenance":result.get("metadata"),"warnings":result.get("warnings",[])}
+
+
+def gpx(result):
+    root = ET.Element("gpx",version="1.1",creator="Trail Planner",xmlns="http://www.topografix.com/GPX/1/1")
+    for route in exportable(result):
+        trk = ET.SubElement(root,"trk")
+        rank = route.get("rank")
+        ET.SubElement(trk,"name").text = ("Trail alignment" if not rank or rank==1 else f"Alternative {rank-1} (+{route['gap_pct']:.1f}% cost)")+(
+            f" ({route['profile']})" if route.get("escalated_from") else "")
+        ET.SubElement(trk,"desc").text = "Validated against the recorded terrain model. "+"; ".join(result.get("warnings",[]))
+        seg = ET.SubElement(trk,"trkseg")
+        for (lon,lat),(_,height,_) in zip(route["coordinates"],route["metrics"]["profile"]):
+            pt = ET.SubElement(seg,"trkpt",lat=str(lat),lon=str(lon))
+            ET.SubElement(pt,"ele").text = str(height)
+    return ET.tostring(root,encoding="utf-8",xml_declaration=True)

@@ -1,136 +1,79 @@
-# ACO Route Finder Configuration Template
-# Copy this file and modify for your specific routes
-
 [route]
-# Route endpoints (decimal degrees)
-start_lat = 49.2827
-start_lon = -123.1207
-end_lat = 50.1163
-end_lon = -122.9574
-route_name = Vancouver_to_Whistler
+start_lat = 49.73978
+start_lon = -117.63933
+end_lat = 49.75359
+end_lon = -117.61227
+# Optional drawn search area (WGS84 "lon lat" pairs separated by semicolons); routes stay inside it.
+# search_polygon = -117.66 49.73; -117.59 49.73; -117.59 49.77; -117.66 49.77
+
+[planner]
+profile = beginner
+# auto: finest available elevation data, and the widest buffer (auto_buffer_min_m..auto_buffer_max_m) it covers.
+resolution_m = auto
+buffer_m = auto
+auto_buffer_min_m = 500
+auto_buffer_max_m = 5000
+# With a drawn area (or bounds / a fixed buffer_m), auto uses the finest data covering at least this share (%)
+# of it; the rest is filled from coarser data.
+auto_coverage_min_pct = 95
+# Search budget per corridor (and for the whole-area proof) of each hiking-profile attempt.
+time_limit_s = 1800
+construction = true
+data_dir = data
+work_dir = .trail-planner
+# LiDAR, fallback DEM and BC layers are downloaded automatically, up to this many GB per run.
+max_download_gb = 20
+# Viable corridors: every distinct route within max_cost_increase_pct (%) of the best route's cost is searched and
+# listed after it. Two routes are one corridor when max_overlap_pct (%) of each lies within alternative_separation_m (m)
+# of the other. alternatives = false searches the cheapest corridor only.
+alternatives = true
+max_cost_increase_pct = 25
+max_overlap_pct = 80
+alternative_separation_m = 100
+# Fine-grid window around a refined stretch: corridor_width_m (m) beyond each side, twice.
+corridor_width_m = 500
+# Calibrate weights: variants, budget per run (s) and resolution floor (m): each short run uses the
+# data's resolution or this value, whichever is coarser.
+calibration_runs = 6
+calibration_time_s = 120
+calibration_resolution_m = 10
+# Variable resolution (resolution_m = auto): stretches of the route on data at least 2x finer than the
+# search grid are re-searched at that data's spacing, never finer than refine_resolution_min_m (m).
+refine_resolution_min_m = 2
+# Where datasets meet: transitions need heights within seam_tolerance_m (m) and along-route grades within
+# seam_slope_tolerance_pct (%); coarser data are shifted to meet finer data at its edge, tapering to zero
+# over seam_correction_m (m; 0 = off).
+seam_tolerance_m = 0.5
+seam_slope_tolerance_pct = 2
+seam_correction_m = 300
+# Live view: explored area and intermediate routes on the map while searching (false: no snapshots).
+live_view = true
+# memory_limit_mb = 8000
+# target_crs = EPSG:32611
+# bounds = -117.8,49.6,-117.4,49.9
 
 [constraints]
-# Maximum grade for any single segment (0.15 = 15%)
-max_segment_grade = 0.15
+# Profile defaults apply unless explicitly overridden here. Profiles: easy, beginner, reasonably_fit, advanced.
+# A route with no solution under the chosen profile retries under the next harder one (preset limits).
+# max_grade_pct = 15
+# sustained_grade_pct = 8
+# max_steep_m = 40
+# recovery_m = 20
+# min_turn_radius_m = 8
+# max_side_slope_pct = 65
+# Tighter grade and side-slope limits (percentage points) where there is no LiDAR.
+# coarse_grade_margin_pct = 0
 
-# Maximum average grade over sustained climbs (0.08 = 8%)
-max_average_climb_grade = 0.08
-
-# Maximum detour factor (1.3 = allow 30% longer than direct)
-max_detour_factor = 1.3
-
-[aco_parameters]
-# Number of ants per iteration (more = better exploration, slower)
-# Recommended: 5000-20000
-num_ants = 10000
-
-# Number of ACO iterations (more = better convergence, slower)
-# Recommended: 50-150
-iterations = 100
-
-# Pheromone importance (higher = prefer learned paths)
-# Recommended: 0.5-2.0
-alpha = 1.0
-
-# Heuristic importance (higher = prefer terrain favorability)
-# Recommended: 1.5-3.0
-beta = 2.0
-
-# Evaporation rate (higher = faster decay, more exploration)
-# Recommended: 0.05-0.15
-rho = 0.1
-
-[optimization]
-# Use multi-pass coarse-to-fine optimization (recommended for large routes)
-multipass = True
-
-# Force re-download of DEM tiles
-force_download = False
-
-[output]
-# Output directory for results
-output_dir = ./output
-
-# Generate visualization
-visualize = True
-
-# Export GPX files
-export_gpx = True
-
-# Save pheromone data
-save_pheromones = True
-
-
-# ============================================================================
-# PRESET CONFIGURATIONS
-# ============================================================================
-
-# Uncomment one of these sections to use a preset configuration
-
-# ----------------------------------------------------------------------------
-# MOUNTAIN BIKING (Moderate grades, good for technical terrain)
-# ----------------------------------------------------------------------------
-# [constraints]
-# max_segment_grade = 0.20
-# max_average_climb_grade = 0.10
-# max_detour_factor = 1.4
-
-# ----------------------------------------------------------------------------
-# ROAD CYCLING (Gentle grades, longer detours acceptable)
-# ----------------------------------------------------------------------------
-# [constraints]
-# max_segment_grade = 0.12
-# max_average_climb_grade = 0.06
-# max_detour_factor = 1.5
-
-# ----------------------------------------------------------------------------
-# HIKING (Steep grades okay, direct routes preferred)
-# ----------------------------------------------------------------------------
-# [constraints]
-# max_segment_grade = 0.30
-# max_average_climb_grade = 0.15
-# max_detour_factor = 1.2
-
-# ----------------------------------------------------------------------------
-# QUICK TEST (Fast testing with reduced quality)
-# ----------------------------------------------------------------------------
-# [aco_parameters]
-# num_ants = 2000
-# iterations = 30
-# [optimization]
-# multipass = False
-
-# ----------------------------------------------------------------------------
-# HIGH QUALITY (Thorough exploration, slower)
-# ----------------------------------------------------------------------------
-# [aco_parameters]
-# num_ants = 20000
-# iterations = 200
-# [optimization]
-# multipass = True
-
-
-# ============================================================================
-# EXAMPLE ROUTES
-# ============================================================================
-
-# Vancouver to Whistler (short, ~120 km)
-# [route]
-# start_lat = 49.2827
-# start_lon = -123.1207
-# end_lat = 50.1163
-# end_lon = -122.9574
-
-# Vancouver to Kamloops (medium, ~350 km)
-# [route]
-# start_lat = 49.2827
-# start_lon = -123.1207
-# end_lat = 50.6745
-# end_lon = -120.3273
-
-# Hope to Revelstoke (long mountain route, ~280 km)
-# [route]
-# start_lat = 49.3850
-# start_lon = -121.4419
-# end_lat = 50.9981
-# end_lon = -118.1957
+[weights]
+# Route cost = length + these penalties, in equivalent metres of trail.
+# grade multiplies sum(grade^2 x length); the cheapest climbing grade is about 1/sqrt(grade): 150 -> ~8%.
+grade = 150
+# per metre climbed / descended
+ascent = 4
+descent = 1
+# multiplies sum(side slope x length)
+side_slope = 3
+# per radian turned (a 180 degree switchback ~ 63 m)
+curvature = 20
+# per stream crossing
+stream_crossing = 200

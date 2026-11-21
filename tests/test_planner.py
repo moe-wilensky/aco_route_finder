@@ -1,0 +1,1348 @@
+"""Deterministic behavior tests: no network or production data dependencies."""
+from dataclasses import asdict, replace
+import json
+import math
+from pathlib import Path
+import time
+import xml.etree.ElementTree as ET
+import numpy as np
+import pytest
+import rasterio
+from rasterio.transform import from_origin
+from fastapi.testclient import TestClient
+from aco_router.settings import Settings, Constraints, Weights
+from aco_router.terrain import (Terrain,InvalidRoute,straight,bezier,evaluate_segment,lower_bound,
+                                advance_steep,validate_route,objective_cost)
+from aco_router.search import search,primitives
+from aco_router.geodata import prepare_dem,load_layers,discover_lidar,terrain_with_layers,to_wgs84
+from aco_router.planner import find_routes,geojson,gpx,corridor_mask
+from aco_router.web import create_app
+
+# Cost = length alone: the shortest feasible route.
+DISTANCE=Weights(0,0,0,0,0,0)
+
+
+def flat(shape=(12,12),dx=10,dy=10):
+    return Terrain(np.zeros(shape),dx,dy)
+
+
+def limits(**kwargs):
+    return replace(Constraints(min_turn_radius_m=0),**kwargs)
+
+
+def solve(terrain,start=(1,1),goal=(9,9),**kwargs):
+    return search(terrain,start,goal,kwargs.pop('limits',limits()),Weights(),construction=False,**kwargs)
+
+
+def test_known_optimum_and_anisotropic_pixels():
+    t=flat(dx=10,dy=20)
+    result=solve(t,start=(1,1),goal=(4,6))
+    assert result.optimal and result.status=='valid'
+    assert result.metrics['distance_m']==pytest.approx(3*math.hypot(10,20)+20)
+    assert np.allclose(result.segments[-1].points[-1],[60,80])
+
+
+@pytest.mark.parametrize('seed',range(4))
+def test_astar_matches_dijkstra(seed):
+    rng=np.random.default_rng(seed)
+    t=Terrain(rng.uniform(0,.1,(10,10)),10,10,blocked=rng.random((10,10))<.08)
+    t.blocked[1,1]=t.blocked[8,8]=False
+    a=solve(t,goal=(8,8))
+    d=solve(t,goal=(8,8),heuristic=False)
+    assert a.status==d.status
+    if a.metrics:
+        assert a.metrics['objective_cost']==pytest.approx(d.metrics['objective_cost'])
+
+
+@pytest.mark.parametrize('seed',range(6))
+@pytest.mark.parametrize('construction',[False,True])
+def test_grade_heuristic_matches_dijkstra_on_relief(seed,construction):
+    """The grade/climb lower bound prunes hard on steep ground but never changes the optimum."""
+    rng=np.random.default_rng(seed)
+    yy,xx=np.mgrid[:11,:11]
+    z=xx*rng.uniform(.5,2.5)+np.sin(yy/2+seed)*rng.uniform(0,4)+rng.uniform(0,.5,(11,11))
+    t=Terrain(z,5,5,blocked=rng.random((11,11))<.06)
+    t.blocked[1,1]=t.blocked[9,9]=False
+    c=limits(max_grade_pct=60,sustained_grade_pct=30,max_steep_m=40,recovery_m=5,max_side_slope_pct=200,
+             min_turn_radius_m=2 if construction else 0)
+    a=search(t,(1,1),(9,9),c,Weights(),construction=construction,time_limit_s=30)
+    d=search(t,(1,1),(9,9),c,Weights(),construction=construction,time_limit_s=30,heuristic=False)
+    assert a.status==d.status
+    if d.metrics:
+        assert a.metrics['objective_cost']==pytest.approx(d.metrics['objective_cost'],rel=1e-9)
+        assert a.expanded<=d.expanded
+
+
+@pytest.mark.parametrize('seed',range(6))
+def test_screen_bounds_the_lattice_and_is_deterministic(seed):
+    from aco_router import screen
+    rng=np.random.default_rng(seed)
+    yy,xx=np.mgrid[:14,:14]
+    z=xx*rng.uniform(.5,2.5)+np.sin(yy/2+seed)*rng.uniform(0,4)+rng.uniform(0,.5,(14,14))
+    t=Terrain(z,5,5,blocked=rng.random((14,14))<.06)
+    t.blocked[1,1]=t.blocked[12,12]=False
+    c=limits(max_grade_pct=60,sustained_grade_pct=30,max_steep_m=40,recovery_m=5,max_side_slope_pct=200,min_turn_radius_m=2)
+    exact=search(t,(1,1),(12,12),c,Weights(),time_limit_s=30)
+    f=screen.fields(t,(1,1),(12,12),c,Weights())
+    if exact.metrics is None:
+        return
+    # The relaxed fields (straight steps, no turn radius or steep rule) bound the lattice optimum.
+    assert f.forward[12,12] == pytest.approx(f.backward[1,1])
+    assert screen.SCREEN_SAFETY*f.forward[12,12] <= exact.metrics['objective_cost']
+    cells=[t.cell(p) for p in exact.metrics['points']]
+    mask=screen.viable(f,exact.metrics['objective_cost'],25)
+    assert all(mask[cell] for cell in cells)  # the optimum lies inside the viable region
+    a,ra=screen.corridors(t,f,mask,10,80); b,rb=screen.corridors(t,f,mask,10,80)
+    assert ra==rb and [x['cells'] for x in a]==[x['cells'] for x in b]
+    assert ra['complete'] or ra['corridors']==screen.MAX_CORRIDORS
+
+
+def test_lower_bound_is_admissible_and_consistent():
+    rng=np.random.default_rng(0)
+    w=Weights()
+    t=Terrain(rng.uniform(0,30,(30,30)),4,4)
+    c=limits(max_grade_pct=1000,sustained_grade_pct=1000,max_side_slope_pct=1000)
+    for _ in range(200):
+        p,q=rng.uniform(5,110,2),rng.uniform(5,110,2)
+        try:
+            m=evaluate_segment(t,straight(p,q,.5),c)
+        except InvalidRoute:
+            continue
+        rise=m['elevations'][-1]-m['elevations'][0]
+        assert lower_bound(float(np.linalg.norm(q-p)),rise,w.grade,w.ascent,w.descent,c.max_grade_pct)<=objective_cost(m,w)
+    for _ in range(500):
+        # h(a->c) <= h(a->b) + h(b->c) for straight-line distances and net rises along any triangle.
+        a,b,e=rng.uniform(0,1000,(3,2)); za,zb,ze=rng.uniform(0,300,3)
+        h=lambda p,q,zp,zq: lower_bound(float(np.linalg.norm(q-p)),zq-zp,w.grade,w.ascent,w.descent,35)
+        assert h(a,e,za,ze)<=h(a,b,za,zb)+h(b,e,zb,ze)+1e-6
+
+
+def test_exact_endpoint_and_empty_route():
+    t=flat()
+    with pytest.raises(InvalidRoute,match='endpoint'):
+        validate_route(t,[straight((10,10),(80,80),2)],(1,1),(9,9),limits())
+    assert solve(t,start=(1,1),goal=(1,1)).metrics['distance_m']==0
+
+
+def test_unknown_and_diagonal_barriers():
+    t=flat();t.blocked[5,:]=True
+    assert solve(t).status=='infeasible'
+    t=flat();t.blocked[1,2]=t.blocked[2,1]=True
+    with pytest.raises(InvalidRoute):
+        evaluate_segment(t,straight((10,10),(20,20),2),limits())
+    z=np.zeros((8,8));z[4,:]=np.nan
+    t=Terrain(z,10,10)
+    assert solve(t,goal=(6,6)).status=='infeasible'
+    assert solve(t,start=(4,1),goal=(6,6)).status=='missing_data'
+
+
+def test_uphill_downhill_objective_and_grade():
+    z=np.tile(np.arange(10),(10,1)).astype(float)
+    t=Terrain(z,10,10)
+    up=evaluate_segment(t,straight((10,20),(70,20),2),limits())
+    down=evaluate_segment(t,straight((70,20),(10,20),2),limits())
+    assert up['ascent_m']==pytest.approx(6)
+    assert down['descent_m']==pytest.approx(6)
+    assert up['max_grade_pct']==pytest.approx(10)
+    assert objective_cost(up,Weights())>objective_cost(down,Weights())
+    with pytest.raises(InvalidRoute,match='grade'):
+        evaluate_segment(t,straight((10,20),(70,20),2),limits(max_grade_pct=9))
+
+
+def test_climbing_weights_take_longer_lower_ascent_route():
+    z=np.zeros((15,15));z[5:10,5:10]=5
+    t=Terrain(z,10,10)
+    c=limits(max_grade_pct=100,sustained_grade_pct=100,max_side_slope_pct=100)
+    short=search(t,(7,2),(7,12),c,DISTANCE,construction=False)
+    gentle=search(t,(7,2),(7,12),c,replace(DISTANCE,ascent=100,descent=100),construction=False)
+    assert short.optimal and gentle.optimal
+    assert gentle.metrics['distance_m']>short.metrics['distance_m']
+    assert gentle.metrics['ascent_m']<short.metrics['ascent_m']
+
+
+def test_steep_recovery_cannot_be_diluted():
+    c=limits(sustained_grade_pct=5,max_steep_m=20,recovery_m=10)
+    m=lambda d,g:{'distances':np.array(d),'grades':np.array(g)}
+    s,r,_=advance_steep(m([15,5],[.1,0]),c)
+    assert (s,r)==(15,5)
+    with pytest.raises(InvalidRoute,match='sustained'):
+        advance_steep(m([6],[.1]),c,s,r)
+    s,r,_=advance_steep(m([5,15],[0,.1]),c,s,r)
+    assert (s,r)==(15,0)
+
+
+def test_curve_turn_radius_and_interior_obstacle():
+    segment=bezier((30,30),(70,70),0,math.pi/2,1)
+    t=flat((12,12))
+    m=evaluate_segment(t,segment,limits(min_turn_radius_m=5))
+    assert m['max_curvature']>0
+    with pytest.raises(InvalidRoute,match='radius'):
+        evaluate_segment(t,segment,limits(min_turn_radius_m=100))
+    t.blocked[t.cell(segment.points[len(segment.points)//2])]=True
+    with pytest.raises(InvalidRoute): evaluate_segment(t,segment,limits())
+
+
+def test_switchback_primitives_join_with_continuous_tangents():
+    library=primitives(5,5,5)
+    first=next(p for p in library[0] if p[2]==4)
+    second=next(p for p in library[4] if p[2]==8)
+    from aco_router.terrain import Segment
+    offset=np.array([100,100])
+    a=Segment(first[3].points+offset,first[3].headings,first[3].curvature)
+    b=Segment(second[3].points+a.points[-1],second[3].headings,second[3].curvature)
+    goal=flat((80,80),5,5).cell(b.points[-1])
+    m=validate_route(flat((80,80),5,5),[a,b],(20,20),goal,limits(min_turn_radius_m=5))
+    assert m['min_turn_radius_m']>=5
+    assert math.cos(b.headings[-1])<-.99
+
+
+def test_construction_search_and_reference():
+    t=flat((10,10),5,5)
+    c=limits(min_turn_radius_m=2)
+    a=search(t,(2,2),(7,6),c,Weights(),time_limit_s=10)
+    d=search(t,(2,2),(7,6),c,Weights(),time_limit_s=10,heuristic=False)
+    assert a.metrics and d.metrics
+    assert a.metrics['objective_cost']==pytest.approx(d.metrics['objective_cost'])
+    assert a.optimal and d.optimal
+
+
+def test_stream_crossings_count_entry_not_samples():
+    t=flat();t.streams[:,4:6]=True
+    m=evaluate_segment(t,straight((10,30),(90,30),1),limits())
+    assert m['stream_crossings']==1
+    assert objective_cost(m,Weights())==pytest.approx(m['distance_m']+Weights().stream_crossing)
+
+
+@pytest.mark.parametrize('kwargs,status',[(dict(cancelled=lambda:True),'cancelled'),(dict(time_limit_s=0),'time_limit'),(dict(memory_limit_mb=.001),'memory_limit')])
+def test_resource_limits(kwargs,status):
+    assert solve(flat(),**kwargs).status==status
+
+
+def test_timeout_keeps_valid_incumbent_without_optimality():
+    t=flat();inc=[straight((10,10),(90,90),2)]
+    result=solve(t,time_limit_s=0,incumbent=inc)
+    assert result.status=='time_limit' and result.metrics and not result.optimal
+
+
+def test_candidate_is_checkpointed_before_proof():
+    checkpoints=[]
+    result=solve(flat(),candidate=lambda segments,metrics:checkpoints.append(metrics['distance_m']))
+    assert checkpoints and checkpoints[-1]==pytest.approx(result.metrics['distance_m'])
+
+
+def test_weighted_candidate_never_claims_a_lower_bound_or_optimality():
+    t=flat()
+    seed=solve(t,heuristic_weight=3)
+    assert seed.metrics and not seed.optimal and seed.lower_bound is None
+    proven=solve(t,incumbent=seed.segments)
+    assert proven.optimal and proven.metrics['distance_m']==pytest.approx(seed.metrics['distance_m'])
+
+
+def test_corridor_never_claims_global_optimality():
+    t=flat();mask=corridor_mask([[10,10],[90,90]],t.elevation.shape,10,10,20)
+    result=solve(t,corridor=mask)
+    assert result.metrics and not result.optimal
+
+
+def test_configuration_strictness(tmp_path):
+    assert Settings.from_dict({'profile':'reasonably_fit'}).constraints.max_grade_pct==25
+    assert Settings(profile='reasonably_fit').constraints.max_grade_pct==25
+    for data in ({'alpha':1},{'resolution_m':0},{'time_limit_s':float('nan')},{'weights':{'grade':-1}},{'constraints':{'max_grade_pct':2,'sustained_grade_pct':8}},
+                 {'resolution_m':'fine'},{'buffer_m':-5},{'auto_buffer_min_m':6000},{'calibration_runs':0},{'max_download_gb':0}):
+        with pytest.raises(ValueError): Settings.from_dict(data)
+    path=tmp_path/'old.ini';path.write_text('[ACO]\nnum_ants=20\n')
+    with pytest.raises(ValueError,match='Obsolete'): Settings.from_ini(path)
+    assert Settings.from_ini('config.ini').to_dict()==Settings.from_ini('config.ini.template').to_dict()
+    assert Settings.from_ini('config.ini').resolution_m=='auto' and Settings.from_ini('config.ini').buffer_m=='auto'
+    for key,version in (('online_layers','3.2'),('mode','4.0'),('coarse_factor','4.0'),('corridor_count','4.0')):
+        with pytest.raises(ValueError,match=f'Removed in {version}'): Settings.from_dict({key:1})
+        path=tmp_path/'removed.ini';path.write_text(f'[planner]\n{key} = 1\n')
+        with pytest.raises(ValueError,match=f'Removed in {version}'): Settings.from_ini(path)
+    # Alternatives are back (4.0) with validated values.
+    assert Settings.from_ini('config.ini').alternatives and Settings.from_ini('config.ini').max_cost_increase_pct==25
+    for data in ({'alternatives':1},{'max_cost_increase_pct':-1},{'max_overlap_pct':0},{'alternative_separation_m':0}):
+        with pytest.raises(ValueError): Settings.from_dict(data)
+    with pytest.raises(ValueError,match='Removed in 3.3'): Settings.from_dict({'objectives':['shortest']})
+    path=tmp_path/'removed.ini';path.write_text('[planner]\nobjectives = shortest\n')
+    with pytest.raises(ValueError,match='Removed in 3.3'): Settings.from_ini(path)
+
+
+@pytest.fixture
+def local_settings(tmp_path):
+    data=tmp_path/'dem';data.mkdir()
+    # Flat adjacent tiles in the southern hemisphere test automatic CRS selection.
+    for i in range(2):
+        with rasterio.open(data/f'{i}.tif','w',driver='GTiff',width=20,height=30,count=1,dtype='float32',crs='EPSG:32710',transform=from_origin(500000+i*200,4500000,10,10),nodata=-9999) as dst:
+            dst.write(np.full((30,20),100,np.float32),1)
+    from pyproj import Transformer
+    tr=Transformer.from_crs(32710,4326,always_xy=True)
+    lon,lat=tr.transform(500055,4499845);elon,elat=tr.transform(500345,4499845)
+    return Settings.from_dict(dict(start_lat=lat,start_lon=lon,end_lat=elat,end_lon=elon,data_dir=str(data),work_dir=str(tmp_path/'work'),resolution_m=10,buffer_m=40,time_limit_s=5,construction=False,constraints={'min_turn_radius_m':0}))
+
+
+def test_windowed_preparation_cache_tile_boundary_and_export(local_settings):
+    settings=local_settings
+    dem,metadata,ends,_=prepare_dem(settings)
+    assert metadata['crs']=='EPSG:32710'
+    assert dem.shape[0]<30 and len(metadata['sources'])==2
+    assert np.allclose(dem,100)
+    assert not metadata['cache_hit'] and prepare_dem(settings)[1]['cache_hit']
+    result=find_routes(settings)
+    assert result['status']=='valid' and len(result['routes'])==1
+    assert result['routes'][0]['optimal'] and result['search']['status']=='valid'
+    assert any('Unavailable' in w for w in result['warnings'])
+    output=geojson(result)
+    coordinates=output['features'][0]['geometry']['coordinates']
+    assert coordinates[0][:2]==pytest.approx([settings.start_lon,settings.start_lat],abs=.00015)
+    assert coordinates[-1][:2]==pytest.approx([settings.end_lon,settings.end_lat],abs=.00015)
+    doc=ET.fromstring(gpx(result));assert len(doc.findall('.//{*}trkpt'))==len(coordinates)
+    assert all(p[2]==pytest.approx(100) for p in coordinates)
+
+
+def test_preparation_memory_guard(local_settings):
+    with pytest.raises(MemoryError): prepare_dem(replace(local_settings,memory_limit_mb=.001))
+
+
+class Reply:
+    def __init__(self,data): self.data=data
+    def raise_for_status(self): pass
+    def json(self): return self.data
+
+
+def test_layers_mock_pagination_and_cache(local_settings):
+    class Session:
+        calls=0
+        def get(self,url,params,timeout):
+            self.calls+=1
+            return Reply({'type':'FeatureCollection','features':[{'type':'Feature','geometry':None,'properties':{}}], 'numberMatched':2})
+    session=Session();settings=local_settings
+    layers=load_layers(settings,session)
+    assert session.calls==10 and all(len(v['features'])==2 for v in layers.values())
+    load_layers(settings,session);assert session.calls==10
+
+
+def test_failed_layers_are_not_empty_available_data(local_settings):
+    class Session:
+        def get(self,*args,**kwargs): raise ValueError('service unavailable')
+    layers=load_layers(local_settings,Session())
+    assert all(v['status']=='unavailable' for v in layers.values())
+
+
+def test_lidar_discovery_pagination():
+    class Session:
+        def get(self,url,params,timeout):
+            offset=params.get('resultOffset',0)
+            return Reply({'features':[{'attributes':{'s3Url':url+str(offset)}}],'exceededTransferLimit':offset==0})
+    assert len(discover_lidar([-118,49,-117,50],Session()))==4
+
+
+def test_download_budget_cancellation_and_cache(local_settings,monkeypatch):
+    from aco_router import geodata
+    tile={'s3Url':'https://nrs.objectstore.gov.bc.ca/test/dem.tif','filename':'dem.tif'}
+    monkeypatch.setattr(geodata,'discover_lidar',lambda *args:[tile])
+    content=next(Path(local_settings.data_dir).glob('*.tif')).read_bytes()
+    class Download:
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+        def raise_for_status(self): pass
+        def iter_content(self,size): yield content
+    class Session:
+        calls=0
+        def get(self,*args,**kwargs): self.calls+=1;return Download()
+    session=Session()
+    capped=geodata.acquire_lidar(local_settings,max_bytes=1,session=session)
+    assert capped['budget_exceeded'] and not capped['files'] and capped['downloaded_bytes']==0
+    with pytest.raises(InterruptedError):
+        geodata.acquire_lidar(local_settings,cancelled=lambda:True,session=session)
+    result=geodata.acquire_lidar(local_settings,session=session)
+    assert result['tiles']==1 and result['downloaded_bytes']==len(content)
+    calls=session.calls
+    assert geodata.acquire_lidar(local_settings,session=session)['downloaded_bytes']==0
+    assert session.calls==calls
+    assert not list((Path(local_settings.work_dir)/'downloads').glob('*.part'))
+
+
+def test_water_rasterization_blocks_polygon(local_settings):
+    dem,metadata,_,_=prepare_dem(local_settings)
+    ring=to_wgs84([[50,10],[100,10],[100,60],[50,60],[50,10]],metadata)
+    layers={'lakes':{'features':[{'geometry':{'type':'Polygon','coordinates':[ring]}}]}}
+    t=terrain_with_layers(dem,metadata,layers)
+    assert t.blocked[3,7]
+
+
+def test_api_validation_origin_and_static(local_settings):
+    with TestClient(create_app(local_settings)) as client:
+        assert client.get('/').status_code==200
+        assert client.get('/leaflet.js').status_code==200
+        assert client.get('/api/settings').json()['profiles']['beginner']
+        assert client.post('/api/coverage',json=local_settings.to_dict()).status_code==200
+        assert client.post('/api/jobs',json={'settings':{'alpha':1}}).status_code==422
+        assert client.post('/api/jobs',json={},headers={'Origin':'https://other.example'}).status_code==403
+        assert client.get('/api/jobs/not-a-uuid').status_code==404
+        assert client.post('/api/log',json={'events':[{'event':'click','target':'search'}]}).status_code==204
+    records=[json.loads(line) for line in (Path(local_settings.work_dir)/'logs'/'diagnostics.jsonl').read_text().splitlines()]
+    assert {'source':'client','event':'click','target':'search'}.items()<=records[-1].items()
+    assert any(r['event']=='http_error' and r['status']==422 for r in records)
+    assert any(r['event']=='request' and r['path']=='/api/coverage' and r['status']==200 for r in records)
+    assert not any(r.get('path')=='/api/log' for r in records)
+
+
+def test_real_worker_lifecycle_and_exports(local_settings):
+    with TestClient(create_app(local_settings)) as client:
+        response=client.post('/api/jobs',json={'settings':local_settings.to_dict()})
+        assert response.status_code==202
+        job=response.json()['id']
+        for _ in range(150):
+            response=client.get('/api/jobs/'+job).json()
+            if response['state']!='running': break
+            time.sleep(.1)
+        assert response['state']=='finished',response
+        assert response['result']['routes']
+        for format in ('json','settings','gpx','geojson'):
+            assert client.get(f'/api/jobs/{job}/export/{format}').status_code==200
+    records=[json.loads(line) for line in (Path(local_settings.work_dir)/'logs'/'diagnostics.jsonl').read_text().splitlines()]
+    assert any(r['source']=='job' and r['event']=='finished' and r['job']==job and r['routes'] for r in records)
+
+
+# --- Gap report 01 acceptance tests -------------------------------------------------
+from aco_router.settings import PROFILES
+from aco_router.planner import coarsen
+from aco_router.geodata import from_wgs84, MissingData
+from aco_router.validation import check_export
+from pyproj import Geod
+
+
+def write_tif(path, z, crs='EPSG:32611', x0=450000, y0=5500000, res=10):
+    z = np.asarray(z, np.float32)
+    with rasterio.open(path, 'w', driver='GTiff', width=z.shape[1], height=z.shape[0], count=1, dtype='float32',
+                       crs=crs, transform=from_origin(x0, y0, res, res), nodata=-9999) as dst:
+        dst.write(np.where(np.isfinite(z), z, -9999).astype(np.float32), 1)
+
+
+def lonlat(x, y, crs=32611):
+    from pyproj import Transformer
+    return Transformer.from_crs(crs, 4326, always_xy=True).transform(x, y)
+
+
+def profile_limits(name, **kwargs):
+    return replace(Constraints(**PROFILES[name]), min_turn_radius_m=0, **kwargs)
+
+
+def test_profile_changes_feasibility_predictably():
+    # A 22% ramp: steeper than beginner allows even diagonally, within reasonably_fit limits.
+    t = Terrain(np.tile((np.arange(10)*2.2)[:, None], (1, 2)), 10, 10)
+    beginner = search(t, (1, 0), (8, 0), profile_limits('beginner'), Weights(), construction=False)
+    fit = search(t, (1, 0), (8, 0), profile_limits('reasonably_fit'), Weights(), construction=False)
+    assert beginner.status == 'infeasible'
+    assert fit.status == 'valid' and fit.metrics['max_grade_pct'] <= 25
+
+
+def test_side_slope_weight_avoids_cross_slope():
+    z = np.clip(np.arange(15)*3., 9, 33)[:, None]*np.ones((1, 21))
+    t = Terrain(z, 10, 10)
+    c = limits(max_grade_pct=100, sustained_grade_pct=100, max_side_slope_pct=100)
+    short = search(t, (7, 1), (7, 19), c, DISTANCE, construction=False)
+    build = search(t, (7, 1), (7, 19), c, replace(DISTANCE, side_slope=3), construction=False)
+    assert short.optimal and build.optimal
+    assert build.metrics['side_exposure_m'] < short.metrics['side_exposure_m']
+    assert build.metrics['distance_m'] > short.metrics['distance_m']
+
+
+def test_curvature_weight_reduces_turning():
+    t = flat((30, 30), 5, 5)
+    t.blocked[10:20, 14] = True
+    c = limits(min_turn_radius_m=5)
+    short = search(t, (15, 3), (15, 26), c, DISTANCE, time_limit_s=60)
+    build = search(t, (15, 3), (15, 26), c, replace(DISTANCE, curvature=1000), time_limit_s=60)
+    assert short.optimal and build.optimal
+    assert build.metrics['curvature_rad'] < short.metrics['curvature_rad']
+
+
+def test_switchback_search_on_narrow_slope():
+    # 30% plane, 60 m wide: steep runs above 12% are capped at 30 m, so the climb must
+    # traverse below the sustained grade and reverse direction to stay inside the slope.
+    t = Terrain(np.tile((np.arange(40)[::-1]*1.5)[:, None], (1, 12)), 5, 5)
+    c = limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30, recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100)
+    result = search(t, (37, 6), (2, 6), c, DISTANCE, time_limit_s=120)
+    assert result.status == 'valid' and result.optimal, result.status
+    m = result.metrics
+    assert m['distance_m'] > 1.5*35*5
+    assert m['min_turn_radius_m'] >= 5*(1-1e-6) and m['max_grade_pct'] <= 35 and m['max_steep_m'] <= 30
+    headings = np.concatenate([s.headings for s in result.segments])
+    east = np.cos(headings) > .9
+    west = np.cos(headings) < -.9
+    assert east.any() and west.any(), 'route never reverses its traverse direction'
+
+
+def test_steep_sections_listed_with_recovery_semantics():
+    z = np.tile(np.r_[np.zeros(3), np.arange(1, 6)*1.0, np.full(4, 5.)], (3, 1))
+    t = Terrain(z, 10, 10)
+    m = validate_route(t, [straight((0, 10), (110, 10), 2)], (1, 0), (1, 11), limits(sustained_grade_pct=5, max_steep_m=100, recovery_m=15))
+    assert len(m['steep_sections']) == 1
+    section = m['steep_sections'][0]
+    assert section['length_m'] == pytest.approx(m['max_steep_m']) and section['max_grade_pct'] > 5
+
+
+def test_coarsen_keeps_thin_barriers():
+    t = flat((16, 16))
+    t.blocked[:, 10] = True
+    t.blocked[5, 10] = False
+    coarse = coarsen(t, 4)
+    assert coarse.blocked[:, 2].all()
+    assert coarse.dx == 40 and coarse.elevation.shape == (4, 4)
+    nan = np.zeros((8, 8)); nan[1, 1] = np.nan
+    assert coarsen(Terrain(nan, 10, 10), 4).blocked[0, 0]
+
+
+@pytest.fixture
+def obstacle_settings(tmp_path):
+    data = tmp_path/'dem'; data.mkdir()
+    z = np.full((70, 70), 100.); z[25:45, 30:40] = np.nan
+    write_tif(data/'obstacle.tif', z)
+    slon, slat = lonlat(450000+105, 5500000-355)
+    elon, elat = lonlat(450000+605, 5500000-355)
+    return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), resolution_m=10, buffer_m=150, time_limit_s=30,
+                                   construction=False, constraints={'min_turn_radius_m': 0}, corridor_width_m=30))
+
+
+def test_screen_finds_both_corridors_around_an_obstacle(obstacle_settings):
+    # A no-data block between the endpoints: north and south of it are two equally good corridors.
+    result = find_routes(obstacle_settings)
+    assert result['status'] == 'valid'
+    screen_record = result['screen']
+    assert screen_record['corridors'] >= 2 and screen_record['complete'] and screen_record['overlay']['url'].startswith('data:image/png')
+    routes = result['routes']
+    assert [r['rank'] for r in routes] == list(range(1, len(routes)+1)) and len({r['corridor_id'] for r in routes}) == len(routes) >= 2
+    assert all(r['validated'] and r['gap_pct'] <= 25 for r in routes)
+    assert [r['cost'] for r in routes] == sorted(r['cost'] for r in routes)
+    # Lines pass on both sides of the block (rows 25-45 of the DEM, centred on the endpoints' row).
+    ys = [np.mean([lat for _, lat in r['coordinates']]) for r in routes]
+    assert min(ys) < obstacle_settings.start_lat < max(ys)
+    # The whole-area proof completes on this small grid, so the best route is optimal.
+    assert screen_record['proof']['status'] == 'valid' and routes[0]['optimal'] and not routes[1]['optimal']
+    best_only = find_routes(replace(obstacle_settings, alternatives=False))
+    assert len(best_only['routes']) == 1 and best_only['routes'][0]['cost'] == pytest.approx(routes[0]['cost'])
+    names = [n.text for n in ET.fromstring(gpx(result)).iter('{http://www.topografix.com/GPX/1/1}name')]
+    assert names[0] == 'Trail alignment' and names[1].startswith('Alternative 1')
+
+
+def test_planner_cancel_keeps_validated_candidate(obstacle_settings):
+    state = {'cancel': False}
+    def publish(result):
+        if result.get('routes'):
+            state['cancel'] = True
+    result = find_routes(obstacle_settings, cancelled=lambda: state['cancel'], publish=publish)
+    assert result['status'] == 'cancelled'
+    assert result['routes'] and result['routes'][0]['validated'] and not result['routes'][0]['optimal']
+
+
+def test_cost_terms_add_up_to_route_cost(local_settings):
+    route = find_routes(local_settings)['routes'][0]
+    assert set(route['cost_terms']) == {'distance'} | set(asdict(Weights()))
+    assert sum(route['cost_terms'].values()) == pytest.approx(route['cost'])
+
+
+def test_export_interior_accuracy_and_scale_factor(local_settings):
+    result = find_routes(local_settings)
+    route = result['routes'][0]
+    coordinates = geojson(result)['features'][0]['geometry']['coordinates']
+    gpx_points = [(float(p.get('lon')), float(p.get('lat'))) for p in ET.fromstring(gpx(result)).findall('.//{*}trkpt')]
+    assert [tuple(p[:2]) for p in coordinates] == pytest.approx(gpx_points, abs=1e-12)
+    # The flat fixture's optimum runs due east along one row: every vertex lies on it.
+    local = from_wgs84(coordinates, result['metadata'])
+    assert np.allclose(local[:, 1], local[0, 1], atol=.01)
+    assert np.all(np.diff(local[:, 0]) > 0)
+    geod = Geod(ellps='WGS84')
+    # Snapping moves endpoints at most half a cell diagonal in grid metres (ground = grid / k).
+    half_diagonal = math.sqrt(2)/2*local_settings.resolution_m/result['metadata']['grid_scale_factor']*(1+1e-6)
+    assert geod.inv(*coordinates[0][:2], local_settings.start_lon, local_settings.start_lat)[2] <= half_diagonal
+    assert geod.inv(*coordinates[-1][:2], local_settings.end_lon, local_settings.end_lat)[2] <= half_diagonal
+    ground = geod.inv(*coordinates[0][:2], *coordinates[-1][:2])[2]
+    assert route['metrics']['distance_m'] == pytest.approx(ground, rel=1e-4)
+    assert result['metadata']['grid_scale_factor'] != 1
+
+
+def test_missing_coverage_and_nodata_endpoint(local_settings):
+    far = replace(local_settings, start_lat=local_settings.start_lat+1, end_lat=local_settings.end_lat+1)
+    with pytest.raises(MissingData):
+        prepare_dem(far)
+    assert find_routes(far)['status'] == 'missing_data'
+    source = next(Path(local_settings.data_dir).glob('0.tif'))
+    with rasterio.open(source, 'r+') as dst:
+        z = dst.read(1); z[14:17, 4:7] = -9999; dst.write(z, 1)
+    result = find_routes(local_settings)
+    assert result['status'] == 'missing_data'
+    assert any('Start cell is blocked by unknown elevation' in w for w in result['warnings'])
+
+
+@pytest.mark.filterwarnings("ignore::rasterio.errors.NotGeoreferencedWarning")
+def test_raster_without_crs_is_reported(local_settings):
+    with rasterio.open(Path(local_settings.data_dir)/'nocrs.tif', 'w', driver='GTiff', width=4, height=4, count=1, dtype='float32') as dst:
+        dst.write(np.zeros((4, 4), np.float32), 1)
+    result = find_routes(local_settings)
+    assert any(s['path'].endswith('nocrs.tif') for s in result['metadata']['skipped_sources'])
+    assert any('Skipped elevation sources' in w for w in result['warnings'])
+
+
+def test_lidar_overrides_finer_non_lidar(tmp_path):
+    data = tmp_path/'dem'; data.mkdir(); downloads = tmp_path/'work'/'downloads'; downloads.mkdir(parents=True)
+    write_tif(data/'fine.tif', np.full((60, 60), 100.), res=5)
+    write_tif(downloads/'lidar.tif', np.full((30, 30), 200.), res=10)
+    slon, slat = lonlat(450100, 5499900); elon, elat = lonlat(450200, 5499900)
+    settings = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                       work_dir=str(tmp_path/'work'), resolution_m=10, buffer_m=30))
+    dem, metadata, _, _ = prepare_dem(settings)
+    assert np.allclose(dem, 200)
+    assert [s['lidar'] for s in metadata['sources']].count(True) == 1
+
+
+def test_obsolete_aco_json_is_rejected():
+    with pytest.raises(ValueError, match='Obsolete'):
+        Settings.from_dict({'num_ants': 10})
+    with pytest.raises(ValueError, match='Obsolete'):
+        Settings.from_dict({'use_gpu': True, 'profile': 'beginner'})
+
+
+def test_independent_validator_rejects_bad_exports(local_settings):
+    result = find_routes(local_settings)
+    route, metadata = result['routes'][0], result['metadata']
+    dem, _, _, _ = prepare_dem(local_settings)
+    terrain = terrain_with_layers(dem, metadata, {})
+    assert check_export(route['coordinates'], terrain.elevation, terrain.blocked, metadata, local_settings) == []
+    local = from_wgs84(route['coordinates'], metadata)
+    middle = len(local)//2
+    blocked = terrain.blocked.copy(); blocked[terrain.cell(local[middle])] = True
+    assert any('barrier' in e for e in check_export(route['coordinates'], terrain.elevation, blocked, metadata, local_settings))
+    steep = terrain.elevation.copy(); steep[:, terrain.cell(local[middle])[1]:] += 50
+    assert any('grade' in e for e in check_export(route['coordinates'], steep, terrain.blocked, metadata, local_settings))
+    moved = [list(p) for p in route['coordinates']]; moved[-1] = [moved[-1][0]+.001, moved[-1][1]]
+    assert any(e.startswith('end is') for e in check_export(moved, terrain.elevation, terrain.blocked, metadata, local_settings))
+
+
+def test_api_cancel_job(obstacle_settings):
+    with TestClient(create_app(obstacle_settings)) as client:
+        job = client.post('/api/jobs', json={'settings': replace(obstacle_settings, time_limit_s=60).to_dict()}).json()['id']
+        assert client.post(f'/api/jobs/{job}/cancel').status_code == 202
+        for _ in range(300):
+            response = client.get('/api/jobs/'+job).json()
+            if response['state'] != 'running': break
+            time.sleep(.1)
+        assert response['state'] == 'finished' and response['outcome'] == 'cancelled', response
+        assert client.get(f'/api/jobs/{job}/export/json').status_code == 200
+        assert client.get(f'/api/jobs/{job}/export/gpx').status_code == 409
+
+
+# --- Search-area bound ----------------------------------------------------------------
+from aco_router.planner import exit_bound, proving_margin
+
+
+def test_exit_bound_and_proving_margin():
+    t = flat((11, 11))  # 100 m square; start 20 m and goal 80 m from the west edge
+    assert exit_bound(t, (5, 2), (5, 8), Weights()) == pytest.approx(100)
+    assert proving_margin(t, (5, 2), (5, 8), Weights(), 60) == 0
+    assert proving_margin(t, (5, 2), (5, 8), Weights(), 150) == pytest.approx(25, abs=1e-6)
+    t = Terrain(np.tile(np.linspace(0, 10, 11), (11, 1)), 10, 10)  # goal 6 m higher than start
+    # Length 100 m, ascent 6 m, and grade^2 exposure of at least 6^2/100 (Cauchy-Schwarz).
+    assert exit_bound(t, (5, 2), (5, 8), Weights(ascent=4)) == pytest.approx(100 + 150*36/100 + 4*6)
+    assert exit_bound(t, (5, 2), (5, 8), Weights(grade=0, ascent=4)) == pytest.approx(100 + 4*6)
+
+
+# --- 3.2: per-route budget, profile escalation, automatic data, recommendations, calibration ---
+from aco_router.settings import harder_profile
+from aco_router.geodata import resolve_auto
+from aco_router.planner import budget_recommendation, nice_resolution
+from aco_router.calibration import variants, variant_settings
+
+
+def test_four_profiles_ordered_for_escalation():
+    assert list(PROFILES) == ['easy', 'beginner', 'reasonably_fit', 'advanced']
+    assert [harder_profile(p) for p in PROFILES] == ['beginner', 'reasonably_fit', 'advanced', None]
+    limits_ = [PROFILES[p]['max_grade_pct'] for p in PROFILES]
+    assert limits_ == sorted(limits_)
+
+
+def test_budget_is_per_profile_attempt(ramp_settings, monkeypatch):
+    from aco_router import planner
+    real, budgets = planner.solve_route, []
+    def spy(terrain, start, goal, settings, deadline, *args, **kwargs):
+        budgets.append((settings.profile, deadline - time.monotonic()))
+        return real(terrain, start, goal, settings, deadline, *args, **kwargs)
+    monkeypatch.setattr(planner, 'solve_route', spy)
+    find_routes(ramp_settings)
+    # Loop repairs re-solve within the attempt's deadline, so only each profile's first call starts a fresh budget.
+    firsts = {}
+    for profile, budget in budgets:
+        firsts.setdefault(profile, budget)
+    assert list(firsts) == ['beginner', 'reasonably_fit']
+    assert all(b == pytest.approx(ramp_settings.time_limit_s, abs=.5) for b in firsts.values())
+
+
+@pytest.fixture
+def ramp_settings(tmp_path):
+    # A 22% ramp northwards: beyond beginner even diagonally; reasonably_fit climbs it with flat recoveries.
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'ramp.tif', np.tile((np.arange(30)[::-1]*2.2)[:, None], (1, 30)))
+    slon, slat = lonlat(450000+105, 5500000-255); elon, elat = lonlat(450000+105, 5500000-55)
+    return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data), work_dir=str(tmp_path/'work'),
+                                   resolution_m=10, buffer_m=40, time_limit_s=20, construction=False,
+                                   constraints={'min_turn_radius_m': 0}, weights=asdict(DISTANCE)))
+
+
+def test_no_route_escalates_to_next_profile(ramp_settings):
+    result = find_routes(ramp_settings)
+    assert result['status'] == 'valid'
+    route = result['routes'][0]
+    assert route['profile'] == 'reasonably_fit' and route['escalated_from'] == 'beginner'
+    assert [a['profile'] for a in result['search']['profile_attempts']] == ['beginner', 'reasonably_fit']
+    assert result['search']['profile_attempts'][0]['status'] == 'infeasible'
+    assert result['routes'][0]['metrics']['max_grade_pct'] > PROFILES['beginner']['max_grade_pct']
+    assert any('found under reasonably_fit' in w for w in result['warnings'])
+    # The grid optimum "recovers" with out-and-back stubs; the repair re-search removes them.
+    assert result['routes'][0]['metrics']['self_crossings'] == 0 and result['routes'][0]['validated']
+    assert route['loop_repairs'] >= 1 and not route['optimal']
+    assert 'Trail alignment (reasonably_fit)' in [n.text for n in ET.fromstring(gpx(result)).iter('{http://www.topografix.com/GPX/1/1}name')]
+    # Already the hardest profile: nothing to escalate to.
+    hardest = find_routes(replace(ramp_settings, profile='advanced', constraints=profile_limits('advanced')))
+    assert len(hardest['search']['profile_attempts']) == 1
+
+
+def test_calibration_resolution_floor_and_escalation(ramp_settings):
+    # The floor coarsens the resolved resolution but never refines it below the data.
+    assert find_routes(ramp_settings, min_resolution_m=20)['auto']['resolution_m'] == 20
+    assert find_routes(ramp_settings, min_resolution_m=5)['auto']['resolution_m'] == 10
+    # Calibration escalates only on a proven absence of routes, not on a time limit.
+    from aco_router.calibration import CALIBRATION_ESCALATE
+    assert 'time_limit' not in CALIBRATION_ESCALATE and 'infeasible' in CALIBRATION_ESCALATE
+    assert len(find_routes(ramp_settings, escalate=())['search']['profile_attempts']) == 1
+
+
+def test_blocked_endpoint_does_not_escalate(local_settings):
+    source = next(Path(local_settings.data_dir).glob('0.tif'))
+    with rasterio.open(source, 'r+') as dst:
+        z = dst.read(1); z[14:17, 4:7] = -9999; dst.write(z, 1)
+    result = find_routes(local_settings)
+    assert len(result['search']['profile_attempts']) == 1
+
+
+def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'coarse.tif', np.full((300, 300), 100.), x0=447000, y0=5503000, res=20)  # 6 km square
+    write_tif(data/'fine.tif', np.full((240, 240), 100.), x0=449400, y0=5500600, res=5)     # 1.2 km square
+    slon, slat = lonlat(449900, 5500000); elon, elat = lonlat(450100, 5500000)
+    base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500))
+    settings, auto = resolve_auto(base, mrdem=False)
+    assert settings.resolution_m == 5 and 300 <= settings.buffer_m <= 500 and auto['native_m'] == 5
+    # The fine tile cannot hold the minimum buffer: fall back to the coarser data and its wider cover.
+    settings, auto = resolve_auto(replace(base, auto_buffer_min_m=700), mrdem=False)
+    assert settings.resolution_m == 20 and settings.buffer_m >= 1000 and 'does not cover' in auto['reason']
+    # A finer LiDAR tile is used only when its download fits max_download_gb.
+    ring = [list(lonlat(x, y)) for x, y in ((449000, 5499000), (451000, 5499000), (451000, 5501000), (449000, 5501000), (449000, 5499000))]
+    tile = {'s3Url': 'https://nrs.objectstore.gov.bc.ca/t/a.tif', 'spacing': '1 metre', 'footprint': {'type': 'Polygon', 'coordinates': [ring]}}
+    assert resolve_auto(base, [tile], {tile['s3Url']: 10**8}, mrdem=False)[0].resolution_m == 1
+    skipped, auto = resolve_auto(base, [tile], {tile['s3Url']: 30*10**9}, mrdem=False)
+    assert skipped.resolution_m == 5 and 'max_download_gb' in auto['reason']
+    # Explicit values are kept; nothing local covers a distant area.
+    assert resolve_auto(replace(base, resolution_m=7, buffer_m=90), mrdem=False)[0].resolution_m == 7
+    with pytest.raises(MissingData):
+        resolve_auto(replace(base, start_lat=slat+1, end_lat=elat+1), mrdem=False)
+
+
+def test_offline_acquisition_warns_and_continues(local_settings):
+    result = find_routes(local_settings)
+    assert result['status'] == 'valid'
+    assert any('LidarBC discovery failed' in w for w in result['warnings'])
+    assert result['auto']['dataset'] == 'manual'
+
+
+def test_budget_recommendation_estimates_coarser_grid():
+    settings = Settings(resolution_m=10, buffer_m=1000, time_limit_s=60, memory_limit_mb=1000)
+    record = {'status': 'time_limit', 'expanded': 10**6, 'runtime_s': 60, 'lower_bound': 1100}
+    # Lower bound covered 10% of the gap from h0=1000 to the 2000 incumbent: about 10x the work remains, x1.5 safety.
+    assert budget_recommendation(settings, record, 2000, 1000, (1000, 0))['resolution_m'] == 40
+    assert budget_recommendation(settings, record, 2000, 1000, (1000, 0), native=50)['resolution_m'] == 50
+    assert nice_resolution(23.2) == 25 and nice_resolution(1, native=2) == 2
+    # A proven-sufficient area with spare edge room shrinks the buffer before coarsening.
+    shrunk = budget_recommendation(settings, record | {'area_sufficient': True, 'edge_distance_m': 800}, 2000, 1000, (1000, 0))
+    assert shrunk['buffer_m'] == 600 and shrunk['resolution_m'] <= 40
+
+
+def test_calibration_variants_are_deterministic_and_distinct():
+    settings = Settings(calibration_runs=5, weights=Weights(stream_crossing=0))
+    first, second = variants(settings, 'weights'), variants(settings, 'weights')
+    assert first == second and len(first) == 5
+    assert first[0]['label'] == 'current settings' and first[0]['values']['weights']['stream_crossing'] == 0
+    assert len({json.dumps(v['values'], sort_keys=True) for v in first}) == 5
+    assert any(v['values']['weights']['stream_crossing'] > 0 for v in first[1:])
+    for v in first:
+        run = variant_settings(settings, v)
+        assert run.time_limit_s == settings.calibration_time_s and run.resolution_m == settings.resolution_m
+        # Calibration runs compare weights on the cheapest corridor only.
+        assert run.corridor_width_m == settings.corridor_width_m and not run.alternatives
+    with pytest.raises(ValueError, match='Unknown calibration kind'):
+        variants(settings, 'corridors')
+
+
+def test_calibrate_job(local_settings):
+    settings = replace(local_settings, calibration_runs=2, calibration_time_s=5)
+    with TestClient(create_app(settings)) as client:
+        job = client.post('/api/jobs', json={'kind': 'calibrate_weights', 'settings': settings.to_dict()}).json()['id']
+        for _ in range(300):
+            response = client.get('/api/jobs/'+job).json()
+            if response['state'] != 'running': break
+            time.sleep(.1)
+        assert response['state'] == 'finished' and response['outcome'] == 'valid', response
+        found = response['result']['variants']
+        assert len(found) == 2 and all(v['result']['routes'] for v in found)
+        assert found[1]['values'] != found[0]['values'] and set(found[1]['values']) == {'weights'}
+        for kind in ('download', 'calibrate', 'calibrate_corridors'):  # corridor calibration was retired in 4.0
+            assert client.post('/api/jobs', json={'kind': kind, 'settings': settings.to_dict()}).status_code == 422
+
+
+# --- Self-crossing routes and switchback primitives -------------------------------------
+from aco_router.terrain import self_crossings
+from aco_router.validation import _self_touches
+
+
+def test_self_crossing_detection_in_both_checks():
+    cases = {
+        'cross': ([[0, 0], [10, 10], [10, 0], [0, 10]], 1),
+        'touch at a vertex': ([[0, 0], [10, 0], [10, 10], [5, 0], [5, -10]], 1),
+        'retrace': ([[0, 0], [20, 0], [20, 5], [20, 0], [30, 0]], 1),
+        'out and back': ([[0, 0], [10, 0], [20, 0], [10, 0]], 1),
+        'u-turn onto a parallel leg': ([[0, 0], [20, 0], [25, 5], [20, 10], [0, 10]], 0),
+        'straight': ([[0, 0], [5, 0], [10, 0], [15, 0]], 0),
+    }
+    for name, (points, expected) in cases.items():
+        points = np.asarray(points, float)
+        assert (len(self_crossings(points)) > 0) == bool(expected), name
+        assert (_self_touches(points[:, 0], points[:, 1]) > 0) == bool(expected), name
+    assert self_crossings([[0, 0], [10, 10], [10, 0], [0, 10]]) == [pytest.approx([5, 5])]
+
+
+def test_export_check_rejects_self_crossing_route(local_settings):
+    dem, metadata, _, _ = prepare_dem(local_settings)
+    t = terrain_with_layers(dem, metadata, {})
+    loop = to_wgs84([[50, 10], [100, 60], [100, 10], [50, 60]], metadata)
+    errors = check_export(loop, t.elevation, t.blocked, metadata, replace(local_settings, constraints=limits()))
+    assert any('crosses or touches itself' in e for e in errors)
+
+
+def test_switchback_primitives_reverse_onto_adjacent_leg():
+    for cell, radius in ((23., 5.), (5., 5.), (1., 5.)):
+        library = primitives(cell, cell, radius)
+        for heading, edges in enumerate(library):
+            reverse = [e for e in edges if e[2] == (heading+8) % 16]
+            assert len(reverse) == 2  # one to each side
+            for dr, dc, _, segment in reverse:
+                assert 1/segment.curvature.max() >= radius*(1-1e-9)
+                assert math.cos(segment.headings[-1]-segment.headings[0]) < -.999
+                assert not self_crossings(segment.points)
+    # On a 23 m grid the return leg is the adjacent row, not two cells away.
+    assert sorted((e[0], e[1]) for e in primitives(23., 23., 5.)[0] if e[2] == 8) == [(-1, 0), (1, 0)]
+
+
+def test_lattice_search_reverses_without_crossing():
+    # Narrow 30% slope: the optimum must switch back; it may not loop through its own track.
+    t = Terrain(np.tile((np.arange(40)[::-1]*1.5)[:, None], (1, 12)), 5, 5)
+    c = limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30, recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100)
+    result = search(t, (37, 6), (2, 6), c, Weights(), time_limit_s=120)
+    assert result.status == 'valid' and result.metrics['self_crossings'] == 0
+
+
+# --- 3.4: corrected mosaic, variable resolution, drawn area, live view, availability ------------
+from aco_router import geodata
+from aco_router.geodata import source_tiers, uncovered, availability, datasets_at, grid_estimate
+from aco_router.planner import fine_window, refinable_tiers
+from aco_router.search import heading_index
+from aco_router.terrain import source_gradient
+from aco_router.validation import check_route, _slope
+
+
+def plane(x, y):
+    return 100+.03*(x-450000)+.01*(y-5500000)
+
+
+def write_lidar(path, z, x0, y0, res):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_tif(path, z, x0=x0, y0=y0, res=res)
+
+
+@pytest.fixture
+def two_tier(tmp_path):
+    """A 20 m base tile and a 4 m LiDAR patch (+8 m offset, so the datasets disagree) across the route."""
+    def make(lidar=lambda x, y: plane(x, y)+8, nodata_east=False, **extra):
+        data = tmp_path/'dem'; data.mkdir(exist_ok=True)
+        xs = 450000+20*(np.arange(100)+.5); ys = 5502000-20*(np.arange(100)+.5)
+        write_tif(data/'coarse.tif', plane(xs[None, :], ys[:, None]), x0=450000, y0=5502000, res=20)
+        fx = 450600+4*(np.arange(200)+.5); fy = 5501300-4*(np.arange(150)+.5)
+        z = lidar(fx[None, :], fy[:, None])
+        if nodata_east:
+            z = np.where(fx[None, :] > 451000, np.nan, z)
+        write_lidar(tmp_path/'work'/'downloads'/'lidar.tif', z, 450600, 5501300, 4)
+        slon, slat = lonlat(450310, 5501010); elon, elat = lonlat(451690, 5501010)
+        return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                       work_dir=str(tmp_path/'work'), resolution_m='auto', buffer_m=240, time_limit_s=20, live_view=False,
+                                       alternatives=False) | extra)  # refinement tests follow the best corridor only
+    return make
+
+
+def test_cded_correction_meets_lidar_edge_and_leaves_lidar_untouched(two_tier):
+    settings = replace(two_tier(), resolution_m=20)
+    dem, metadata, _, source = prepare_dem(settings)
+    tiers = metadata['tiers']
+    assert [t['lidar'] for t in tiers] == [False, True] and [t['native_m'] for t in tiers] == [20, 4]
+    t = rasterio.Affine(*metadata['transform'])
+    cols, rows = np.meshgrid(np.arange(dem.shape[1]), np.arange(dem.shape[0]))
+    x, y = t*(cols+.5, rows+.5)
+    fine = np.asarray(source) == 1
+    # Inside the LiDAR the mosaic is the LiDAR (averaged to the cell), unchanged by any correction.
+    assert np.allclose(np.asarray(dem)[fine], (plane(x, y)+8)[fine], atol=1e-3)
+    # Across the edge no step remains: neighbours differ only by the plane's own slope.
+    r = int(np.median(rows[fine])); c = cols[fine].max()
+    assert abs((dem[r, c+1]-dem[r, c])-(plane(x[r, c+1], y[r, c+1])-plane(x[r, c], y[r, c]))) <= settings.seam_tolerance_m
+    # Beyond seam_correction_m the coarse data are untouched.
+    from scipy.ndimage import distance_transform_edt
+    far = (np.asarray(source) == 0) & (distance_transform_edt(~fine)*20 > settings.seam_correction_m+20)
+    assert far.any() and np.allclose(np.asarray(dem)[far], plane(x, y)[far], atol=1e-3)
+    near = (np.asarray(source) == 0) & (distance_transform_edt(~fine)*20 < 100)
+    assert np.all(np.asarray(dem)[near]-plane(x, y)[near] > 5)  # corrected toward the +8 m LiDAR
+
+
+def test_coarsening_averages_instead_of_point_sampling(tmp_path):
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'base.tif', np.zeros((40, 40)), res=20, x0=449800, y0=5500200)
+    checker = (np.indices((200, 200)).sum(axis=0) % 2)*10.
+    write_lidar(tmp_path/'work'/'downloads'/'checker.tif', checker, 450000, 5500000, 1)
+    slon, slat = lonlat(450050, 5499950); elon, elat = lonlat(450150, 5499950)
+    settings = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                       work_dir=str(tmp_path/'work'), resolution_m=20, buffer_m=20))
+    dem, _, (start, goal), source = prepare_dem(settings)
+    assert np.asarray(source)[start] == 1 and dem[start] == pytest.approx(5, abs=.01)
+
+
+def test_same_dataset_slopes_ignore_steps_between_datasets():
+    z = np.tile(np.arange(8, dtype=float), (5, 1)); z[:, 4:] += 10
+    source = np.zeros(z.shape, int); source[:, 4:] = 1
+    gy, gx = source_gradient(z, source, 1, 1)
+    assert np.allclose(gx, 1) and np.allclose(gy, 0)
+    assert np.allclose(source_gradient(z, None, 1, 1)[1], np.gradient(z, axis=1))
+    for r in range(5):
+        for c in range(8):
+            assert _slope(z, r, c, 1, 1, source) == pytest.approx((gx[r, c], gy[r, c]))
+    t = Terrain(z, 1, 1, source=source)
+    assert np.allclose(t.gx, 1)
+    assert Terrain(z, 1, 1, source=np.zeros(z.shape, int)).source is None  # one dataset: plain slopes
+
+
+def test_fine_grid_snaps_to_coarse_cell_centres():
+    metadata = {'transform': [23, 0, 1000, 0, -23, 5000], 'bounds': [1000, 5000-23*40, 1000+23*40, 5000], 'grid_scale_factor': 1}
+    for n in (11, 10):
+        bounds, fine = fine_window(np.array([[1300., 4700.], [1400., 4600.]]), metadata, n, 50)
+        assert fine == pytest.approx(23/n)
+        centre = 1000+23*(5+.5)  # a coarse cell centre inside the window
+        assert ((centre-bounds[0])/fine-.5) == pytest.approx(round((centre-bounds[0])/fine-.5), abs=1e-6)
+    assert refinable_tiers({'resolution_m': 23, 'tiers': [{'index': 0, 'native_m': 23}, {'index': 1, 'native_m': 1}], 'tiers_present': [0, 1]},
+                           Settings()) == {1: 11}
+
+
+def test_auto_resolution_refines_lidar_stretch_and_reports_pieces(two_tier):
+    result = find_routes(two_tier())
+    assert result['status'] == 'valid', result['warnings']
+    route = result['routes'][0]
+    assert route['validated'] and not route['optimal'] and result['search']['coarse_optimal'] is not None
+    pieces = route['pieces']
+    # Coarse, then the LiDAR stretch in ~500 m pieces at 4 m, then coarse again.
+    assert len(pieces) >= 3 and [p['refined'] for p in pieces] == [False]+[True]*(len(pieces)-2)+[False]
+    assert {p['resolution_m'] for p in pieces[1:-1]} == {4} and pieces[0]['resolution_m'] == pieces[-1]['resolution_m'] == 20
+    assert pieces[1]['native_m'] == 4 and pieces[0]['native_m'] == 20
+    assert all(abs(p['seam_step_m']) <= .5 for p in pieces) and pieces[1]['seam_slope_diff_pct'] <= 2
+    # Junctions lie inside the LiDAR data (between 600 m and 1000 m east of the tile's west edge... in route distance terms).
+    assert 290 < pieces[1]['from_m'] < pieces[-2]['to_m'] < route['metrics']['distance_m']-290
+    assert any('Elevation sampling varies along the route' in w for w in result['warnings'])
+    assert sum(route['cost_terms'].values()) == pytest.approx(route['cost'])
+    assert route['metrics']['distance_m'] == pytest.approx(pieces[-1]['to_m'])
+    output = geojson(result)
+    assert len(output['features'][0]['geometry']['coordinates']) == len(route['coordinates']) == len(route['metrics']['profile'])
+    assert len(ET.fromstring(gpx(result)).find('.//{*}trk').findall('.//{*}trkpt')) == len(route['coordinates'])
+    assert result['auto']['refine'] == [{'native_m': 4.0, 'label': 'cached LiDAR'}]
+    # A numeric resolution is one grid: no refinement.
+    single = find_routes(replace(two_tier(), resolution_m=20))
+    assert len(single['routes'][0]['pieces']) == 1 and single['routes'][0]['optimal']
+
+
+def test_refined_cost_is_pieces_plus_junction_terms(two_tier):
+    settings = two_tier()
+    result = find_routes(settings)
+    route = result['routes'][0]
+    stretch = result['search']['refinement'][0]['stretches'][0]
+    assert stretch['status'] == 'refined' and stretch['pieces'][0]['coarse_line_on_fine_data'] == 'valid'
+    steps = [p['seam_step_m'] for p in route['pieces']]
+    junction = sum(settings.weights.ascent*max(s, 0)+settings.weights.descent*max(-s, 0) for s in steps)
+    assert route['cost'] >= junction
+
+
+def test_no_transition_agreement_keeps_coarse_stretch(two_tier):
+    # 40 m ridges: a 20 m cell's average is about 2/3 of the crest the 4 m data show at its centre.
+    rough = lambda x, y: plane(x, y)+.6*np.cos(2*np.pi*(x-450600)/40)
+    result = find_routes(two_tier(lidar=rough, seam_tolerance_m=.1))
+    route = result['routes'][0]
+    assert route['validated'] and len(route['pieces']) == 1 and not route['pieces'][0]['refined']
+    assert any('kept at 20 m' in w and 'agreement' in w for w in result['warnings'])
+
+
+def test_refinement_rejects_a_wall_the_coarse_grid_smooths_over(two_tier):
+    # 4 m high, 8 m thick walls across the whole LiDAR patch, one in each piece: averaged into 20 m
+    # cells they are gentle bumps.
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    # 60 s: the refinement budget is shared by all attempts, and one cut short by it rejects nothing.
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60))
+    assert result['status'] == 'valid'
+    attempts = result['search']['refinement']
+    first = attempts[0]['stretches'][0]
+    assert first['status'] == 'infeasible on finer data'
+    assert 'coarse_line_on_fine_data' in first['pieces'][0] and first['pieces'][0]['coarse_line_on_fine_data'] != 'valid'
+    # The wall spans the patch, so re-solving pass 1 around the stretch cannot avoid it: every attempt is
+    # rejected, and the coarse stretch is kept with a warning.
+    from aco_router.planner import MAX_REFINE_RETRIES
+    assert 2 <= len(attempts) <= 1+MAX_REFINE_RETRIES and all(a['rejected'] for a in attempts)
+    assert any('kept at 20 m: the finer data show no route' in w and 'breaks a limit' in w for w in result['warnings'])
+    assert result['routes'][0]['validated'] and not any(p['refined'] for p in result['routes'][0]['pieces'])
+
+
+def test_measured_coverage_masks_replace_bounding_boxes(two_tier):
+    settings = two_tier(nodata_east=True)
+    resolved, auto = resolve_auto(replace(settings, buffer_m=100, start_lat=lonlat(450700, 5501000)[1], start_lon=lonlat(450700, 5501000)[0],
+                                          end_lat=lonlat(451150, 5501000)[1], end_lon=lonlat(451150, 5501000)[0], auto_buffer_min_m=50), mrdem=False)
+    # The LiDAR's footprint covers both endpoints, but its east half has no data: the 20 m class wins.
+    assert resolved.resolution_m == 20
+    only_lidar = replace(settings, data_dir=str(Path(settings.data_dir).parent/'none'), resolution_m=4, buffer_m=20,
+                         start_lat=lonlat(450700, 5501000)[1], start_lon=lonlat(450700, 5501000)[0],
+                         end_lat=lonlat(451150, 5501000)[1], end_lon=lonlat(451150, 5501000)[0])
+    assert uncovered(only_lidar)
+
+
+def test_heading_constraint_on_goal_and_start():
+    t = flat((20, 20), 5, 5)
+    c = limits(min_turn_radius_m=5)
+    north = heading_index(-math.pi/2, 5, 5)
+    result = search(t, (15, 10), (5, 10), c, Weights(), start_heading=north, goal_heading=north, time_limit_s=30)
+    assert result.status == 'valid'
+    assert math.isclose(result.segments[-1].headings[-1], -math.pi/2, abs_tol=1e-6)
+    assert math.isclose(result.segments[0].headings[0], -math.pi/2, abs_tol=1e-6)
+    # Arriving at the top-left corner heading south-east would need a predecessor outside the grid.
+    southeast = heading_index(math.pi/4, 5, 5)
+    assert search(t, (10, 10), (0, 0), c, Weights(), goal_heading=southeast, time_limit_s=30).status == 'infeasible'
+
+
+def test_composite_validator_checks_junctions(local_settings):
+    result = find_routes(local_settings)
+    route, metadata = result['routes'][0], result['metadata']
+    dem, _, _, _ = prepare_dem(local_settings)
+    t = terrain_with_layers(dem, metadata, {})
+    coords = route['coordinates']
+    middle = len(coords)//2
+    piece = lambda c, z: {'coordinates': c, 'elevation': z, 'blocked': t.blocked, 'metadata': metadata, 'source': None, 'lidar': None}
+    assert check_route([piece(coords[:middle+1], t.elevation), piece(coords[middle:], t.elevation)], local_settings) == []
+    stepped = check_route([piece(coords[:middle+1], t.elevation), piece(coords[middle:], t.elevation+1)], local_settings)
+    assert any('junction 1: elevation step' in e for e in stepped)
+    back = [coords[middle], coords[middle-3], coords[middle-6]]
+    assert any('crosses or touches itself' in e for e in check_route([piece(coords[:middle+1], t.elevation), piece(back, t.elevation)], local_settings))
+    # A steep run that is legal in each piece alone but too long across the junction.
+    x = from_wgs84(coords, metadata)[:, 0]
+    ramp = t.elevation.astype(float).copy()
+    cols = np.arange(ramp.shape[1])*t.dx
+    ramp += np.clip(cols-x[middle]+30, 0, 60)[None, :]*.12
+    strict = replace(local_settings, constraints=replace(local_settings.constraints, max_grade_pct=20, sustained_grade_pct=8, max_steep_m=40, recovery_m=20))
+    alone = check_route([piece(coords[:middle+1], ramp)], strict)
+    assert not any('sustained' in e for e in alone)
+    assert any('sustained' in e for e in check_route([piece(coords[:middle+1], ramp), piece(coords[middle:], ramp)], strict))
+
+
+def test_non_lidar_margin_tightens_limits_in_search_and_validation():
+    z = np.tile((np.arange(20)*1.2)[None, :], (5, 1))  # 12% eastward ramp
+    # Diagonal moves climb at 8.5%: a 10-point margin (limit 5%) leaves no way east off LiDAR.
+    c = limits(max_grade_pct=15, sustained_grade_pct=15, max_side_slope_pct=100, coarse_grade_margin_pct=10)
+    lidar = Terrain(z, 10, 10, lidar=np.ones(z.shape, bool))
+    coarse = Terrain(z, 10, 10, lidar=np.zeros(z.shape, bool))
+    assert search(lidar, (2, 1), (2, 18), c, DISTANCE, construction=False).status == 'valid'
+    assert search(coarse, (2, 1), (2, 18), c, DISTANCE, construction=False).status == 'infeasible'
+    with pytest.raises(InvalidRoute, match='grade'):
+        evaluate_segment(coarse, straight((10, 20), (180, 20), 2), c)
+    evaluate_segment(lidar, straight((10, 20), (180, 20), 2), c)
+    assert all(p['coarse_grade_margin_pct'] == 0 for p in PROFILES.values())
+
+
+def test_drawn_polygon_limits_the_route(obstacle_settings):
+    slat, elat = obstacle_settings.start_lat, obstacle_settings.end_lat
+    # A corridor polygon south of the obstacle's row band forces the route around the south side.
+    ring = [list(lonlat(450000+60, 5500000-300)), list(lonlat(450000+650, 5500000-300)), list(lonlat(450000+650, 5500000-560)),
+            list(lonlat(450000+60, 5500000-560))]
+    ring[0][1] = ring[1][1] = max(slat, elat)+.0002
+    settings = Settings.from_dict(obstacle_settings.to_dict() | {'search_polygon': ring, 'bounds': None})
+    assert settings.bounds == pytest.approx([min(p[0] for p in ring), min(p[1] for p in ring), max(p[0] for p in ring), max(p[1] for p in ring)])
+    result = find_routes(settings)
+    assert result['status'] == 'valid'
+    coords = result['routes'][0]['coordinates']
+    from aco_router.settings import point_in_polygon
+    assert sum(not point_in_polygon(lon, lat, ring) for lon, lat in coords) <= 2  # vertices only touch the edge within tolerance
+    outside = [[c[0]+.01, c[1]] for c in coords]
+    errors = check_export(outside, np.zeros((5, 5)), np.zeros((5, 5), bool), result['metadata'], settings)
+    assert any('outside the drawn search area' in e for e in errors)
+    with pytest.raises(ValueError, match='inside search'):
+        Settings.from_dict(obstacle_settings.to_dict() | {'search_polygon': [[p[0]+1, p[1]] for p in ring], 'bounds': None})
+    with pytest.raises(ValueError, match='intersect'):
+        Settings.from_dict(obstacle_settings.to_dict() | {'search_polygon': [ring[0], ring[2], ring[1], ring[3]], 'bounds': None})
+    rectangle = Settings.from_dict(obstacle_settings.to_dict() | {'bounds': settings.bounds})
+    assert rectangle.search_polygon is None
+
+
+def test_live_view_does_not_change_the_search(monkeypatch):
+    from aco_router import search as search_module
+    t = Terrain(np.random.default_rng(3).uniform(0, 2, (30, 30)), 10, 10)
+    c = limits(max_grade_pct=40, sustained_grade_pct=40, max_side_slope_pct=100)
+    plain = search(t, (2, 2), (27, 27), c, Weights(), construction=False)
+    monkeypatch.setattr(search_module, 'LIVE_VIEW_S', 0.)
+    shots = []
+    live = search(t, (2, 2), (27, 27), c, Weights(), construction=False, live=lambda visits, points: shots.append((visits, points)))
+    assert live.expanded == plain.expanded and live.metrics['objective_cost'] == plain.metrics['objective_cost']
+    assert shots and all(len(p) <= 500 for _, p in shots) and shots[-1][0].sum() > 0
+
+
+def test_live_view_does_not_change_the_corridors(obstacle_settings, monkeypatch):
+    from aco_router import search as search_module
+    plain = find_routes(replace(obstacle_settings, live_view=False))
+    monkeypatch.setattr(search_module, 'LIVE_VIEW_S', 0.)
+    live = find_routes(replace(obstacle_settings, live_view=True))
+    keys = ('viable_cells', 'corridors', 'variants', 'complete', 'upper_bound')
+    assert {k: plain['screen'][k] for k in keys} == {k: live['screen'][k] for k in keys}
+    assert [(r['corridor_id'], r['cost']) for r in plain['routes']] == [(r['corridor_id'], r['cost']) for r in live['routes']]
+
+
+def test_live_snapshots_and_stage_routes_reach_progress(obstacle_settings, monkeypatch):
+    from aco_router import search as search_module
+    monkeypatch.setattr(search_module, 'LIVE_VIEW_S', 0.)
+    messages = []
+    find_routes(replace(obstacle_settings, live_view=True), progress=messages.append)
+    live = [m['live'] for m in messages if 'live' in m]
+    stages = [m['stage'] for m in messages if 'stage' in m]
+    assert live and live[-1]['visits']['url'].startswith('data:image/png;base64,') and len(live[-1]['frontier']) <= 500
+    assert any(s['label'].startswith('screen: best relaxed route') for s in stages) and any(s['label'].startswith('corridor 1 of') for s in stages)
+    assert any(s['label'].startswith('candidate') for s in stages)
+    assert all(len(s['coordinates']) <= 500 for s in stages)
+    assert any(str(m.get('phase', '')).startswith('proof: whole-area') for m in messages)
+    quiet = []
+    find_routes(replace(obstacle_settings, live_view=False), progress=quiet.append)
+    assert not any('live' in m for m in quiet)
+
+
+def test_availability_map_is_measured_from_pixels(two_tier):
+    settings = two_tier(nodata_east=True)
+    a = availability(settings)
+    tiers = {t['label']: t for t in a['tiers']}
+    assert set(tiers) == {'local DEM', 'cached LiDAR'}
+    # The LiDAR footprint is 800 m wide, but only its west 400 m have data (480 m of it inside the search box).
+    assert tiers['cached LiDAR']['km2'] == pytest.approx(.4*.48, rel=.15)
+    assert sum(t['km2'] for t in a['tiers'])+a['gaps_km2'] == pytest.approx(a['area_km2'], rel=1e-6)
+    assert a['overlay']['url'].startswith('data:image/png;base64,') and a['unverified_tiles'] == 0
+    ring = [list(lonlat(x, y)) for x, y in ((451100, 5500900), (451300, 5500900), (451300, 5501100), (451100, 5501100), (451100, 5500900))]
+    geodata.remember_tiles(settings, [{'s3Url': 'https://nrs.objectstore.gov.bc.ca/x/listed.tif', 'spacing': '1 metre', 'product': 'LiDAR DEM Index 1:2,500',
+                                       'footprint': {'type': 'Polygon', 'coordinates': [ring]}}])
+    listed = availability(settings)
+    assert listed['unverified_tiles'] == 1 and listed['unverified_km2'] > 0
+    here = datasets_at(settings, *lonlat(450700, 5501000))
+    assert [d['status'] for d in here][:2] == ['value', 'value'] and here[0]['lidar']
+    east = datasets_at(settings, *lonlat(451200, 5501000))
+    assert {d['status'] for d in east} == {'value', 'no data here', 'listed, not verified'}
+    # The map and the mosaic order datasets identically.
+    sources, _ = geodata.discover_local(settings)
+    assert [t['label'] for t in source_tiers(sources)] == ['local DEM', 'cached LiDAR']
+
+
+def test_area_point_and_verify_endpoints(two_tier):
+    settings = two_tier()
+    with TestClient(create_app(settings)) as client:
+        coverage = client.post('/api/coverage', json=settings.to_dict()).json()
+        assert coverage['availability']['tiers'] and 'note' in coverage['availability']
+        area = client.post('/api/area', json=settings.to_dict()).json()
+        assert area['resolution_m'] == 20 and area['fits'] and area['cells'] == area['width']*area['height']
+        assert area['auto']['refine'][0]['native_m'] == 4
+        point = client.post('/api/coverage/point', json={'settings': settings.to_dict(), 'lon': settings.start_lon, 'lat': settings.start_lat}).json()
+        assert point['datasets'][0]['status'] == 'value'
+        job = client.post('/api/jobs', json={'kind': 'verify_coverage', 'settings': settings.to_dict()}).json()['id']
+        for _ in range(300):
+            response = client.get('/api/jobs/'+job).json()
+            if response['state'] != 'running': break
+            time.sleep(.1)
+        assert response['state'] == 'finished' and response['outcome'] == 'verified', response
+        assert response['result']['availability']['tiers'] and response['phases']
+    assert grid_estimate(replace(settings, resolution_m=20))['fits']
+
+
+def test_job_status_carries_live_view_and_stages(obstacle_settings):
+    with TestClient(create_app(obstacle_settings)) as client:
+        job = client.post('/api/jobs', json={'settings': obstacle_settings.to_dict()}).json()['id']
+        for _ in range(300):
+            response = client.get('/api/jobs/'+job).json()
+            if response['state'] != 'running': break
+            time.sleep(.1)
+        assert response['state'] == 'finished'
+        assert response['stage_count'] == len(response['stages']) > 0
+        assert client.get(f'/api/jobs/{job}?stages_since={response["stage_count"]}').json()['stages'] == []
+        assert [p['phase'] for p in response['phases']][0] == 'preparing data'
+
+
+def test_new_settings_are_validated_and_in_the_template():
+    ini = Settings.from_ini('config.ini.template')
+    assert (ini.refine_resolution_min_m, ini.seam_tolerance_m, ini.seam_slope_tolerance_pct, ini.seam_correction_m, ini.live_view) == (2, .5, 2, 300, True)
+    for data in ({'refine_resolution_min_m': 0}, {'seam_tolerance_m': -1}, {'seam_correction_m': -1}, {'live_view': 'yes'},
+                 {'constraints': {'coarse_grade_margin_pct': -1}}, {'search_polygon': [[0, 0], [1, 1]]}):
+        with pytest.raises(ValueError):
+            Settings.from_dict(data)
+
+
+def test_pieces_carry_the_steep_state_across_junctions():
+    # A 12% eastward ramp (diagonals 8.5%): every eastward move is steep under an 8% sustained grade.
+    t = Terrain(np.tile((np.arange(12)*1.2)[None, :], (7, 1)), 10, 10)
+    c = limits(max_grade_pct=15, sustained_grade_pct=8, max_steep_m=40, recovery_m=20, max_side_slope_pct=100)
+    fresh = search(t, (3, 1), (3, 4), c, DISTANCE, construction=False)
+    assert fresh.metrics['end_state'][0] > 0
+    # Arriving with 35 m of steep already climbed, the route must recover on flat moves before continuing.
+    tired = search(t, (3, 1), (3, 4), c, DISTANCE, construction=False, start_state=(35, 0))
+    assert tired.status == 'valid' and tired.metrics['distance_m'] > fresh.metrics['distance_m']
+    assert validate_route(t, tired.segments, (3, 1), (3, 4), c, DISTANCE, (35, 0))['end_state'] == tired.metrics['end_state']
+    with pytest.raises(InvalidRoute):
+        validate_route(t, fresh.segments, (3, 1), (3, 4), c, DISTANCE, (35, 0))
+    # goal_state: arrive no worse than outside a steep run.
+    flat_end = search(t, (3, 1), (3, 4), c, DISTANCE, construction=False, goal_state=(0, 0))
+    assert flat_end.status == 'valid' and flat_end.metrics['end_state'][0] == 0
+
+
+def test_a_rejected_piece_keeps_only_itself_coarse(two_tier):
+    # The wall is in the east half of the LiDAR stretch: the west piece is refined, the east piece stays coarse.
+    wall = lambda x, y: plane(x, y)+np.where(np.abs(x-451300) <= 3, 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60))
+    stretch = result['search']['refinement'][0]['stretches'][0]
+    assert stretch['status'] == 'partly refined' and [p['status'] for p in stretch['pieces']][0] == 'refined'
+    route = result['routes'][0]
+    assert route['validated'] and [p['refined'] for p in route['pieces']] == [False, True, False]
+    assert any('1 of 2 pieces refined, the rest kept at 20 m' in w for w in result['warnings'])
+
+
+def test_resampled_segments_keep_their_curve():
+    from aco_router.terrain import resample, translated
+    curve = bezier((0, 0), (40, 20), 0, math.pi/2, 10, arm=12)
+    moved = translated(curve, (100, 50))
+    fine = resample(moved, 1)
+    assert len(fine.points) > 4*len(curve.points)
+    assert np.allclose(fine.points[[0, -1]], moved.points[[0, -1]]) and np.allclose(fine.headings[[0, -1]], curve.headings[[0, -1]])
+    assert fine.curvature.max() == pytest.approx(curve.curvature.max(), rel=.05)
+    line = resample(translated(straight((0, 0), (30, 0), 10), (5, 5)), 1)
+    assert len(line.points) == 31 and np.allclose(line.points[-1], [35, 5])
+
+
+from aco_router import search as search_module
+from aco_router.planner import grid_check, grid_check_warning, grid_fallback, round_corners
+
+FIXTURES = Path(__file__).parent/'fixtures'
+
+
+def steep_hillside():
+    """A real 23 m CDED hillside (585 m climb in 1.4 km, mapped river as barrier) where the lattice once failed."""
+    with np.load(FIXTURES/'steep_hillside_23m.npz') as f:
+        terrain = Terrain(f['elevation'], float(f['dx']), float(f['dy']), f['blocked'], f['streams'])
+        return terrain, tuple(int(v) for v in f['start']), tuple(int(v) for v in f['goal'])
+
+
+def test_one_step_bends_respect_radius_and_reach_every_turn():
+    dx = dy = 23.
+    library = primitives(dx, dy, 3)
+    offsets = [(0,1),(1,2),(1,1),(2,1),(1,0),(2,-1),(1,-1),(1,-2),(0,-1),(-1,-2),(-1,-1),(-2,-1),(-1,0),(-2,1),(-1,1),(-1,2)]
+    for heading, edges in enumerate(library):
+        for turn in (-6, -4, -2, -1, 1, 2, 4, 6):
+            end = (heading+turn) % 16
+            step = [e for e in edges if (e[0], e[1], e[2]) == (*offsets[end], end)]
+            # Bends up to 45 degrees land on the new heading's own lattice step; sharper ones only
+            # where a cubic over that step keeps the radius (a 90 degree bend from an axis cannot at 23 m).
+            assert len(step) == 1 or (abs(turn) > 2 and not step)
+            if not step:
+                continue
+            shape = step[0][3].shape
+            dense = bezier(shape[1], shape[2], shape[3], shape[4], dx/64, arm=shape[5])
+            assert dense.curvature.max() <= 1/3+1e-9
+    assert sum(map(len, library)) == 16*(1+8+2)+80  # 80 one-step bends at 23 m and a 3 m radius
+    # A radius wider than a cell leaves only the wide turns and switchbacks.
+    assert sum(map(len, primitives(dx, dy, 60))) == 16*(1+8+2)
+
+
+def test_primitive_samples_match_the_validators_spacing():
+    # The validator densifies exported routes to a quarter cell; if a primitive's samples were farther
+    # apart it would test grades the search never saw (a 15 km route failed its steep-run check so).
+    for spacing in (23., 10., 2.):
+        library = primitives(spacing, spacing, 3)
+        worst = max(float(np.linalg.norm(np.diff(e[3].points, axis=0), axis=1).max()) for h in library for e in h)
+        assert worst <= spacing/4*(1+1e-9)
+
+
+def test_lattice_follows_a_steep_hillside_the_grid_can(monkeypatch):
+    terrain, start, goal = steep_hillside()
+    advanced = Constraints(**PROFILES['advanced'])
+    found = search(terrain, start, goal, advanced, Weights(), time_limit_s=120)
+    assert found.status == 'valid' and found.metrics['max_grade_pct'] <= advanced.max_grade_pct+1e-6
+    assert found.metrics['max_side_slope_pct'] <= advanced.max_side_slope_pct+1e-6
+    # Without the one-step bends the turns were two cells wide and this hillside was "infeasible".
+    monkeypatch.setattr(search_module, 'one_step_turn', lambda *a, **k: None)
+    search_module.packed_library.cache_clear()
+    try:
+        assert search(terrain, start, goal, advanced, Weights(), time_limit_s=120).status == 'infeasible'
+        check, grid_route = grid_check(terrain, start, goal, Settings(profile='advanced'), lambda: False, lambda info: None)
+        assert check['status'] == 'valid' and check['length_m'] > 1400
+        assert 'probably exists' in grid_check_warning(check, Settings(profile='advanced'), 23)
+        # Its zig-zags cross 60-100% slopes: any 3 m fillet climbs the fall line, so no fallback is offered.
+        rounded = grid_fallback(terrain, start, goal, replace(Settings(profile='advanced'), constraints=advanced), grid_route, lambda: False)
+        assert rounded is None or rounded[1]['max_grade_pct'] <= advanced.max_grade_pct+1e-6
+    finally:
+        monkeypatch.undo()
+        search_module.packed_library.cache_clear()
+
+
+def test_rounded_grid_route_is_a_valid_fallback():
+    # An 8-direction route with 45 and 90 degree corners; rounding keeps a 3 m radius and cuts each corner.
+    terrain = flat((12, 12))
+    cells = [(1, 1), (1, 2), (1, 3), (2, 4), (3, 5), (4, 5), (5, 5), (5, 6), (5, 7)]
+    xy = [np.array([c*10., r*10.]) for r, c in cells]
+    segments = [straight(a, b, 2.5) for a, b in zip(xy, xy[1:])]
+    c = limits(min_turn_radius_m=3)
+    segments, metrics = round_corners(terrain, cells[0], cells[-1], segments, c, Weights())
+    assert metrics['min_turn_radius_m'] >= 3 and not metrics['self_crossings']
+    assert metrics['distance_m'] < sum(np.linalg.norm(b-a) for a, b in zip(xy, xy[1:]))
+    # Corners cannot be rounded when the radius does not fit in half of each leg.
+    assert round_corners(terrain, cells[0], cells[-1], [straight(a, b, 2.5) for a, b in zip(xy, xy[1:])], limits(min_turn_radius_m=60), Weights()) is None
+
+
+def test_grid_check_tells_no_route_from_unformable_route(local_settings):
+    from pyproj import Transformer
+    lon, lat = Transformer.from_crs(32710, 4326, always_xy=True).transform(500345, 4499765)
+    # A 10 km turn radius leaves the lattice straight lines only, and the destination is off every heading.
+    settings = replace(local_settings, end_lat=lat, end_lon=lon, construction=True, constraints=replace(local_settings.constraints, min_turn_radius_m=10000))
+    result = find_routes(settings, escalate=())
+    assert result['status'] == 'infeasible' and result['search']['grid_check']['status'] == 'valid'
+    assert any('8-direction grid search' in w and 'probably exists' in w for w in result['warnings'])
+    walled = Terrain(np.zeros((12, 12)), 10, 10, np.zeros((12, 12), bool) | (np.arange(12) == 6)[None, :])
+    check, _ = grid_check(walled, (5, 1), (5, 10), Settings(), lambda: False, lambda info: None)
+    assert check['status'] == 'infeasible' and 'has none' in grid_check_warning(check, Settings(), 10)
+
+
+def test_auto_uses_data_covering_most_of_a_drawn_area(two_tier):
+    # A diamond inside the 4 m LiDAR patch except for its east tip: its bounding box is 10% uncovered,
+    # the polygon itself about 1%.
+    ring = [lonlat(x, y) for x, y in ((450700, 5501000), (451000, 5501280), (451480, 5501000), (451000, 5500720))]
+    (slon, slat), (elon, elat) = lonlat(450800, 5501000), lonlat(451300, 5501000)
+    settings = replace(two_tier(), search_polygon=[list(p) for p in ring], bounds=None, start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon)
+    resolved, auto = resolve_auto(settings, mrdem=False)
+    assert resolved.resolution_m == 4 and auto['native_m'] == 4
+    strict, auto = resolve_auto(replace(settings, auto_coverage_min_pct=100), mrdem=False)
+    assert strict.resolution_m == 20 and 'of the search area (auto_coverage_min_pct = 100)' in auto['reason']
+    with pytest.raises(ValueError):
+        replace(settings, auto_coverage_min_pct=0).validate()

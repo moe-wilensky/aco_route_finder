@@ -1,24 +1,2 @@
-# Core dependencies
-numpy>=1.24.0
-cupy-cuda12x>=12.0.0  # For NVIDIA GPUs with CUDA 12.x/13.x
-numba>=0.57.0
-rasterio>=1.3.0
-scipy>=1.10.0
-
-# DEM downloader dependencies
-requests>=2.28.0
-tqdm>=4.65.0
-geopy>=2.3.0
-
-# Visualization (optional but recommended)
-matplotlib>=3.7.0
-
-# GPX generation and coordinate transformation
-gpxpy>=1.5.0
-pyproj>=3.4.0
-
-# Alternative CuPy packages (use only one):
-# cupy-cuda12x>=12.0.0  # For CUDA 12.x
-# cupy-cuda110>=12.0.0  # For CUDA 11.0
-# cupy-cuda111>=12.0.0  # For CUDA 11.1
-# cupy-cuda102>=12.0.0  # For CUDA 10.2
+# Dependencies and commands are maintained in pyproject.toml.
+-e .

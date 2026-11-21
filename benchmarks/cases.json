@@ -1,0 +1,103 @@
+{
+ "note": "Endpoint pairs on local CDED coverage (082F/11-14), checked on 2026-11-19 with the 16-heading lattice at 25 m under reasonably_fit, BC water layers loaded; elevation and layers are now acquired automatically, inside each case's own buffered extent. Each benchmark run measures feasibility itself; nothing here is assumed routable.",
+ "cases": [
+  {
+   "name": "5km-slocan-valley",
+   "distance_km": 5,
+   "profile": "reasonably_fit",
+   "start_lat": 49.69941,
+   "start_lon": -117.48959,
+   "end_lat": 49.6597,
+   "end_lon": -117.52072,
+   "notes": "Slocan valley near Slocan Park; three LidarBC 1 m DEM tiles (~381 MB) overlay CDED. Shortest check: 5.3 km, 5 stream crossings."
+  },
+  {
+   "name": "15km-slocan-valley",
+   "distance_km": 15,
+   "profile": "reasonably_fit",
+   "start_lat": 49.56525,
+   "start_lon": -117.41115,
+   "end_lat": 49.68723,
+   "end_lon": -117.49952,
+   "notes": "Lower Slocan valley north-west towards Slocan Park. Shortest check: 23.3 km, proven optimal in 11 s."
+  },
+  {
+   "name": "30km-north-west",
+   "distance_km": 30,
+   "profile": "reasonably_fit",
+   "start_lat": 49.95275,
+   "start_lon": -117.88282,
+   "end_lat": 49.68208,
+   "end_lon": -117.9039,
+   "notes": "North-south across 082F/13 west half. Shortest check: 33.5 km, proven optimal in 13 s."
+  },
+  {
+   "name": "hillside-polygon",
+   "distance_km": 1.4,
+   "profile": "advanced",
+   "start_lat": 49.766048,
+   "start_lon": -117.474396,
+   "end_lat": 49.769512,
+   "end_lon": -117.493771,
+   "settings": {
+    "search_polygon": [
+     [
+      -117.50003814871891,
+      49.7709451416487
+     ],
+     [
+      -117.49923706142,
+      49.77574221700771
+     ],
+     [
+      -117.48812198726229,
+      49.7757699139279
+     ],
+     [
+      -117.4794960030704,
+      49.77446814156701
+     ],
+     [
+      -117.47395992366366,
+      49.76845737744122
+     ],
+     [
+      -117.47188568289857,
+      49.763743270116976
+     ],
+     [
+      -117.47497558768373,
+      49.759975408902505
+     ],
+     [
+      -117.48064041312318,
+      49.75875473504417
+     ],
+     [
+      -117.49205589469057,
+      49.75864390837396
+     ],
+     [
+      -117.49986648734196,
+      49.76091580448435
+     ],
+     [
+      -117.50056743709138,
+      49.76687567125382
+     ]
+    ]
+   },
+   "notes": "Drawn 2 x 1.9 km polygon from jobs 64a5b217/94c3ad89: 585 m climb in 1.4 km, half the area steeper than 40%, 97% LiDAR. Lattice routes crossed themselves; auto picked 1 m LiDAR and timed out."
+  },
+  {
+   "name": "7km-lidar-edge",
+   "distance_km": 7.5,
+   "profile": "beginner",
+   "start_lat": 49.73978,
+   "start_lon": -117.63933,
+   "end_lat": 49.75359,
+   "end_lon": -117.61227,
+   "notes": "Crosses a LidarBC edge; 1.7 of 4.7 km on LiDAR were refined at 2.09 m on 2026-11-20, the rest stayed coarse."
+  }
+ ]
+}

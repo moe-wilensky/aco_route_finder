@@ -1,0 +1,478 @@
+"""Compiled A* expansion over packed lattice states.
+
+`_measure` mirrors `terrain.evaluate_segment` operation by operation, and the steep-run
+update mirrors `terrain.advance_steep`, so accumulated costs equal what the Python
+validator recomputes from geometry (the search driver checks this on every candidate).
+State lives in caller-owned arrays; a chunk returns control to Python for time,
+memory, cancellation and progress checks, and to grow storage.
+"""
+import math
+import numpy as np
+from numba import njit
+
+RUNNING, IMPROVED, EXHAUSTED, PROVED, GROW = 0, 1, 2, 3, 4
+EMPTY = -1
+# Indices into the float64 `limits` array.
+MAX_GRADE, SUSTAINED, MAX_STEEP, RECOVERY, MIN_RADIUS, MAX_SIDE, MARGIN = range(7)
+# Indices into the float64 `weights` array.
+W_GRADE, W_ASCENT, W_DESCENT, W_SIDE, W_CURVE, W_CROSS = range(6)
+# Indices into the float64 `scalars` array shared with the driver.
+BEST, LOWER, EXPANDED, SERIAL, COUNT, HEAP_N, BEST_KEY = range(7)
+
+
+@njit(cache=True, inline="always")
+def _slot(key, mask):
+    x = np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)
+    return np.int64((x ^ (x >> np.uint64(29))) & np.uint64(mask))
+
+
+@njit(cache=True)
+def find(keys, key):
+    """Slot holding key, or the empty slot where it belongs."""
+    mask = len(keys) - 1
+    slot = _slot(key, mask)
+    while keys[slot] != EMPTY and keys[slot] != key:
+        slot = (slot + 1) & mask
+    return slot
+
+
+@njit(cache=True)
+def rehash(keys, gvals, pkeys, pedges, new_keys, new_g, new_p, new_e):
+    for i in range(len(keys)):
+        if keys[i] != EMPTY:
+            slot = find(new_keys, keys[i])
+            new_keys[slot] = keys[i]
+            new_g[slot] = gvals[i]
+            new_p[slot] = pkeys[i]
+            new_e[slot] = pedges[i]
+
+
+@njit(cache=True)
+def trace(keys, pkeys, pedges, key):
+    """Return (parent keys, edge indices) from the start to key."""
+    parents, edges = [], []
+    while True:
+        slot = find(keys, key)
+        if pedges[slot] < 0:
+            break
+        parents.append(pkeys[slot])
+        edges.append(pedges[slot])
+        key = pkeys[slot]
+    n = len(parents)
+    out_p = np.empty(n, np.int64)
+    out_e = np.empty(n, np.int64)
+    for i in range(n):
+        out_p[i] = parents[n - 1 - i]
+        out_e[i] = edges[n - 1 - i]
+    return out_p, out_e
+
+
+@njit(cache=True, inline="always")
+def _less(f1, s1, f2, s2):
+    return f1 < f2 or (f1 == f2 and s1 < s2)
+
+
+@njit(cache=True)
+def _push(hf, hg, hk, hs, n, f, g, key, serial):
+    i = n
+    while i > 0:
+        parent = (i - 1) >> 1
+        if not _less(f, serial, hf[parent], hs[parent]):
+            break
+        hf[i], hg[i], hk[i], hs[i] = hf[parent], hg[parent], hk[parent], hs[parent]
+        i = parent
+    hf[i], hg[i], hk[i], hs[i] = f, g, key, serial
+
+
+@njit(cache=True)
+def _pop(hf, hg, hk, hs, n):
+    f, g, key = hf[0], hg[0], hk[0]
+    n -= 1
+    lf, lg, lk, ls = hf[n], hg[n], hk[n], hs[n]
+    i = 0
+    while True:
+        child = 2 * i + 1
+        if child >= n:
+            break
+        if child + 1 < n and _less(hf[child + 1], hs[child + 1], hf[child], hs[child]):
+            child += 1
+        if not _less(hf[child], hs[child], lf, ls):
+            break
+        hf[i], hg[i], hk[i], hs[i] = hf[child], hg[child], hk[child], hs[child]
+        i = child
+    if n > 0:
+        hf[i], hg[i], hk[i], hs[i] = lf, lg, lk, ls
+    return f, g, key
+
+
+@njit(cache=True)
+def _measure(r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+             e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar):
+    """Fill dist/z for one primitive at (r, c). Return totals, or ok=False if invalid."""
+    rows, cols = elevation.shape
+    n = e_len[e]
+    base = e_start[e]
+    ox, oy = c * dx, r * dy
+    bad = (False, 0., 0., 0., 0., 0., 0., 0, n)
+    for i in range(n):
+        x, y = px[base + i] + ox, py[base + i] + oy
+        if use_corridor:
+            rr = int(math.floor(y / dy + .5))
+            cc = int(math.floor(x / dx + .5))
+            if rr < 0 or rr >= rows or cc < 0 or cc >= cols or not corridor[rr, cc]:
+                return bad
+        fx_, fy_ = x / dx, y / dy
+        if fx_ < -1e-7 or fy_ < -1e-7 or fx_ > cols - 1 + 1e-7 or fy_ > rows - 1 + 1e-7:
+            return bad
+        fx_ = min(max(fx_, 0.), cols - 1.)
+        fy_ = min(max(fy_, 0.), rows - 1.)
+        c0, r0 = int(math.floor(fx_)), int(math.floor(fy_))
+        c1, r1 = min(c0 + 1, cols - 1), min(r0 + 1, rows - 1)
+        ax, ay = fx_ - c0, fy_ - r0
+        total = 0.
+        w = (1 - ax) * (1 - ay)
+        if w > 1e-9:
+            if blocked[r0, c0]:
+                return bad
+            total += np.float64(elevation[r0, c0]) * w
+        w = ax * (1 - ay)
+        if w > 1e-9:
+            if blocked[r0, c1]:
+                return bad
+            total += np.float64(elevation[r0, c1]) * w
+        w = (1 - ax) * ay
+        if w > 1e-9:
+            if blocked[r1, c0]:
+                return bad
+            total += np.float64(elevation[r1, c0]) * w
+        w = ax * ay
+        if w > 1e-9:
+            if blocked[r1, c1]:
+                return bad
+            total += np.float64(elevation[r1, c1]) * w
+        z[i] = total
+        nr_[i] = int(math.floor(fy_ + .5))
+        nc_[i] = int(math.floor(fx_ + .5))
+        if i > 0 and nr_[i] != nr_[i - 1] and nc_[i] != nc_[i - 1]:
+            if blocked[nr_[i], nc_[i - 1]] or blocked[nr_[i - 1], nc_[i]]:
+                return bad
+        wet[i] = streams[nr_[i], nc_[i]]
+    distance = ascent = descent = side_exp = grade_exp = curve = 0.
+    max_grade = max_side = kmax = 0.
+    crossings = 0
+    prev_side = 0.
+    for i in range(n):
+        s = abs(-np.float64(gx[nr_[i], nc_[i]]) * psin[base + i] + np.float64(gy[nr_[i], nc_[i]]) * pcos[base + i])
+        if not math.isfinite(s):
+            return bad
+        # Off LiDAR the limits tighten by the margin, as in terrain.evaluate_segment.
+        margin = 0. if lidar[nr_[i], nc_[i]] else limits[MARGIN]
+        if s * 100 > limits[MAX_SIDE] - margin + 1e-6:
+            return bad
+        max_side = max(max_side, s)
+        kmax = max(kmax, pk[base + i])
+        if i > 0:
+            ddx = (px[base + i] + ox) - (px[base + i - 1] + ox)
+            ddy = (py[base + i] + oy) - (py[base + i - 1] + oy)
+            d = math.sqrt(ddx * ddx + ddy * ddy)
+            if d <= 1e-10:
+                return bad
+            dist[i - 1] = d
+            dz = z[i] - z[i - 1]
+            g = abs(dz) / d
+            if g * 100 > limits[MAX_GRADE] - margin + 1e-6:
+                return bad
+            max_grade = max(max_grade, g)
+            distance += d
+            ascent += max(dz, 0.)
+            descent += max(-dz, 0.)
+            side_exp += (s + prev_side) / 2 * d
+            grade_exp += g * g * d
+            curve += (pk[base + i] + pk[base + i - 1]) / 2 * d
+            if wet[i] and not wet[i - 1]:
+                crossings += 1
+        prev_side = s
+    if limits[MIN_RADIUS] > 0 and kmax > 1 / limits[MIN_RADIUS] + 1e-8:
+        return bad
+    return (True, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n)
+
+
+@njit(cache=True, inline="always")
+def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
+    """Mirror of terrain.lower_bound."""
+    h = abs(rise)
+    gmax = (max_grade_pct + 1e-6) / 100
+    length = max(distance, h / gmax) if gmax > 0 else distance
+    if w_grade > 0 and h > 0:
+        length = max(length, h * math.sqrt(w_grade))
+        value = length + w_grade * h * h / length
+    else:
+        value = length
+    value += w_ascent * max(rise, 0.) + w_descent * max(-rise, 0.)
+    return value * (1 - 1e-9)
+
+
+@njit(cache=True)
+def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
+                elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
+                limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges,
+                goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield):
+    """Expand up to `budget` states. Returns a status code; scalars hold the running state.
+
+    goal_h >= 0 accepts only goal arrivals with that heading; goal_steep >= 0 accepts only arrivals
+    whose steep state is no worse than (goal_steep, goal_rec) for any continuation: outside a steep
+    run, or no more steep distance with at least that recovery. Other goal-cell states are
+    expanded like any node. visits counts
+    expansions on a coarse grid of its own shape, for the live view; it never affects costs.
+    forbid is a sorted array of (start cell * edge count + edge) keys of primitives the search may
+    not use (search-only loop repair). With use_hfield the heuristic is the larger of lower_bound and
+    hfield at the cell (screen.heuristic_field), which guides but is not proven admissible.
+    """
+    rows, cols = elevation.shape
+    z_goal = elevation[goal_r, goal_c]
+    n_forbid = len(forbid)
+    n_edges = len(e_dr)
+    v_rows, v_cols = visits.shape
+    width, n_heading, n_steep, n_rec = dims[0], dims[1], dims[2], dims[3]
+    capacity = len(keys)
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    dist = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    best = scalars[BEST]
+    heap_n = int(scalars[HEAP_N])
+    count = int(scalars[COUNT])
+    serial = int(scalars[SERIAL])
+    expanded = int(scalars[EXPANDED])
+    status = RUNNING
+    done = 0
+    while done < budget:
+        if heap_n == 0:
+            status = EXHAUSTED
+            break
+        if (count + max_edges) * 2 > capacity or heap_n + max_edges > len(hf):
+            status = GROW
+            break
+        f, g, key = _pop(hf, hg, hk, hs, heap_n)
+        heap_n -= 1
+        if gvals[find(keys, key)] != g:
+            continue
+        if hweight == 1.:
+            scalars[LOWER] = f
+        if f >= best:
+            status = PROVED
+            break
+        rec = key % n_rec
+        rest = key // n_rec
+        steep0 = rest % n_steep
+        rest //= n_steep
+        heading = rest % n_heading
+        rest //= n_heading
+        c = rest % width
+        r = rest // width
+        expanded += 1
+        done += 1
+        visits[r * v_rows // rows, c * v_cols // cols] += 1
+        improved = False
+        for e in range(h_start[heading], h_start[heading] + h_count[heading]):
+            if n_forbid:
+                fk = (r * cols + c) * n_edges + e
+                at = np.searchsorted(forbid, fk)
+                if at < n_forbid and forbid[at] == fk:
+                    continue
+            nr, nc = r + e_dr[e], c + e_dc[e]
+            if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
+                continue
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
+                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
+            if not ok:
+                continue
+            # Conservative steep-run update, identical to terrain.advance_steep.
+            steep, recovery = float(steep0), float(rec)
+            valid = True
+            for i in range(n - 1):
+                if (abs(z[i + 1] - z[i]) / dist[i]) * 100 > limits[SUSTAINED] + 1e-6:
+                    steep += dist[i]
+                    recovery = 0.
+                    if steep > limits[MAX_STEEP] + 1e-7:
+                        valid = False
+                        break
+                elif steep:
+                    recovery += dist[i]
+                    if recovery + 1e-7 >= limits[RECOVERY]:
+                        steep = recovery = 0.
+            if not valid:
+                continue
+            rounded = math.ceil(max(0., steep - 1e-8))
+            if rounded > limits[MAX_STEEP] + 1e-7:
+                continue
+            new_rec = math.floor(recovery + 1e-8)
+            # Same terms, same order as terrain.objective_cost.
+            cost = distance
+            cost += weights[W_GRADE] * grade_exp + weights[W_ASCENT] * ascent + weights[W_DESCENT] * descent
+            cost += weights[W_SIDE] * side_exp + weights[W_CURVE] * curve + weights[W_CROSS] * crossings
+            ng = g + cost
+            base = ((nr * width + nc) * n_heading + e_nh[e]) * n_steep
+            succ = (base + rounded) * n_rec + new_rec
+            if rounded > 0:
+                # Dominance: the same cell and heading outside a steep run (state 0, 0) allows every
+                # continuation this state allows, so a no-dearer label there makes this one useless.
+                free = find(keys, base * n_rec)
+                if keys[free] != EMPTY and gvals[free] <= ng:
+                    continue
+            slot = find(keys, succ)
+            if keys[slot] != EMPTY and ng >= gvals[slot]:
+                continue
+            hval = 0.
+            if use_h:
+                hval = lower_bound(math.hypot((nr - goal_r) * dy, (nc - goal_c) * dx), z_goal - elevation[nr, nc],
+                                   weights[W_GRADE], weights[W_ASCENT], weights[W_DESCENT], limits[MAX_GRADE])
+                if use_hfield:
+                    hval = max(hval, hfield[nr, nc])
+                hval *= hweight
+            if ng + hval >= best:
+                continue
+            if keys[slot] == EMPTY:
+                keys[slot] = succ
+                count += 1
+            gvals[slot] = ng
+            pkeys[slot] = key
+            pedges[slot] = e
+            if nr == goal_r and nc == goal_c and (goal_h < 0 or e_nh[e] == goal_h) and (
+                    goal_steep < 0 or rounded == 0 or (rounded <= goal_steep and new_rec >= goal_rec)):
+                best = ng
+                scalars[BEST_KEY] = succ
+                improved = True
+            else:
+                _push(hf, hg, hk, hs, heap_n, ng + hval, ng, succ, serial)
+                heap_n += 1
+                serial += 1
+        if improved:
+            status = IMPROVED
+            break
+    scalars[BEST] = best
+    scalars[HEAP_N] = heap_n
+    scalars[COUNT] = count
+    scalars[SERIAL] = serial
+    scalars[EXPANDED] = expanded
+    return status
+
+
+# --- Screening: relaxed cost fields over cells (screen.py) --------------------------------
+# The 16 lattice step offsets (row, col), in search.heading_index order.
+DIRS16 = np.array([(0, 1), (1, 2), (1, 1), (2, 1), (1, 0), (2, -1), (1, -1), (1, -2),
+                   (0, -1), (-1, -2), (-1, -1), (-2, -1), (-1, 0), (-2, 1), (-1, 1), (-1, 2)], np.int64)
+SUM, MINIMAX = 0, 1
+
+
+@njit(cache=True, inline="always")
+def _heap_up(heap, pos, key, i):
+    item = heap[i]
+    while i > 0:
+        up = (i - 1) // 2
+        if key[heap[up]] <= key[item]:
+            break
+        heap[i] = heap[up]
+        pos[heap[i]] = i
+        i = up
+    heap[i] = item
+    pos[item] = i
+
+
+@njit(cache=True, inline="always")
+def _heap_down(heap, pos, key, i, n):
+    item = heap[i]
+    while True:
+        child = 2 * i + 1
+        if child >= n:
+            break
+        if child + 1 < n and key[heap[child + 1]] < key[heap[child]]:
+            child += 1
+        if key[heap[child]] >= key[item]:
+            break
+        heap[i] = heap[child]
+        pos[heap[i]] = i
+        i = child
+    heap[i] = item
+    pos[item] = i
+
+
+@njit(cache=True)
+def relaxed_field(elevation, blocked, streams, gx, gy, lidar, dx, dy, limits, weights,
+                  e_start, e_len, px, py, psin, pcos, pk, sr, sc, reverse, mode, dist, parent):
+    """Dijkstra over cells from (sr, sc): 16 straight steps (edge d goes DIRS16[d]), each measured by
+    _measure exactly as the lattice measures a primitive, with no turn radius or steep-run rule.
+
+    reverse=True measures each step towards the source (cost-to-go), so ascent, descent and
+    stream entries are charged in travel direction. SUM accumulates objective costs, MINIMAX the
+    largest sampled grade (pass a large grade limit). dist (inf where unreached) and parent
+    (direction d: the next cell towards the source is cell - DIRS16[d]; -1 at the source) are
+    filled in place.
+    """
+    rows, cols = elevation.shape
+    n = rows * cols
+    key = dist.ravel()
+    flat_parent = parent.ravel()
+    heap = np.empty(n, np.int64)
+    pos = np.full(n, -1, np.int64)
+    done = np.zeros(n, np.bool_)
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    step_d = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    corridor = np.ones((1, 1), np.bool_)
+    src = sr * cols + sc
+    key[src] = 0.
+    heap[0] = src
+    pos[src] = 0
+    size = 1
+    while size:
+        u = heap[0]
+        size -= 1
+        if size:
+            heap[0] = heap[size]
+            pos[heap[0]] = 0
+            _heap_down(heap, pos, key, 0, size)
+        pos[u] = -1
+        done[u] = True
+        ur, uc = u // cols, u % cols
+        for d in range(16):
+            vr, vc = ur + DIRS16[d, 0], uc + DIRS16[d, 1]
+            if vr < 0 or vr >= rows or vc < 0 or vc >= cols or blocked[vr, vc]:
+                continue
+            v = vr * cols + vc
+            if done[v]:
+                continue
+            if reverse:
+                fr, fc, e = vr, vc, (d + 8) % 16
+            else:
+                fr, fc, e = ur, uc, d
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, m = _measure(
+                fr, fc, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, False,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, step_d, wet, nr_, nc_, lidar)
+            if not ok:
+                continue
+            if mode == MINIMAX:
+                step = 0.
+                for i in range(m - 1):
+                    step = max(step, abs(z[i + 1] - z[i]) / step_d[i])
+                new = max(key[u], step)
+            else:
+                step = distance
+                step += weights[W_GRADE] * grade_exp + weights[W_ASCENT] * ascent + weights[W_DESCENT] * descent
+                step += weights[W_SIDE] * side_exp + weights[W_CROSS] * crossings
+                new = key[u] + step
+            if new < key[v]:
+                key[v] = new
+                flat_parent[v] = d
+                if pos[v] < 0:
+                    heap[size] = v
+                    pos[v] = size
+                    size += 1
+                _heap_up(heap, pos, key, pos[v])

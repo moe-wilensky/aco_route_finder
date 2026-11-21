@@ -1,5 +1,5 @@
-.claude
-.venv
+.claude/
+.venv/
 __pycache__/
 *.pyc
 .env
@@ -9,7 +9,16 @@ data/
 output_optimized/
 output_production/
 backup/
-*.md
+CLAUDE.md
+.agents/
+.aws/
+.codex/
+.vscode/
+.pytest_cache/
+.trail-planner/
+*.egg-info/
+build/
+dist/
 test_output.txt
 test_output2.txt
 repomix-output.json
