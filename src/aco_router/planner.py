@@ -496,6 +496,13 @@ REFINE_SEARCH_M = 500
 REFINE_PIECE_M = 500
 # Times pass 1 is re-solved around a stretch the finer data show infeasible.
 MAX_REFINE_RETRIES = 2
+# Piece corridor half-widths, in corridor_width_m; the fine window's margin is the largest, so none exceeds it.
+REFINE_CORRIDOR_MULTIPLIERS = (1, 2)
+# Without a valid coarse line, a weighted search (this share of the time, this heuristic weight) seeds the exact one.
+REFINE_SEED_SHARE = .3
+REFINE_SEED_WEIGHT = 3
+# Search outcomes after which a wider corridor cannot help.
+REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
 
 
 def route_vertices(terrain, segments, limits, start_state=(0, 0)):
@@ -647,7 +654,8 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
             continue
         progress({"phase":f"refining {info['label']} stretch {km}"})
-        margin = 2*settings.corridor_width_m*metadata.get("grid_scale_factor",1.)
+        # The widest piece corridor (a half-width) fits inside the window.
+        margin = max(REFINE_CORRIDOR_MULTIPLIERS)*settings.corridor_width_m*metadata.get("grid_scale_factor",1.)
         span = points[min(entries):max(exits)+1]
         try:
             bounds,fine_res = fine_window(_to_proj(span,metadata),metadata,n,margin)
@@ -733,7 +741,7 @@ def upsample_field(field, coarse, fine, offset):
 
 def _search_piece(u, v, points, headings, states, line, line_along, along, last, fine_terrain, meta_f, offset, settings, limits, weights,
                   accepted, new, cursor, compose, segments, metadata, budget, cancelled, progress, live_for, info, fine_res, fine_h=None):
-    """Search one fine piece between coarse vertices u and v, widening its corridor; accept it only if the composite validates.
+    """Search one fine piece between coarse vertices u and v, widening its corridor when it is exhausted; accept it only if the composite validates.
 
     fine_h (the screen's cost-to-goal on the fine grid) guides it: the cost from x to the piece's end
     v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate."""
@@ -781,7 +789,19 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     except InvalidRoute as exc:
         outcome["coarse_line_on_fine_data"] = str(exc)
     outcome.setdefault("coarse_line_on_fine_data","valid" if incumbent else "arrives in a worse steep state")
-    for attempt,multiplier in enumerate((1,2,4)):
+    seed = None
+    def accept(segments_, **extra):
+        piece = Piece(fine_terrain,meta_f,start_f,goal_f,segments_,dataset=info["label"],native_m=info["native_m"],resolution_m=fine_res,
+                      refined=True,start_state=start_state)
+        route = describe_route(compose(accepted,cursor,list(new)+[(u,piece,v)]),settings,metadata)
+        if route["validated"] and not route["metrics"]["self_crossings"]:
+            outcome.update(status="refined",cost=route["cost"],**extra)
+            outcome["piece"] = piece
+            return True
+        outcome.update(status="validation_failed",reason="; ".join(route.get("validation_errors") or ["the spliced route crosses itself"]))
+        return False
+    # Each attempt gets all the time left: only an exhausted corridor (fast) moves on to a wider one.
+    for multiplier in REFINE_CORRIDOR_MULTIPLIERS:
         remaining = max(0.,deadline-time.monotonic())
         if cancelled() or remaining <= 0:
             outcome.setdefault("reason","refinement time ran out")
@@ -793,27 +813,23 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         args = dict(construction=settings.construction,memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,progress=progress,
                     corridor=corridor,start_heading=h_start,goal_heading=h_goal,start_state=start_state,goal_state=goal_state,
                     live=live_for(fine_terrain,meta_f),h_field=piece_h)
-        share = remaining/(3-attempt)
-        seed = None
-        if incumbent is None:
+        fresh = None
+        if incumbent is None and (seed is None or seed.metrics is None):
             # A quick weighted search supplies an incumbent that prunes the exact corridor search.
-            seed = search(restricted,start_f,goal_f,limits,weights,time_limit_s=share*.3,heuristic_weight=3,**args)
+            seed = search(restricted,start_f,goal_f,limits,weights,time_limit_s=remaining*REFINE_SEED_SHARE,
+                          heuristic_weight=REFINE_SEED_WEIGHT,**args)
+            fresh = seed
         start_route = incumbent if incumbent is not None else (seed.segments if seed is not None and seed.metrics else None)
-        found = search(restricted,start_f,goal_f,limits,weights,time_limit_s=max(0.,share-(seed.runtime_s if seed else 0.)),
-                       incumbent=start_route,**args)
-        outcome.update(status=found.status,expanded=found.expanded+(seed.expanded if seed else 0),
-                       runtime_s=found.runtime_s+(seed.runtime_s if seed else 0.),corridor_multiplier=multiplier)
-        if found.metrics is None:
-            continue
-        piece = Piece(fine_terrain,meta_f,start_f,goal_f,found.segments,dataset=info["label"],native_m=info["native_m"],resolution_m=fine_res,
-                      refined=True,start_state=start_state)
-        trial = compose(accepted,cursor,list(new)+[(u,piece,v)])
-        route = describe_route(trial,settings,metadata)
-        if route["validated"] and not route["metrics"]["self_crossings"]:
-            outcome.update(status="refined",cost=route["cost"])
-            outcome["piece"] = piece
+        found = search(restricted,start_f,goal_f,limits,weights,time_limit_s=max(0.,remaining-(fresh.runtime_s if fresh else 0.)),incumbent=start_route,**args)
+        outcome.update(status=found.status,expanded=found.expanded+(fresh.expanded if fresh else 0),
+                       runtime_s=found.runtime_s+(fresh.runtime_s if fresh else 0.),corridor_multiplier=multiplier)
+        stopped = found.status in REFINE_STOP_STATUSES
+        # A search stopped before improving on the weighted seed it started from returns the seed's route.
+        weighted = stopped and seed is not None and found.segments is seed.segments
+        if found.metrics is not None and accept(found.segments,**({"weighted":True} if weighted else {})):
             return outcome
-        outcome.update(status="validation_failed",reason="; ".join(route.get("validation_errors") or ["the spliced route crosses itself"]))
+        if stopped:
+            break  # widening cannot fix a time-out
     if "reason" not in outcome:
         line_note = outcome.get("coarse_line_on_fine_data")
         outcome["reason"] = ("the finer data show no route within the corridor" if outcome["status"] in ("infeasible","corridor_exhausted")

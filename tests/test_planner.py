@@ -1037,6 +1037,58 @@ def test_refinement_rejects_a_wall_the_coarse_grid_smooths_over(two_tier):
     assert result['routes'][0]['validated'] and not any(p['refined'] for p in result['routes'][0]['pieces'])
 
 
+def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
+    # The wall makes the coarse line invalid on the fine data, so each piece runs the weighted seed and
+    # the exact search; both time out, and a wider corridor would not help.
+    import sys
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    real, calls = planner.search, []
+    def fake(*args, **kwargs):
+        frame = sys._getframe(1)
+        if frame.f_code.co_name != '_search_piece':
+            return real(*args, **kwargs)
+        calls.append((frame.f_locals['u'], frame.f_locals['multiplier'], kwargs.get('heuristic_weight', 1.)))
+        return SearchResult('time_limit', runtime_s=.01)
+    monkeypatch.setattr(planner, 'search', fake)
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60))
+    pieces = [p for a in result['search']['refinement'] for s in a['stretches'] for p in s.get('pieces', [])]
+    assert pieces and all(p['status'] == 'time_limit' and p['corridor_multiplier'] == 1 for p in pieces)
+    assert len(calls) == 2*len(pieces) and {m for _, m, _ in calls} == {1}
+    assert sorted(w for _, _, w in calls) == [1.]*len(pieces)+[planner.REFINE_SEED_WEIGHT]*len(pieces)
+    assert planner.REFINE_CORRIDOR_MULTIPLIERS == (1, 2)
+    assert result['routes'][0]['validated']
+
+
+def test_piece_search_keeps_the_weighted_seed_after_a_time_out(two_tier, monkeypatch):
+    # The exact search times out without improving on the seed it started from: the seed's route is the piece.
+    import sys
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    real, exact = planner.search, []
+    def fake(*args, **kwargs):
+        frame = sys._getframe(1)
+        if frame.f_code.co_name != '_search_piece' or kwargs.get('heuristic_weight') == planner.REFINE_SEED_WEIGHT:
+            return real(*args, **kwargs)
+        exact.append((frame.f_locals['u'], frame.f_locals['multiplier']))
+        seed = frame.f_locals['seed']
+        if seed is None:  # a piece whose coarse line holds on the fine data: no seed to fall back to
+            return real(*args, **kwargs)
+        incumbent = kwargs.get('incumbent')
+        assert incumbent is None or incumbent is seed.segments
+        return SearchResult('time_limit', segments=incumbent or [], metrics=seed.metrics if incumbent is not None else None, runtime_s=.01)
+    monkeypatch.setattr(planner, 'search', fake)
+    # The walls of the wall test, each with a 16 m gap 60 m beside the coarse line (y ≈ 5501010), so the seed finds a way through.
+    wall = lambda x, y: plane(x, y)+np.where(((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3)) & (np.abs(y-5501070) > 8), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60))
+    pieces = [p for a in result['search']['refinement'] for s in a['stretches'] for p in s.get('pieces', [])]
+    assert any(p['status'] == 'refined' and p.get('weighted') is True for p in pieces), pieces
+    us = [u for u, _ in exact]
+    assert len(us) == len(set(us)) == len(pieces) and {m for _, m in exact} == {1}
+    assert result['routes'][0]['validated']
+
+
 def test_measured_coverage_masks_replace_bounding_boxes(two_tier):
     settings = two_tier(nodata_east=True)
     resolved, auto = resolve_auto(replace(settings, buffer_m=100, start_lat=lonlat(450700, 5501000)[1], start_lon=lonlat(450700, 5501000)[0],
