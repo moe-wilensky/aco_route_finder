@@ -910,7 +910,8 @@ def two_tier(tmp_path):
         slon, slat = lonlat(450310, 5501010); elon, elat = lonlat(451690, 5501010)
         return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
                                        work_dir=str(tmp_path/'work'), resolution_m='auto', buffer_m=240, time_limit_s=20, live_view=False,
-                                       alternatives=False) | extra)  # refinement tests follow the best corridor only
+                                       # refinement tests follow the best corridor only, refined from the coarse route (no cascade)
+                                       alternatives=False, cascade_resolution_m=0) | extra)
     return make
 
 
@@ -1320,7 +1321,9 @@ def test_job_status_carries_live_view_and_stages(obstacle_settings):
 def test_new_settings_are_validated_and_in_the_template():
     ini = Settings.from_ini('config.ini.template')
     assert (ini.refine_resolution_min_m, ini.seam_tolerance_m, ini.seam_slope_tolerance_pct, ini.seam_correction_m, ini.live_view) == (2, .5, 2, 300, True)
-    for data in ({'refine_resolution_min_m': 0}, {'seam_tolerance_m': -1}, {'seam_correction_m': -1}, {'live_view': 'yes'},
+    assert ini.cascade_resolution_m == 5 and Settings.from_dict({'cascade_resolution_m': 0}).cascade_resolution_m == 0
+    for data in ({'refine_resolution_min_m': 0}, {'cascade_resolution_m': 1}, {'cascade_resolution_m': -5},
+                 {'cascade_resolution_m': 4, 'refine_resolution_min_m': 5}, {'seam_tolerance_m': -1}, {'seam_correction_m': -1}, {'live_view': 'yes'},
                  {'constraints': {'coarse_grade_margin_pct': -1}}, {'search_polygon': [[0, 0], [1, 1]]}):
         with pytest.raises(ValueError):
             Settings.from_dict(data)
@@ -1352,6 +1355,106 @@ def test_a_rejected_piece_keeps_only_itself_coarse(two_tier):
     route = result['routes'][0]
     assert route['validated'] and [p['refined'] for p in route['pieces']] == [False, True, False]
     assert any('1 of 2 pieces refined, the rest kept at 20 m' in w for w in result['warnings'])
+
+
+# A wall the 20 m grid smooths over, with a 30 m gap north of the coarse line (y ≈ 5501010).
+GAPPED_WALL = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) & ((y < 5501050) | (y > 5501080)), 4., 0.)
+
+
+def test_cascade_re_solves_the_corridor_and_refines_from_it(two_tier):
+    # 20 m coarse grid, 10 m intermediate grid (n = floor(20 / max(10, 4)) = 2), then 5 m LiDAR pieces.
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    assert cascade['status'] == 'valid' and cascade['used'] and cascade['resolution_m'] == 10
+    assert cascade['coarse_line'] != 'valid'  # the 10 m data already show the coarse line crossing the wall
+    assert cascade['band_km2'] > 0 and cascade['expanded'] > 0 and cascade['cost'] > 0 and cascade['runtime_s'] > 0
+    route = result['routes'][0]
+    assert route['status'] == 'valid' and route['validated'] and not route['optimal'] and 'coarse_optimal' in result['search']
+    assert route['fine_check']['passed'] is True
+    pieces = route['pieces']
+    assert {p['resolution_m'] for p in pieces} == {10, 5} and all(p['refined'] for p in pieces)
+    # Off the LiDAR the intermediate pieces are resampled 20 m data and say so.
+    assert [p['native_m'] for p in pieces if p['resolution_m'] == 10] == [20, 20] and {p['native_m'] for p in pieces if p['resolution_m'] == 5} == {4}
+    attempts = result['search']['refinement']
+    assert [a['attempt'] for a in attempts] == ['cascade'] and attempts[0]['stretches'][0]['status'] == 'refined'
+    assert any('Elevation sampling varies along the route' in w and 'at 10 m' in w and 'at 5 m' in w for w in result['warnings'])
+
+
+def test_cascade_off_or_failing_reproduces_the_coarse_refinement(two_tier, monkeypatch):
+    import sys
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    settings = two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60)
+    off = find_routes(settings)
+    assert off['search']['cascade'] == off['search']['cascade'] | {'status': 'skipped', 'reason': 'cascade_resolution_m = 0', 'used': False}
+    assert [a['attempt'] for a in off['search']['refinement']] == [0]
+    on = find_routes(replace(settings, cascade_resolution_m=10))
+    assert on['search']['cascade']['used'] and on['routes'][0]['cost'] <= off['routes'][0]['cost']
+    # A cascade search that finds nothing falls back to refining the coarse route, exactly as without it.
+    real = planner.solve_route
+    def failing(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == 'cascade_route':
+            return SearchResult('time_limit'), [{'phase': 'corridor', 'status': 'time_limit', 'expanded': 0}]
+        return real(*args, **kwargs)
+    monkeypatch.setattr(planner, 'solve_route', failing)
+    failed = find_routes(replace(settings, cascade_resolution_m=10))
+    cascade = failed['search']['cascade']
+    assert cascade['status'] == 'time_limit' and not cascade['used'] and 'no route on the intermediate data' in cascade['reason']
+    assert failed['routes'][0]['coordinates'] == off['routes'][0]['coordinates']
+    assert failed['routes'][0]['cost'] == off['routes'][0]['cost']
+    assert [a['attempt'] for a in failed['search']['refinement']] == [0]
+
+
+def test_a_rejected_cascade_route_competes_with_the_refined_coarse_route(two_tier):
+    # Walls across the whole patch: the 10 m route detours, and the LiDAR still rejects part of it, so the
+    # coarse route is refined too and the cheaper result (the same coarse line) is kept.
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    attempts = result['search']['refinement']
+    assert cascade['status'] == 'valid' and cascade['moved'] and not cascade['used'] and 'scores better' in cascade['reason']
+    assert attempts[0]['attempt'] == 'cascade' and attempts[0]['rejected'] and attempts[1]['attempt'] == 0
+    route = result['routes'][0]
+    assert route['cost'] < cascade['cost'] and {p['resolution_m'] for p in route['pieces']} == {20}
+    assert not any('intermediate search moved the route' in w for w in result['warnings'])
+
+
+def test_alternatives_refine_from_their_coarse_route_without_the_cascade(two_tier, monkeypatch):
+    from aco_router import planner
+    real, calls = planner.refine_with_retries, []
+    def spy(*args, **kwargs):
+        out = real(*args, **kwargs)
+        calls.append((kwargs['winning'], args[9]))  # args[9]: the route's search record
+        return out
+    monkeypatch.setattr(planner, 'refine_with_retries', spy)
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, alternatives=True, cascade_resolution_m=10))
+    assert len(result['routes']) >= 2 and [w for w, _ in calls] == [True]+[False]*(len(calls)-1)
+    winner, alternatives = calls[0][1], [r for _, r in calls[1:]]
+    assert winner['cascade']['status'] == 'valid' and winner['cascade']['used']
+    for record in alternatives:
+        assert record['cascade'] == record['cascade'] | {'status': 'skipped', 'reason': 'alternatives refine from their coarse route', 'used': False}
+        assert record['cascade']['expanded'] == 0
+        assert [a['attempt'] for a in record['refinement']] == list(range(len(record['refinement'])))  # coarse attempts only
+    for route in result['routes'][1:]:
+        assert 'search' not in route and {p['resolution_m'] for p in route['pieces']} <= {20, 4}
+
+
+def test_cascade_is_skipped_without_enough_finer_data(two_tier):
+    # LiDAR only in a 200 m strip: about 15% of the 1.4 km route, below CASCADE_MIN_SHARE.
+    strip = lambda x, y: np.where(x < 450800, plane(x, y)+8, np.nan)
+    result = find_routes(two_tier(lidar=strip, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    assert cascade['status'] == 'skipped' and 'of the route lies on finer data' in cascade['reason'] and not cascade['used']
+    assert [a['attempt'] for a in result['search']['refinement']] == [0]
+
+
+def test_upsample_mask_takes_the_nearest_coarse_cell():
+    from aco_router.planner import upsample_mask
+    coarse, fine = Terrain(np.zeros((3, 3)), 20, 20), Terrain(np.zeros((8, 8)), 10, 10)
+    mask = np.zeros((3, 3), bool); mask[1, 2] = True
+    # Fine local = coarse local + (5, 5): fine cell (r, c) sits at coarse (10r-5, 10c-5).
+    out = upsample_mask(mask, coarse, fine, np.array([5., 5.]))
+    assert out.shape == (8, 8) and set(zip(*np.nonzero(out))) == {(r, c) for r in (2, 3) for c in (4, 5)}
 
 
 def test_resampled_segments_keep_their_curve():

@@ -41,6 +41,9 @@ calibration_resolution_m = 10
 # Variable resolution (resolution_m = auto): stretches of the route on data at least 2x finer than the
 # search grid are re-searched at that data's spacing, never finer than refine_resolution_min_m (m).
 refine_resolution_min_m = 2
+# Before refinement the winning corridor is re-solved start to goal on an intermediate grid of about
+# cascade_resolution_m (m) built from the best data, then refined from there; 0 = off.
+cascade_resolution_m = 5
 # Where datasets meet: transitions need heights within seam_tolerance_m (m) and along-route grades within
 # seam_slope_tolerance_pct (%); coarser data are shifted to meet finer data at its edge, tapering to zero
 # over seam_correction_m (m; 0 = off).

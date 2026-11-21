@@ -358,10 +358,12 @@ def tier_summary(terrain, metadata, points):
 
 
 def sampling_note(route):
-    """'Elevation sampling varies along the route: …' when pieces differ in spacing; else None."""
+    """'Elevation sampling varies along the route: …' when pieces differ in spacing, the one spacing otherwise; None without pieces."""
     pieces = route.get("pieces") or []
-    if len({p["resolution_m"] for p in pieces}) < 2:
+    if not pieces:
         return None
+    if len({p["resolution_m"] for p in pieces}) < 2:
+        return f"Elevation sampling is {pieces[0]['resolution_m']:g} m; finer output geometry does not create finer terrain information."
     totals = {}
     for p in pieces:
         key = (p["resolution_m"],p["dataset"])
@@ -525,6 +527,19 @@ def route_vertices(terrain, segments, limits, start_state=(0, 0)):
     return np.asarray(points,float),headings,np.asarray(along),states
 
 
+def route_tiers(terrain, segments):
+    """Cells and dataset (mosaic tier) index, -1 when unknown, of a route's segment-boundary vertices."""
+    points = [segments[0].points[0]]+[s.points[-1] for s in segments]
+    cells = [terrain.cell(p) for p in points]
+    return cells, [int(terrain.datasets[c]) if terrain.datasets is not None else -1 for c in cells]
+
+
+def majority_native(metadata, tier_at, default):
+    """Native spacing of the dataset under most of the given vertices (default when none is known)."""
+    present = [t for t in tier_at if t >= 0]
+    return metadata["tiers"][max(sorted(set(present)),key=present.count)]["native_m"] if present else default
+
+
 def refinable_tiers(metadata, settings):
     """{tier index: n} for datasets under the coarse grid that are at least 2x finer (n = coarse/fine cells)."""
     coarse = metadata["resolution_m"]
@@ -597,7 +612,8 @@ def _agreement(vertex, s, fine, offset, coarse, line, line_along, step):
 def refine_route(coarse, settings, segments, layers, deadline, cancelled, progress, stage, live_for, checkpoint, h_field=None):
     """Pass 2: re-search each stretch of the coarse route that lies on finer data, on that data alone.
 
-    coarse = {"terrain", "metadata", "start", "goal", "native_m", "label"}. Stretches are runs of
+    coarse = {"terrain", "metadata", "start", "goal", "native_m"} (and "refined": True when that grid is
+    itself a re-search, the cascade's intermediate grid). Stretches are runs of
     route vertices whose coarse cell came from a refinable tier. Each is entered and left at
     transition vertices inside the fine data where the two grids agree in height
     (seam_tolerance_m) and along-route grade (seam_slope_tolerance_pct). Headings are fixed at both
@@ -613,13 +629,13 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
     last = len(points)-1
     line = np.concatenate([segments[0].points[:1]]+[s.points[1:] for s in segments])
     line_along = np.r_[0,np.cumsum(np.linalg.norm(np.diff(line,axis=0),axis=1))]
-    cells = [terrain.cell(p) for p in points]
-    tier_at = [int(terrain.datasets[c]) if terrain.datasets is not None else -1 for c in cells]
+    cells, tier_at = route_tiers(terrain,segments)
     coarse_step = terrain.dx
     inside = {t:distance_transform_edt(np.asarray(terrain.datasets)==t)*terrain.dx for t in set(tier_at) if t in tiers} if terrain.datasets is not None else {}
     def coarse_piece(i, j):
         return Piece(terrain,metadata,cells[i],cells[j],segments[i:j],dataset=tier_summary(terrain,metadata,points[i:j+1]),
-                     native_m=coarse["native_m"],resolution_m=metadata["resolution_m"])
+                     native_m=majority_native(metadata,tier_at[i:j+1],coarse["native_m"]),resolution_m=metadata["resolution_m"],
+                     refined=coarse.get("refined",False))
     def compose(accepted, cursor, extra=(), tail=True):
         """accepted pieces (ending at vertex cursor), then extra (entry, piece, exit) with coarse gaps, then the coarse rest."""
         pieces = list(accepted)
@@ -746,6 +762,16 @@ def upsample_field(field, coarse, fine, offset):
     values = map_coordinates(field,[y,x],order=1,mode="nearest")
     unreached = map_coordinates((field <= 0).astype(float),[y,x],order=1,mode="nearest") > 0
     return np.where(unreached,0.,values)
+
+
+def upsample_mask(mask, coarse, fine, offset):
+    """A coarse-grid mask at each fine cell centre (nearest coarse cell; fine local = coarse local + offset); False outside it."""
+    r = np.floor((np.arange(fine.elevation.shape[0])*fine.dy-offset[1])/coarse.dy+.5).astype(int)
+    c = np.floor((np.arange(fine.elevation.shape[1])*fine.dx-offset[0])/coarse.dx+.5).astype(int)
+    rows, cols = (r >= 0) & (r < mask.shape[0]), (c >= 0) & (c < mask.shape[1])
+    out = np.zeros(fine.elevation.shape,bool)
+    out[np.ix_(rows,cols)] = np.asarray(mask,bool)[np.ix_(r[rows],c[cols])]
+    return out
 
 
 def piece_field(terrain, stretch, goal, width, limits, weights):
@@ -901,13 +927,17 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
               "viable region and distinct corridors (alternatives)","lattice A* per corridor band, guided by the screen (never claims optimality)",
               "whole-area A* proof seeded with the best route (optimal only if it completes)"]
     if refine_requested:
+        if settings.cascade_resolution_m:
+            phases.append("cascade: the best route's corridor re-solved start to goal on an intermediate grid of about "
+                          f"{settings.cascade_resolution_m:g} m from the best data (never claims optimality)")
         phases.append("re-search of stretches on finer data at their own spacing (never claims optimality)")
     profiles = list(PROFILES)
     attempts_max = len(profiles)-profiles.index(settings.profile)
     budget_note = (f"time_limit_s per corridor and for the proof of each profile attempt; at most {screen.MAX_CORRIDORS if settings.alternatives else 1} "
                    f"corridors, {attempts_max} profile attempt(s)")
     if refine_requested:
-        budget_note += (f"; refinement adds up to one more time_limit_s, and each of up to {MAX_REFINE_RETRIES} re-solves around a stretch "
+        budget_note += (("; the intermediate-resolution cascade of the best route's corridor adds one more time_limit_s" if settings.cascade_resolution_m else "")+
+                        f"; refinement adds up to one more time_limit_s, and each of up to {MAX_REFINE_RETRIES} re-solves around a stretch "
                         "the finer data reject adds one more")
     result = {"status":"preparing","settings":requested.to_dict(),"model":{"version":"4.0.0","graph":"16-heading state lattice" if settings.construction else "8-neighbor grid","steep_state_quantum_m":1,"phases":phases,"validator":validation.VERSION,
               "budget":budget_note},
@@ -967,7 +997,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
                       "the drawn search area's edge (its cell centre lies outside)" if inside_area is not None and not inside_area[cell] else
                       "mapped water or another barrier")
             result["warnings"].append(f"{label} cell is blocked by {reason}; move the endpoint.")
-    sampling_warning = f"Elevation sampling is {settings.resolution_m:g} m; finer output geometry does not create finer terrain information."
+    sampling_warning = sampling_note({"pieces":[{"resolution_m":settings.resolution_m}]})
     result["warnings"].append(sampling_warning)
     if settings.resolution_m > 10:
         result["warnings"].append(f"Optimality holds for this {settings.resolution_m:g} m terrain model only: benches, gullies and rock bands narrower than "
@@ -1041,8 +1071,9 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
     status = found.status
     cost = None
 
-    def finish(entry):
-        """Route dict for one corridor's result: refinement on finer data, validation and its warnings."""
+    def finish(entry, winning):
+        """Route dict for one corridor's result: refinement on finer data, validation and its warnings.
+        Only the winning route (the cheapest coarse candidate) runs the cascade; alternatives refine from their coarse route."""
         found, repairs, warnings_ = entry["found"], entry["repairs"], []
         own = {"warnings":warnings_}
         corridor_record = {}
@@ -1052,7 +1083,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if (refine_requested and refinable_tiers(metadata,route_settings) and found.segments and not found.metrics["self_crossings"]
                 and found.status not in ("cancelled","memory_limit") and not cancelled()):
             pieces,refined = refine_with_retries(terrain,metadata,start,goal,route_settings,found,layers,native,settings,corridor_record,own,
-                                                 cancelled,progress,stage,local_stage,live_for,coarse_live,publish,solve=entry.get("solve"))
+                                                 cancelled,progress,stage,local_stage,live_for,coarse_live,publish,solve=entry.get("solve"),
+                                                 winning=winning)
         route = describe_route(pieces,route_settings,metadata)
         if refined and not route["validated"]:
             pieces, refined = [coarse_piece], False
@@ -1092,7 +1124,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if i and (cancelled() or not usable(entry["found"])):
             continue
         progress({"phase":f"finishing route {i+1} of {len(candidates)}"})
-        routes.append(finish(entry))
+        routes.append(finish(entry,winning=i==0))
     if routes:
         # Rank by validated cost; alternatives must be validated and within the viability threshold of the best.
         routes.sort(key=lambda r:(not r["validated"],r["cost"]))
@@ -1284,31 +1316,174 @@ def grid_check_warning(check, route_settings, resolution_m):
     return f"An 8-direction grid search under the same limits did not finish ({check['status']}), so it is unknown whether a route exists."
 
 
+# The cascade runs when at least this share of the route's length lies on refinable data.
+CASCADE_MIN_SHARE = .3
+# Smallest margin (m) of the cascade's window around the coarse route.
+CASCADE_MARGIN_M = 300
+
+
+def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve, cancelled, progress, stage, live_for, winning=True):
+    """Re-solve a corridor's route start to goal on an intermediate grid of about cascade_resolution_m (A4).
+
+    The grid holds every dataset (mosaicked, so non-LiDAR cells keep coarse_grade_margin_pct) at
+    coarse/n with n = floor(coarse / max(cascade_resolution_m, finest native under the route)) >= 2,
+    in a window around the route, so its cell centres include the coarse ones. The search runs in
+    the corridor's band (upsampled) plus a buffer around the coarse route, guided by relaxed fields
+    on the intermediate data, with the coarse line as incumbent when it holds there; no vertex,
+    heading or steep state is pinned. It is a band search and never claims optimality. Only the
+    winning route runs it (winning=False skips it: alternatives refine from their coarse route).
+    Returns (record, coarse) where coarse is the dict refine_route takes (with "segments" and
+    "h_field"), or None when the cascade is skipped or finds no usable route.
+    """
+    began = time.monotonic()
+    record = {"status":"skipped","resolution_m":None,"band_km2":None,"expanded":0,"runtime_s":0.,"cost":None,"reason":None,"used":False}
+    def stop(reason, status="skipped"):
+        record.update(status=status,reason=reason,runtime_s=time.monotonic()-began)
+        return record, None
+    if not settings.cascade_resolution_m:
+        return stop("cascade_resolution_m = 0")
+    if not winning:
+        return stop("alternatives refine from their coarse route")
+    segments = found.segments
+    coarse_res = metadata["resolution_m"]
+    _, tier_at = route_tiers(terrain,segments)
+    natives = [metadata["tiers"][t]["native_m"] for t in set(tier_at) if t >= 0]
+    n = int(math.floor(coarse_res/max(settings.cascade_resolution_m,min(natives,default=coarse_res))+1e-9))
+    if n < 2:
+        return stop(f"the {coarse_res:g} m grid is less than twice the intermediate spacing")
+    tiers = refinable_tiers(metadata,settings)
+    lengths = [float(np.linalg.norm(np.diff(s.points,axis=0),axis=1).sum()) for s in segments]
+    share = sum(l for k,l in enumerate(lengths) if tier_at[k] in tiers and tier_at[k+1] in tiers)/max(sum(lengths),1e-9)
+    if share < CASCADE_MIN_SHARE:
+        return stop(f"{share*100:.0f}% of the route lies on finer data (at least {CASCADE_MIN_SHARE*100:.0f}% needed)")
+    line = np.concatenate([segments[0].points[:1]]+[s.points[1:] for s in segments])
+    separation = settings.alternative_separation_m
+    margin = max(screen.band_width(terrain,separation,4),CASCADE_MARGIN_M)*metadata.get("grid_scale_factor",1.)
+    try:
+        bounds,mid_res = fine_window(_to_proj(line,metadata),metadata,n,margin)
+        window = {"bounds":bounds,"resolution_m":mid_res,"grid_scale_factor":metadata["grid_scale_factor"]}
+        dem,meta_m,_,src = prepare_dem(settings,cancelled,window=window)
+    except MemoryError:
+        return stop("the intermediate grid does not fit the memory budget")
+    except InterruptedError:
+        return stop("cancelled","cancelled")
+    record["resolution_m"] = mid_res
+    mid = terrain_with_layers(dem,meta_m,layers,src,settings.search_polygon)
+    offset = frame_offset(metadata,meta_m)
+    start_m, goal_m = mid.cell(line[0]+offset), mid.cell(line[-1]+offset)
+    if not (mid.valid_cell(*start_m) and mid.valid_cell(*goal_m)):
+        return stop("an endpoint cell has no data or is blocked on the intermediate grid","infeasible")
+    corridor = (solve or {}).get("corridor")
+    viable = upsample_mask(corridor,terrain,mid,offset) if corridor is not None else np.zeros(mid.elevation.shape,bool)
+    limits, weights = settings.constraints, settings.weights
+    # The corridor's band and the cells near the coarse route (twice as wide without a band); once wider
+    # when the relaxed fields cannot join the endpoints in it.
+    for factor in ((1. if corridor is not None else 2.),4.):
+        band = (viable | screen.route_buffer(line+offset,mid,screen.band_width(mid,separation,factor))) & ~mid.blocked
+        banded = mid.with_blocked(mid.blocked | ~band)
+        f = screen.fields(banded,start_m,goal_m,limits,weights)
+        if np.isfinite(f.forward[goal_m]):
+            break
+    else:
+        return stop("infeasible on intermediate data: the relaxed fields do not join the endpoints in the band","infeasible")
+    record["band_km2"] = float(band.sum()*mid.dx*mid.dy/1e6)
+    h = screen.heuristic_field(f)
+    # The coarse line re-measured on the intermediate data is the incumbent when it holds there.
+    shifted = [resample(translated(seg,offset),min(mid.dx,mid.dy)/4) for seg in segments]
+    incumbent = None
+    try:
+        validate_route(banded,shifted,start_m,goal_m,limits,weights)
+        incumbent = shifted
+        record["coarse_line"] = "valid"
+    except InvalidRoute as exc:
+        record["coarse_line"] = str(exc)
+    mid_stage = lambda label,points: stage(label,to_wgs84(points,meta_m)) if len(points) else None
+    candidate = lambda segments_,metrics: mid_stage(f"cascade route · cost {metrics['objective_cost']:.0f}",metrics["points"])
+    live = live_for(mid,meta_m)
+    progress({"phase":f"cascade: corridor at {mid_res:.3g} m"})
+    deadline = time.monotonic()+settings.time_limit_s
+    found_m,attempts = solve_route(banded,start_m,goal_m,settings,deadline,cancelled,progress,candidate,mid_stage,live,
+                                   corridor=band,h_field=h,incumbent=incumbent)
+    found_m,repairs = repair_loops(banded,start_m,goal_m,settings,found_m,attempts,deadline,cancelled,progress,candidate,mid_stage,live,
+                                   corridor=band,h_field=h)
+    found_m.optimal = False
+    record.update(status=found_m.status,expanded=sum(a["expanded"] for a in attempts),loop_repairs=repairs,runtime_s=time.monotonic()-began)
+    if not usable(found_m):
+        record["reason"] = ("its only route crosses itself" if found_m.metrics is not None else
+                            f"no route on the intermediate data ({found_m.status})")
+        return record, None
+    record["cost"] = found_m.metrics["objective_cost"]
+    mid_stage(f"cascade route · cost {record['cost']:.0f}",found_m.metrics["points"])
+    record["moved"] = not screen.same_corridor(screen.route_shape(found.metrics["points"],terrain),
+                                               screen.route_shape(np.asarray(found_m.metrics["points"])-offset,terrain),
+                                               separation,settings.max_overlap_pct)
+    _, mid_tiers = route_tiers(mid,found_m.segments)
+    return record, {"terrain":mid,"metadata":meta_m,"start":start_m,"goal":goal_m,"refined":True,"segments":found_m.segments,"h_field":h,
+                    "native_m":majority_native(meta_m,mid_tiers,coarse_res)}
+
+
 def refine_with_retries(terrain, metadata, start, goal, route_settings, found, layers, native, settings, record, result,
-                        cancelled, progress, stage, local_stage, live_for, coarse_live, publish, solve=None):
+                        cancelled, progress, stage, local_stage, live_for, coarse_live, publish, solve=None, winning=True):
     """Refine the coarse route; if finer data reject a stretch, re-solve pass 1 around it and refine again.
 
-    Each re-solve blocks the coarse cells under the rejected pieces (search only) and gets a
-    fresh time_limit_s; refinement shares one time_limit_s across all attempts. The attempt with
-    the fewest rejected stretches (then the lowest cost) wins. solve (corridor, h_field) keeps the
-    re-solves inside the route's corridor. Returns (pieces, refined).
+    First, for the winning route only, the cascade (cascade_route, its own time_limit_s) re-solves it on an intermediate
+    grid; when it finds one, that route is refined instead and reported if the refined route
+    validates and the finer data reject none of it. Otherwise (skipped, no route, or a refined
+    route that fails validation) the coarse route is refined as before; when the refined cascade
+    route validates but has rejected stretches, the coarse route is refined too, with its own
+    time_limit_s, and the better of the two by the score below is kept (the cascade never makes a
+    result worse). Refining the coarse route: each re-solve blocks the coarse cells under the rejected pieces
+    (search only) and gets a fresh time_limit_s; refinement shares one time_limit_s across all
+    attempts. The attempt with the fewest rejected stretches (then the lowest cost) wins. solve
+    (corridor, h_field) keeps the cascade and the re-solves inside the route's corridor.
+    Returns (pieces, refined).
     """
     solve = solve or {}
-    refine_deadline = time.monotonic()+settings.time_limit_s
     def checkpoint(pieces):
         route = describe_route(pieces,route_settings,metadata)
         if route["validated"]:
             publish(result | {"routes":[route | {"optimal":False,"status":"refining"}]})
+    def rejected_of(records):
+        """Stretches the finer data reject, wholly or in some pieces."""
+        return [r for r in records if r["status"]=="infeasible on finer data" or
+                (r["status"]=="partly refined" and any(map(rejects,r.get("pieces",[]))))]
+    record["cascade"],mid = cascade_route(terrain,metadata,start,goal,route_settings,found,layers,solve,cancelled,progress,stage,live_for,winning)
+    refine_deadline = time.monotonic()+settings.time_limit_s
+    attempts, cascaded = [], None
+    if mid is not None:
+        cascade = record["cascade"]
+        checkpoint([Piece(mid["terrain"],mid["metadata"],mid["start"],mid["goal"],mid["segments"],native_m=mid["native_m"],
+                          dataset=tier_summary(mid["terrain"],mid["metadata"],[s.points[0] for s in mid["segments"]]+[mid["segments"][-1].points[-1]]),
+                          resolution_m=mid["metadata"]["resolution_m"],refined=True)])
+        progress({"phase":"refining the cascade route on finer data"})
+        pieces,records,warnings_ = refine_route(mid,route_settings,mid["segments"],layers,refine_deadline,cancelled,progress,stage,live_for,
+                                                checkpoint,h_field=mid["h_field"])
+        route = describe_route(pieces,route_settings,metadata)
+        rejected = rejected_of(records)
+        attempts.append({"attempt":"cascade","stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
+        if route["validated"] and not route["metrics"]["self_crossings"]:
+            if cascade["moved"]:
+                warnings_.insert(0,f"The {cascade['resolution_m']:.3g} m intermediate search moved the route more than "
+                                   f"{settings.alternative_separation_m:g} m from the coarse corridor; the coarse corridor was only a guide.")
+            if not rejected:
+                cascade["used"] = True
+                record["refinement"] = attempts
+                result["warnings"] += warnings_
+                return pieces,True
+            # The finer data reject part of it: refine the coarse route too (its own time_limit_s, so an attempt
+            # cut short cannot win by rejecting nothing) and keep the better of the two.
+            cascaded = ((len(rejected),False,route["cost"]),pieces,warnings_)
+            refine_deadline = time.monotonic()+settings.time_limit_s
+        else:
+            cascade["reason"] = "the refined intermediate route failed validation; the coarse route was refined instead"
     coarse = {"terrain":terrain,"metadata":metadata,"start":start,"goal":goal,"native_m":native}
-    attempts, restricted, segments = [], terrain, found.segments
+    restricted, segments = terrain, found.segments
     best = None
     for attempt in range(MAX_REFINE_RETRIES+1):
         progress({"phase":"refining stretches on finer data"+(f" (re-solve {attempt})" if attempt else "")})
         pieces,records,warnings_ = refine_route(coarse,route_settings,segments,layers,refine_deadline,cancelled,progress,stage,live_for,checkpoint,
                                                 h_field=solve.get("h_field"))
-        # Stretches the finer data reject, wholly or in some pieces.
-        rejected = [r for r in records if r["status"]=="infeasible on finer data" or
-                    (r["status"]=="partly refined" and any(map(rejects,r.get("pieces",[]))))]
+        rejected = rejected_of(records)
         route = describe_route(pieces,route_settings,metadata)
         score = (len(rejected),not route["validated"],route["cost"])
         attempts.append({"attempt":attempt,"stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
@@ -1336,6 +1511,13 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         if again.metrics is None or again.metrics["self_crossings"]:
             break
         segments = again.segments
+    if cascaded is not None:
+        # Fewest rejected stretches, then validated, then the lower cost (the cascade wins ties).
+        if cascaded[0] <= best[0]:
+            best = cascaded
+            record["cascade"]["used"] = True
+        else:
+            record["cascade"]["reason"] = "the finer data reject part of the refined intermediate route, and refining the coarse route scores better"
     score,pieces,warnings_ = best
     record["refinement"] = attempts
     result["warnings"] += warnings_

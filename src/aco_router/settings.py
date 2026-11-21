@@ -140,6 +140,8 @@ class Settings:
     calibration_resolution_m: float = 10
     # Variable resolution (resolution_m = auto): finer data under the route is re-searched at its own spacing.
     refine_resolution_min_m: float = 2
+    # The winning corridor is re-solved end to end at about this spacing (m) before refinement; 0 = off.
+    cascade_resolution_m: float = 5
     seam_tolerance_m: float = 0.5
     seam_slope_tolerance_pct: float = 2
     seam_correction_m: float = 300
@@ -181,6 +183,8 @@ class Settings:
         for key in ("seam_tolerance_m", "seam_slope_tolerance_pct", "seam_correction_m"):
             if getattr(self, key) < 0:
                 raise ValueError(f"{key} must not be negative")
+        if self.cascade_resolution_m != 0 and not self.cascade_resolution_m >= self.refine_resolution_min_m:
+            raise ValueError("cascade_resolution_m must be 0 (off) or at least refine_resolution_min_m")
         if self.memory_limit_mb is not None and self.memory_limit_mb <= 0:
             raise ValueError("memory_limit_mb must be positive")
         if self.max_cost_increase_pct < 0:
