@@ -661,13 +661,16 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
     total = sum(along[b]-along[a] for _,a,b in runs) or 1.
     remaining_length = total
     for tier,a,b in runs:
-        if cancelled() or time.monotonic() >= deadline:
-            break
         info = metadata["tiers"][tier]
         n = tiers[tier]
         km = f"{along[a]/1000:.2f}–{along[b]/1000:.2f} km"
         record = {"from_m":float(along[a]),"to_m":float(along[b]),"dataset":info["label"],"native_m":info["native_m"],"status":"kept coarse"}
         records.append(record)
+        if cancelled() or time.monotonic() >= deadline:
+            # Unknown, not accepted: the finer data were never compared with this stretch (refine_score).
+            record.update(unmeasured=True,reason="refinement time ran out before the stretch was checked")
+            warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
+            continue
         def inside_ok(j):
             return tier in inside and inside[tier][cells[j]] >= coarse_step-1e-9
         entries = [a] if a==0 else [j for j in range(a,b+1) if along[j]-along[a] <= REFINE_SEARCH_M and inside_ok(j)]
@@ -717,9 +720,10 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
                     cuts.append(j); checks[j] = check
         cuts.append(exit_)
         record.update(from_m=float(along[entry]),to_m=float(along[exit_]),resolution_m=fine_res,pieces=[])
-        new = []
+        new, cut_short = [], False
         for u,v in zip(cuts[:-1],cuts[1:]):
             if cancelled() or time.monotonic() >= deadline:
+                cut_short = True
                 break
             share = (along[v]-along[u])/max(remaining_length,1e-9)
             budget = max(0.,deadline-time.monotonic())*min(share,1.)
@@ -737,6 +741,8 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             stage(f"{info['label']} piece {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m",
                   to_wgs84([p for s in outcome["piece"].segments for p in s.points[::4]],meta_f))
         failed = [o for o in record["pieces"] if o.get("status")!="refined"]
+        if cut_short:
+            record["unmeasured"] = True
         if new:
             record["status"] = "refined" if not failed else "partly refined"
             accepted = compose(accepted,cursor,new,tail=False)
@@ -744,10 +750,12 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             checkpoint(compose(accepted,cursor))
         else:
             record["status"] = "infeasible on finer data" if any(map(rejects,failed)) else "kept coarse"
-        if failed:
+        if failed or cut_short:
             reasons = sorted({o.get("reason") or o.get("status") for o in failed})
+            if cut_short:
+                reasons.append("refinement time ran out before every piece was checked")
             record["reason"] = "; ".join(reasons)
-            done = f": {len(new)} of {len(record['pieces'])} pieces refined, the rest" if new else ""
+            done = f": {len(new)} of {len(cuts)-1} pieces refined, the rest" if new else ""
             warnings_.append(f"{info['label']} stretch at {km}{done} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
     return compose(accepted,cursor),records,warnings_
 
@@ -1434,7 +1442,8 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
     time_limit_s, and the better of the two by the score below is kept (the cascade never makes a
     result worse). Refining the coarse route: each re-solve blocks the coarse cells under the rejected pieces
     (search only) and gets a fresh time_limit_s; refinement shares one time_limit_s across all
-    attempts. The attempt with the fewest rejected stretches (then the lowest cost) wins. solve
+    attempts. The attempt with the fewest stretches never checked on the finer data, then the fewest
+    rejected stretches, then validated, then the lowest cost wins (refine_score). solve
     (corridor, h_field) keeps the cascade and the re-solves inside the route's corridor.
     Returns (pieces, refined).
     """
@@ -1447,6 +1456,10 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         """Stretches the finer data reject, wholly or in some pieces."""
         return [r for r in records if r["status"]=="infeasible on finer data" or
                 (r["status"]=="partly refined" and any(map(rejects,r.get("pieces",[]))))]
+    def refine_score(records, route):
+        """Lower is better: stretches never checked on the finer data (unknown, so an attempt cut short cannot
+        win by rejecting nothing), then rejected stretches, then not validated, then cost."""
+        return (sum(1 for r in records if r.get("unmeasured")),len(rejected_of(records)),not route["validated"],route["cost"])
     record["cascade"],mid = cascade_route(terrain,metadata,start,goal,route_settings,found,layers,solve,cancelled,progress,stage,live_for,winning)
     refine_deadline = time.monotonic()+settings.time_limit_s
     attempts, cascaded = [], None
@@ -1459,20 +1472,21 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         pieces,records,warnings_ = refine_route(mid,route_settings,mid["segments"],layers,refine_deadline,cancelled,progress,stage,live_for,
                                                 checkpoint,h_field=mid["h_field"])
         route = describe_route(pieces,route_settings,metadata)
-        rejected = rejected_of(records)
-        attempts.append({"attempt":"cascade","stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
+        score = refine_score(records,route)
+        attempts.append({"attempt":"cascade","stretches":records,"unmeasured":score[0],"rejected":score[1],"cost":route["cost"],
+                         "validated":route["validated"]})
         if route["validated"] and not route["metrics"]["self_crossings"]:
             if cascade["moved"]:
                 warnings_.insert(0,f"The {cascade['resolution_m']:.3g} m intermediate search moved the route more than "
                                    f"{settings.alternative_separation_m:g} m from the coarse corridor; the coarse corridor was only a guide.")
-            if not rejected:
+            if not score[0] and not score[1]:
                 cascade["used"] = True
                 record["refinement"] = attempts
                 result["warnings"] += warnings_
                 return pieces,True
-            # The finer data reject part of it: refine the coarse route too (its own time_limit_s, so an attempt
-            # cut short cannot win by rejecting nothing) and keep the better of the two.
-            cascaded = ((len(rejected),False,route["cost"]),pieces,warnings_)
+            # The finer data reject part of it, or never checked part of it: refine the coarse route too (its own
+            # time_limit_s) and keep the better of the two.
+            cascaded = (score,pieces,warnings_)
             refine_deadline = time.monotonic()+settings.time_limit_s
         else:
             cascade["reason"] = "the refined intermediate route failed validation; the coarse route was refined instead"
@@ -1485,8 +1499,9 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
                                                 h_field=solve.get("h_field"))
         rejected = rejected_of(records)
         route = describe_route(pieces,route_settings,metadata)
-        score = (len(rejected),not route["validated"],route["cost"])
-        attempts.append({"attempt":attempt,"stretches":records,"rejected":len(rejected),"cost":route["cost"],"validated":route["validated"]})
+        score = refine_score(records,route)
+        attempts.append({"attempt":attempt,"stretches":records,"unmeasured":score[0],"rejected":len(rejected),"cost":route["cost"],
+                         "validated":route["validated"]})
         if best is None or score < best[0]:
             best = (score,pieces,warnings_)
         if not rejected or attempt==MAX_REFINE_RETRIES or cancelled() or time.monotonic() >= refine_deadline:
@@ -1512,12 +1527,12 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
             break
         segments = again.segments
     if cascaded is not None:
-        # Fewest rejected stretches, then validated, then the lower cost (the cascade wins ties).
+        # By refine_score: fewest unchecked stretches, then rejected ones, then validated, then the lower cost (the cascade wins ties).
         if cascaded[0] <= best[0]:
             best = cascaded
             record["cascade"]["used"] = True
         else:
-            record["cascade"]["reason"] = "the finer data reject part of the refined intermediate route, and refining the coarse route scores better"
+            record["cascade"]["reason"] = "the finer data reject or never checked part of the refined intermediate route, and refining the coarse route scores better"
     score,pieces,warnings_ = best
     record["refinement"] = attempts
     result["warnings"] += warnings_

@@ -1346,6 +1346,43 @@ def test_pieces_carry_the_steep_state_across_junctions():
     assert flat_end.status == 'valid' and flat_end.metrics['end_state'][0] == 0
 
 
+def _deadline_passed_on_calls(monkeypatch, which):
+    """refine_route calls numbered in `which` (0-based) start with their deadline already passed."""
+    from aco_router import planner
+    real, count = planner.refine_route, [0]
+    def cut_short(coarse, settings, segments, layers, deadline, *args, **kwargs):
+        count[0] += 1
+        return real(coarse, settings, segments, layers, time.monotonic() if count[0]-1 in which else deadline, *args, **kwargs)
+    monkeypatch.setattr(planner, 'refine_route', cut_short)
+
+
+def test_an_attempt_cut_short_never_beats_a_measured_one(two_tier, monkeypatch):
+    # Cascade off, 10 s: the re-solve after a rejected attempt ran out of refinement time before its stretch
+    # was checked, and used to win as "0 rejected". The deadline is forced so the case is deterministic.
+    _deadline_passed_on_calls(monkeypatch, {1})
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=10))
+    attempts = result['search']['refinement']
+    assert len(attempts) == 2 and attempts[0]['unmeasured'] == 0 and attempts[0]['rejected']
+    assert attempts[1]['unmeasured'] == 1 and attempts[1]['rejected'] == 0
+    assert attempts[1]['stretches'][0] | {'unmeasured': True, 'status': 'kept coarse'} == attempts[1]['stretches'][0]
+    route = result['routes'][0]
+    assert route['cost'] == pytest.approx(attempts[0]['cost'])  # the measured attempt wins
+    assert route['status'] == 'valid_coarse_only'
+
+
+def test_a_cascade_cut_short_competes_with_the_refined_coarse_route(two_tier, monkeypatch):
+    # The cascade's refinement runs out of time before checking anything: unknown, so the coarse route is
+    # refined too and its measured attempt wins.
+    _deadline_passed_on_calls(monkeypatch, {0})
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    cascade, attempts = result['search']['cascade'], result['search']['refinement']
+    assert attempts[0]['attempt'] == 'cascade' and attempts[0]['unmeasured'] and not attempts[0]['rejected']
+    assert attempts[1]['attempt'] == 0 and attempts[1]['unmeasured'] == 0
+    assert not cascade['used'] and 'never checked' in cascade['reason']
+    assert result['routes'][0]['cost'] == pytest.approx(attempts[1]['cost']) and result['routes'][0]['fine_check']['passed']
+
+
 def test_a_rejected_piece_keeps_only_itself_coarse(two_tier):
     # The wall is in the east half of the LiDAR stretch: the west piece is refined, the east piece stays coarse.
     wall = lambda x, y: plane(x, y)+np.where(np.abs(x-451300) <= 3, 4., 0.)
