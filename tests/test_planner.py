@@ -726,6 +726,8 @@ def test_blocked_endpoint_does_not_escalate(local_settings):
 
 
 def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
+    """The finest class fixes the spacing; the buffer is the widest margin all data cover (here the 6 km coarse
+    tile: auto_buffer_max_m), and the fine class's own margin is recorded as class_buffer_m (it used to be the buffer)."""
     data = tmp_path/'dem'; data.mkdir()
     write_tif(data/'coarse.tif', np.full((300, 300), 100.), x0=447000, y0=5503000, res=20)  # 6 km square
     write_tif(data/'fine.tif', np.full((240, 240), 100.), x0=449400, y0=5500600, res=5)     # 1.2 km square
@@ -733,10 +735,13 @@ def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
     base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
                                    work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500))
     settings, auto = resolve_auto(base, mrdem=False)
-    assert settings.resolution_m == 5 and 300 <= settings.buffer_m <= 500 and auto['native_m'] == 5
+    assert settings.resolution_m == 5 and settings.buffer_m == 1500 and 300 <= auto['class_buffer_m'] <= 600 and auto['native_m'] == 5
     # The fine tile cannot hold the minimum buffer: fall back to the coarser data and its wider cover.
     settings, auto = resolve_auto(replace(base, auto_buffer_min_m=700), mrdem=False)
-    assert settings.resolution_m == 20 and settings.buffer_m >= 1000 and 'does not cover' in auto['reason']
+    assert settings.resolution_m == 20 and settings.buffer_m >= 1000 and 'of the endpoints with a 700 m buffer' in auto['reason']
+    # A numeric resolution keeps the class's own margin.
+    settings, auto = resolve_auto(replace(base, resolution_m=5), mrdem=False)
+    assert settings.buffer_m == auto['class_buffer_m'] <= 600
     # A finer LiDAR tile is used only when its download fits max_download_gb.
     ring = [list(lonlat(x, y)) for x, y in ((449000, 5499000), (451000, 5499000), (451000, 5501000), (449000, 5501000), (449000, 5499000))]
     tile = {'s3Url': 'https://nrs.objectstore.gov.bc.ca/t/a.tif', 'spacing': '1 metre', 'footprint': {'type': 'Polygon', 'coordinates': [ring]}}
@@ -747,6 +752,27 @@ def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
     assert resolve_auto(replace(base, resolution_m=7, buffer_m=90), mrdem=False)[0].resolution_m == 7
     with pytest.raises(MissingData):
         resolve_auto(replace(base, start_lat=slat+1, end_lat=elat+1), mrdem=False)
+
+
+def test_auto_accepts_near_complete_endpoint_coverage(tmp_path):
+    """A fine tile missing a 2% strip of the minimum endpoint box is still chosen when both endpoints lie on it;
+    uncovered() keeps requiring full coverage, and a tile that misses an endpoint cell is rejected."""
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'coarse.tif', np.full((300, 300), 100.), x0=447000, y0=5503000, res=20)  # 6 km square
+    # Minimum box (1000 m buffer): x 448900..451100, y 5499000..5501000. The fine tile misses its west 50 m strip (2.3%).
+    write_tif(data/'fine.tif', np.full((440, 500), 100.), x0=448950, y0=5501050, res=5)     # x 448950..451450
+    slon, slat = lonlat(449900, 5500000); elon, elat = lonlat(450100, 5500000)
+    base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=1000, auto_buffer_max_m=1500))
+    settings, auto = resolve_auto(base, mrdem=False)
+    assert settings.resolution_m == 5 and auto['class_buffer_m'] == 1000 and settings.buffer_m == 1500
+    only_fine = tmp_path/'fine_only'; only_fine.mkdir()
+    (only_fine/'fine.tif').write_bytes((data/'fine.tif').read_bytes())
+    assert uncovered(replace(base, data_dir=str(only_fine), resolution_m=5, buffer_m=1000))
+    # A start in the uncovered strip: the fine class is rejected however much of the box it covers.
+    wlon, wlat = lonlat(448910, 5500000)
+    settings, auto = resolve_auto(replace(base, start_lon=wlon, start_lat=wlat, auto_coverage_min_pct=50), mrdem=False)
+    assert settings.resolution_m == 20 and '5 m data does not cover both endpoints' in auto['reason']
 
 
 def test_offline_acquisition_warns_and_continues(local_settings):

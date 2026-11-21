@@ -405,14 +405,32 @@ def _covered(members, grid):
     return covered
 
 
-def _fits(covered, grid, settings, buffer):
-    """True when the endpoint box grown by buffer lies inside the grid and is fully covered."""
+def _box_share(covered, grid, settings, buffer):
+    """Covered fraction of the endpoint box grown by buffer (clipped to the grid); None when nothing of it is on the grid."""
     crs,transform,shape = grid
     _,bounds,_ = search_bounds(settings,buffer)
     c0,r0 = ~transform*(bounds[0],bounds[3]); c1,r1 = ~transform*(bounds[2],bounds[1])
     c0,r0 = max(int(math.floor(c0+1e-6)),0),max(int(math.floor(r0+1e-6)),0)
     c1,r1 = min(int(math.ceil(c1-1e-6)),shape[1]),min(int(math.ceil(r1-1e-6)),shape[0])
-    return c1>c0 and r1>r0 and bool(covered[r0:r1,c0:c1].all())
+    return float(covered[r0:r1,c0:c1].mean()) if c1>c0 and r1>r0 else None
+
+
+def _fits(covered, grid, settings, buffer, min_share=1.0):
+    """True when the endpoint box grown by buffer lies on the grid and at least min_share of it is covered."""
+    share = _box_share(covered,grid,settings,buffer)
+    return share is not None and share >= min_share-1e-9
+
+
+def _endpoint_cells(grid, settings):
+    """(row, col) of the start and end on the coverage grid; None for an endpoint off the grid."""
+    crs,transform,shape = grid
+    xs,ys = Transformer.from_crs(4326,crs,always_xy=True).transform([settings.start_lon,settings.end_lon],[settings.start_lat,settings.end_lat])
+    cells = []
+    for x,y in zip(xs,ys):
+        c,r = ~transform*(x,y)
+        r,c = int(math.floor(r)),int(math.floor(c))
+        cells.append((r,c) if 0<=r<shape[0] and 0<=c<shape[1] else None)
+    return cells
 
 
 def local_candidates(settings, local=None):
@@ -425,9 +443,13 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
 
     Candidates are local rasters (with their measured valid-data masks), discovered LiDAR tiles
     (footprints) and (optionally) the national 30 m DEM, grouped into resolution classes. The
-    finest class whose data cover the endpoints with at least auto_buffer_min_m on every side
-    wins; the buffer is the widest margin (100 m steps, up to auto_buffer_max_m) that class
-    covers. With a fixed area (drawn polygon, bounds or a numeric buffer_m) the finest class
+    finest class whose data cover both endpoint cells and at least auto_coverage_min_pct of the
+    endpoint box grown by auto_buffer_min_m wins; its widest such margin (100 m steps, up to
+    auto_buffer_max_m) is recorded as "class_buffer_m". When resolution_m is also auto the buffer is
+    the widest margin that all cached data together with the chosen class (every class, and the
+    national DEM when allowed) cover to auto_coverage_min_pct, so a wide area is screened at the
+    finest spacing; if that wider area's downloads exceed max_download_gb the class's own margin is
+    used. With a fixed area (drawn polygon, bounds or a numeric buffer_m) the finest class
     covering at least auto_coverage_min_pct of it (inside the polygon) wins; the mosaic fills
     the rest from coarser data. A class whose uncached downloads exceed max_download_gb is skipped. Finer classes
     that remain are listed in "refine": the search re-solves the route at their spacing there.
@@ -452,6 +474,7 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
     steps = np.arange(settings.auto_buffer_max_m,settings.auto_buffer_min_m-1e-9,-100.)
     if not len(steps) or steps[-1] > settings.auto_buffer_min_m:
         steps = np.r_[steps,settings.auto_buffer_min_m]
+    min_share = settings.auto_coverage_min_pct/100
     reasons = []
     for index,pixel in enumerate(classes):
         # Cached data at or finer than this class, plus uncached tiles of this class only: a coarser
@@ -459,7 +482,10 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
         members = [c for c in candidates if c["class"] <= index and ("tile" not in c or c["class"]==index)]
         covered = _covered(members,grid)
         if auto_buf:
-            buffer = next((float(b) for b in steps if _fits(covered,grid,settings,b)),None)
+            if not all(e is not None and covered[e] for e in _endpoint_cells(grid,settings)):
+                reasons.append(f"{pixel:g} m data does not cover both endpoints")
+                continue
+            buffer = next((float(b) for b in steps if _fits(covered,grid,settings,b,min_share)),None)
         else:
             buffer = settings.auto_buffer_max_m if settings.buffer_m==AUTO else settings.buffer_m
             share = float(covered[area].mean()) if area.any() else 0.
@@ -467,10 +493,21 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
                 reasons.append(f"{pixel:g} m data covers {share*100:.0f}% of the search area (auto_coverage_min_pct = {settings.auto_coverage_min_pct:g})")
                 continue
         if buffer is None:
-            reasons.append(f"{pixel:g} m data does not cover the endpoints with a {settings.auto_buffer_min_m:g} m buffer")
+            share = _box_share(covered,grid,settings,settings.auto_buffer_min_m) or 0.
+            reasons.append(f"{pixel:g} m data covers {share*100:.0f}% of the endpoints with a {settings.auto_buffer_min_m:g} m buffer "
+                           f"(auto_coverage_min_pct = {settings.auto_coverage_min_pct:g})")
             continue
-        _,_,wgs = search_bounds(settings,buffer)
-        need = sum(sizes.get(c["tile"]["s3Url"],0) for c in members if "tile" in c and intersects(c["tile"],wgs))
+        class_buffer = buffer
+        def download(b):
+            _,_,wgs = search_bounds(settings,b)
+            return sum(sizes.get(c["tile"]["s3Url"],0) for c in members if "tile" in c and intersects(c["tile"],wgs))
+        if auto_buf and auto_res:
+            # The class fixes the spacing; coarser cached data (filled in by the mosaic) widen the area.
+            union = _covered([c for c in candidates if "tile" not in c or c["class"]==index],grid)
+            buffer = max(buffer,next((float(b) for b in steps if _fits(union,grid,settings,b,min_share)),buffer))
+        need = download(buffer)
+        if need > settings.max_download_gb*1e9 and buffer > class_buffer:
+            buffer = class_buffer; need = download(buffer)
         if need > settings.max_download_gb*1e9:
             reasons.append(f"{pixel:g} m data needs {need/1e9:.1f} GB, above max_download_gb={settings.max_download_gb:g}")
             continue
@@ -479,7 +516,8 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
         chosen = replace(settings,resolution_m=resolution,buffer_m=buffer)
         refine = [{"native_m":float(c),"label":", ".join(sorted({m["label"] for m in candidates if m["class"]==i}))}
                   for i,c in enumerate(classes[:index]) if auto_res and c <= resolution/2]
-        return chosen,{"dataset":", ".join(labels),"native_m":pixel,"resolution_m":resolution,"buffer_m":chosen.buffer_m,
+        extra = {"class_buffer_m":class_buffer} if auto_buf else {}
+        return chosen,{"dataset":", ".join(labels),"native_m":pixel,"resolution_m":resolution,"buffer_m":chosen.buffer_m,**extra,
                        "download_bytes":need,"reason":"; ".join(reasons) or "finest available data","refine":refine}
     raise MissingData("No elevation data covers the endpoints: "+"; ".join(reasons))
 

@@ -8,13 +8,14 @@ end_lon = -117.61227
 
 [planner]
 profile = beginner
-# auto: finest available elevation data, and the widest buffer (auto_buffer_min_m..auto_buffer_max_m) it covers.
+# auto: finest data covering both endpoints and auto_coverage_min_pct of the area within auto_buffer_min_m of them;
+# with both auto, the buffer is the widest (up to auto_buffer_max_m) that all data together cover.
 resolution_m = auto
 buffer_m = auto
 auto_buffer_min_m = 500
 auto_buffer_max_m = 5000
-# With a drawn area (or bounds / a fixed buffer_m), auto uses the finest data covering at least this share (%)
-# of it; the rest is filled from coarser data.
+# Share (%) of the endpoint area, or of a drawn area / bounds / fixed buffer_m, that auto's chosen data must cover
+# (the rest is filled from coarser data).
 auto_coverage_min_pct = 95
 # Search budget per corridor (and for the whole-area proof) of each hiking-profile attempt.
 time_limit_s = 1800
