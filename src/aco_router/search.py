@@ -201,34 +201,32 @@ class _EdgeTables:
         self.builder = kernels.build_tiles if self.threads > 1 else kernels.build_tiles_serial
 
     def build(self, tile_id, measure_args):
-        """Build tile_id and its unbuilt neighbours (A* spreads locally); past the cap, mark them direct."""
-        rows, cols = self.index.shape
-        tr, tc = divmod(int(tile_id),cols)
-        wanted = [tr*cols+tc]+[(tr+a)*cols+tc+b for a in (-1,0,1) for b in (-1,0,1) if (a or b)
-                               and 0<=tr+a<rows and 0<=tc+b<cols and self.index[tr+a,tc+b]==kernels.TILE_MISSING]
-        take = wanted[:max(0,self.max_slots-self.used)]
-        for t in wanted[len(take):]:
-            self.index.flat[t] = kernels.TILE_DIRECT
+        """Build tile_id alone (its neighbours too cost more than they save on 1-15 threads: A* never
+        reaches many of them, and one 9-tile call is ~5.6 s, uninterruptible, on one thread); past
+        the cap, mark it direct."""
+        if self.used >= self.max_slots:
+            self.index.flat[tile_id] = kernels.TILE_DIRECT
             self.direct += 1
-        if not take:
             return
-        need = self.used+len(take)
-        if need*self.per_slot > len(self.ok):
-            slots = min(self.max_slots,max(need,2*len(self.ok)//self.per_slot,8))
+        if self.used == len(self.ok)//self.per_slot:
+            slots = min(self.max_slots,max(self.used+1,2*self.used,8))
             extra = slots*self.per_slot-len(self.ok)
             self.ok = np.concatenate([self.ok,np.empty(extra,np.uint8)])
             self.cost = np.concatenate([self.cost,np.empty(extra)])
             self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
-        slots = np.arange(self.used,need,dtype=np.int64)
         began = time.perf_counter()
-        self.builder(np.array(take,np.int64),slots,self.tile,self.ok,self.cost,self.bits,*measure_args)
+        self.builder(np.array([tile_id],np.int64),np.array([self.used],np.int64),self.tile,self.ok,self.cost,self.bits,*measure_args)
         self.build_s += time.perf_counter()-began
-        self.index.flat[take] = slots
-        self.used = need
+        self.index.flat[tile_id] = self.used
+        self.used += 1
 
     def record(self):
         return {"used":True,"tile":self.tile,"threads":self.threads,"tiles_built":self.used,"tiles_direct":self.direct,
-                "build_s":round(self.build_s,3),"pool_mb":round(len(self.ok)*EDGE_ENTRY_BYTES/1024**2,1)}
+                "build_s":round(self.build_s,3),"pool_mb":round(self.nbytes/1024**2,1)}
+
+    @property
+    def nbytes(self):
+        return len(self.ok)*EDGE_ENTRY_BYTES
 
 
 def measure_args(terrain, arrays, limits, weights, corridor=None):
@@ -282,7 +280,8 @@ def search(terrain, start, goal, limits, weights, *,
            construction=True, time_limit_s=1800, memory_limit_mb=None,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
-           start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None):
+           start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None,
+           rss_limit_mb=None, memory_event=None):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -295,10 +294,15 @@ def search(terrain, start, goal, limits, weights, *,
     most every LIVE_VIEW_S with the explored-area counts and the leading partial route.
     use_tables (private, for tests) forces edge tables on or off; by default grids of at least
     EDGE_TABLE_MIN_CELLS use them. Either way the search is identical (result.edge_tables says which ran).
+    memory_limit_mb bounds the search's own arrays (hash table, heap and edge tables); the process
+    RSS is checked against rss_limit_mb (default memory_limit_mb), a safety valve for searches that
+    run side by side: when it trips, memory_event (a threading.Event shared by them) is set, and
+    every search that sees it set stops with memory_limit.
     """
     began = time.monotonic()
     process = psutil.Process()
     memory_limit_mb = memory_limit_mb or psutil.virtual_memory().available*.6/1024**2
+    rss_limit_mb = rss_limit_mb or memory_limit_mb
     result = SearchResult("infeasible")
     if not math.isfinite(heuristic_weight) or heuristic_weight<1:
         raise ValueError("heuristic_weight must be finite and at least one")
@@ -365,10 +369,16 @@ def search(terrain, start, goal, limits, weights, *,
     budget = 1024
     while True:
         now = time.monotonic()
-        peak = max(peak,process.memory_info().rss/1024**2)
+        rss = process.memory_info().rss/1024**2
+        peak = max(peak,rss)
+        if rss >= rss_limit_mb and memory_event is not None:
+            memory_event.set()
+        if memory_event is not None and memory_event.is_set():
+            result.status = "memory_limit"; break
         if cancelled():
             result.status = "cancelled"; break
-        if now-began >= time_limit_s or peak >= memory_limit_mb:
+        own = (store.nbytes+(tables.nbytes if tables else 0))/1024**2
+        if now-began >= time_limit_s or own >= memory_limit_mb or rss >= rss_limit_mb:
             result.status = "time_limit" if now-began >= time_limit_s else "memory_limit"; break
         if now-last_report >= .5:
             best = scalars[kernels.BEST]

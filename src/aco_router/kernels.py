@@ -48,7 +48,7 @@ def find(keys, key):
     return slot
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def rehash(keys, gvals, pkeys, pedges, new_keys, new_g, new_p, new_e):
     for i in range(len(keys)):
         if keys[i] != EMPTY:
@@ -59,7 +59,7 @@ def rehash(keys, gvals, pkeys, pedges, new_keys, new_g, new_p, new_e):
             new_e[slot] = pedges[i]
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def trace(keys, pkeys, pedges, key):
     """Return (parent keys, edge indices) from the start to key."""
     parents, edges = [], []
@@ -356,7 +356,7 @@ def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
     return value * (1 - 1e-9)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
@@ -567,7 +567,7 @@ def _heap_down(heap, pos, key, i, n):
     pos[item] = i
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def relaxed_field(elevation, blocked, streams, gx, gy, lidar, dx, dy, limits, weights,
                   e_start, e_len, px, py, psin, pcos, pk, sr, sc, reverse, mode, dist, parent):
     """Dijkstra over cells from (sr, sc): 16 straight steps (edge d goes DIRS16[d]), each measured by

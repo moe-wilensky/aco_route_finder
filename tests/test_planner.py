@@ -1900,3 +1900,80 @@ def test_workers_setting(obstacle_settings, numba_threads, tmp_path):
         Settings.from_ini(tmp_path/'w.ini')
     result = find_routes(replace(obstacle_settings, workers=2))
     assert result['model']['threading_layer'] == kernels.threading_layer() and result['model']['threads'] == 2 == numba.get_num_threads()
+
+
+# --- Corridor searches in parallel (plan step B2) ---------------------------------------------
+
+@pytest.fixture
+def three_corridor_settings(tmp_path):
+    """Two no-data blocks between the endpoints: corridors north, between and south of them."""
+    data = tmp_path/'dem'; data.mkdir()
+    z = np.full((70, 70), 100.); z[16:31, 30:40] = np.nan; z[40:55, 30:40] = np.nan
+    write_tif(data/'obstacles.tif', z)
+    slon, slat = lonlat(450000+105, 5500000-355)
+    elon, elat = lonlat(450000+605, 5500000-355)
+    return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), resolution_m=10, buffer_m=150, time_limit_s=30,
+                                   construction=False, constraints={'min_turn_radius_m': 0}, corridor_width_m=30,
+                                   alternative_separation_m=30))
+
+
+def _corridor_view(result):
+    routes = [(r['rank'], r['corridor_id'], r['cost'], r['coordinates'], r['status'], r['optimal']) for r in result['routes']]
+    return routes, [{k: v for k, v in e.items() if k != 'runtime_s'} for e in result['screen']['corridor_results']]
+
+
+def test_parallel_corridors_match_serial(three_corridor_settings, numba_threads):
+    from aco_router import kernels
+    serial = find_routes(replace(three_corridor_settings, workers=1))
+    parallel = find_routes(replace(three_corridor_settings, workers=4))
+    assert serial['screen']['corridors'] >= 3 and len(serial['routes']) >= 3
+    assert serial['screen']['corridor_workers'] == 1
+    assert parallel['screen']['corridor_workers'] == (4 if kernels.threading_layer() in ('tbb', 'omp') else 1)
+    assert _corridor_view(parallel) == _corridor_view(serial)
+
+
+def test_parallel_corridors_need_a_thread_safe_layer(three_corridor_settings, monkeypatch):
+    from aco_router import kernels, planner
+    for layer in (None, 'workqueue'):
+        monkeypatch.setattr(kernels, 'threading_layer', lambda layer=layer: layer)
+        assert planner.corridor_workers(replace(three_corridor_settings, workers=4), 8) == 1
+    monkeypatch.setattr(kernels, 'threading_layer', lambda: 'tbb')
+    assert planner.corridor_workers(replace(three_corridor_settings, workers=4), 3) == 3
+
+
+def test_parallel_corridor_failure_propagates(three_corridor_settings, numba_threads, monkeypatch, tmp_path):
+    import threading
+    from aco_router import kernels, planner
+    from aco_router.web import run_job
+    if kernels.threading_layer() not in ('tbb', 'omp'):
+        pytest.skip('corridors run in parallel only on tbb or omp')
+    real = planner.solve_route
+    def solve_route(*args, **kwargs):
+        if threading.current_thread().name.startswith('corridor'):
+            raise RuntimeError('corridor task failed')
+        return real(*args, **kwargs)
+    monkeypatch.setattr(planner, 'solve_route', solve_route)
+    with pytest.raises(RuntimeError, match='corridor task failed'):
+        find_routes(replace(three_corridor_settings, workers=4))
+    job, log = tmp_path/'job', tmp_path/'diagnostics.jsonl'
+    job.mkdir()
+    run_job(job, replace(three_corridor_settings, workers=4).to_dict(), 'search', log)
+    assert json.loads((job/'status.json').read_text())['state'] == 'failed'
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert record['event'] == 'failed' and 'corridor task failed' in record['traceback']
+    assert not [t for t in threading.enumerate() if t.name.startswith('corridor')]
+
+
+def test_search_memory_limit_counts_own_arrays_and_shared_rss_valve():
+    import threading
+    t = Terrain(np.full((40, 40), 100.), 10, 10)
+    c, args = Constraints(min_turn_radius_m=0), ((5, 5), (35, 35))
+    assert search(t, *args, c, DISTANCE, construction=False, memory_limit_mb=1, rss_limit_mb=1e9).status == 'memory_limit'
+    assert search(t, *args, c, DISTANCE, construction=False, memory_limit_mb=1e9, rss_limit_mb=1e9).status == 'valid'
+    event = threading.Event()
+    assert search(t, *args, c, DISTANCE, construction=False, memory_limit_mb=1e9, rss_limit_mb=1, memory_event=event).status == 'memory_limit'
+    assert event.is_set()
+    # Another search sharing the event stops with memory_limit, even when cancelled too.
+    assert search(t, *args, c, DISTANCE, construction=False, memory_limit_mb=1e9, rss_limit_mb=1e9, memory_event=event,
+                  cancelled=event.is_set).status == 'memory_limit'

@@ -1,7 +1,9 @@
 """The public routing entry point and common output formats."""
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 import heapq
 import math
+import threading
 import time
 import xml.etree.ElementTree as ET
 import numpy as np
@@ -55,13 +57,15 @@ def coarsen(terrain, factor):
 
 
 def solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate=lambda segments,metrics:None,
-                stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None):
+                stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None,memory=None):
     """One A* attempt until deadline: inside `corridor` (a screen band) guided by h_field, or over
     the whole area. Only a completed whole-area search with the analytic heuristic (no h_field)
-    is optimal. Returns (result, attempt records)."""
+    is optimal. memory (parallel corridors) overrides search's memory_limit_mb and adds rss_limit_mb
+    and memory_event. Returns (result, attempt records)."""
     result = search(terrain,start,goal,settings.constraints,settings.weights,construction=settings.construction,
-                    time_limit_s=max(0.,deadline-time.monotonic()),memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,
-                    progress=progress,candidate=candidate,live=live,forbid=forbid,corridor=corridor,h_field=h_field,incumbent=incumbent)
+                    time_limit_s=max(0.,deadline-time.monotonic()),cancelled=cancelled,
+                    progress=progress,candidate=candidate,live=live,forbid=forbid,corridor=corridor,h_field=h_field,incumbent=incumbent,
+                    **({"memory_limit_mb":settings.memory_limit_mb}|(memory or {})))
     phase = "corridor" if corridor is not None else "full domain"
     return result,[{"phase":phase,"status":result.status,"expanded":result.expanded}]
 
@@ -74,6 +78,14 @@ INCUMBENT_WIDEN = (1, 4)
 
 def usable(found):
     return found.metrics is not None and not found.metrics["self_crossings"]
+
+
+def corridor_workers(settings, count):
+    """Corridor bands solved at once: min(workers, count), or 1 unless the Numba threading layer is
+    thread-safe (tbb or omp; workqueue aborts the process when called from several Python threads)."""
+    if kernels.threading_layer() not in ("tbb","omp"):
+        return 1
+    return max(1,min(settings.worker_count(),count))
 
 
 def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candidate, stage, live):
@@ -108,13 +120,15 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
     h_field = screen.heuristic_field(f)
     best_points = screen.to_points(screen.trace(f.forward_parent,goal)[::-1],terrain)
     stage("screen: best relaxed route",best_points)
-    solve = lambda deadline,corridor,incumbent=None: solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate,stage,live,
-                                                               corridor=corridor,h_field=h_field,incumbent=incumbent)
-    def solved_in(corridor,deadline,incumbent=None,label=""):
-        progress({"phase":label})
-        found,attempts = solve(deadline,corridor,incumbent)
-        found,repairs = repair_loops(terrain,start,goal,settings,found,attempts,deadline,cancelled,progress,candidate,stage,live,
-                                     corridor=corridor,h_field=h_field)
+    def solved_in(corridor,deadline,incumbent=None,label="",run=None):
+        # run (a parallel corridor task) replaces cancelled, progress and live and adds the memory split.
+        run = run or {}
+        cancelled_, progress_, live_ = run.get("cancelled",cancelled), run.get("progress",progress), run.get("live",live)
+        progress_({"phase":label})
+        found,attempts = solve_route(terrain,start,goal,settings,deadline,cancelled_,progress_,candidate,stage,live_,
+                                     corridor=corridor,h_field=h_field,incumbent=incumbent,memory=run.get("memory"))
+        found,repairs = repair_loops(terrain,start,goal,settings,found,attempts,deadline,cancelled_,progress_,candidate,stage,live_,
+                                     corridor=corridor,h_field=h_field,memory=run.get("memory"))
         return {"found":found,"repairs":repairs,"attempts":attempts,"solve":{"corridor":corridor,"h_field":h_field}}
     deadline = time.monotonic()+settings.time_limit_s
     width = max(INCUMBENT_BAND_M,3*max(terrain.dx,terrain.dy))
@@ -138,21 +152,30 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
         stage(f"corridor {c['id']+1} of {len(corridors)} (screen)",c["points"])
     owner = next((c for c in corridors if screen.same_corridor(screen.route_shape(first["found"].metrics["points"],terrain),c,
                                                                settings.alternative_separation_m,settings.max_overlap_pct)),None)
-    solved = []
-    for c in corridors:
-        if cancelled():
-            break
+    def solve_corridor(c,run=None):
+        # Each corridor gets time_limit_s from its own start.
         deadline = time.monotonic()+settings.time_limit_s
         incumbent = first["found"].segments if c is owner and not first["repairs"] else None
-        entry = solved_in(c["band"],deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)}")
-        if entry["found"].metrics is None and entry["found"].status=="corridor_exhausted" and time.monotonic() < deadline and not cancelled():
+        entry = solved_in(c["band"],deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)}",run)
+        stopped = (run or {}).get("cancelled",cancelled)
+        if entry["found"].metrics is None and entry["found"].status=="corridor_exhausted" and time.monotonic() < deadline and not stopped():
             # The relaxed route ignores turns and the steep rule; give the lattice room around it.
             wider = c["band"] | (screen.route_buffer(c["points"],terrain,screen.band_width(terrain,settings.alternative_separation_m,4)) & ~terrain.blocked)
-            entry = solved_in(wider,deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)} (wider band)")
+            entry = solved_in(wider,deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)} (wider band)",run)
             entry["widened"] = True
         if c is owner and not usable(entry["found"]):
             entry = first
-        solved.append(entry|{"corridor":c})
+        return entry|{"corridor":c}
+    workers = corridor_workers(settings,len(corridors))
+    record["corridor_workers"] = workers
+    if workers == 1:
+        solved = []
+        for c in corridors:
+            if cancelled():
+                break
+            solved.append(solve_corridor(c))
+    else:
+        solved = parallel_corridors(corridors,solve_corridor,settings,workers,cancelled,progress,live)
     if owner is None or not any(e["corridor"] is owner for e in solved):
         # The incumbent lies outside every listed corridor, or the run stopped before its corridor was solved.
         solved.insert(0,first|{"corridor":owner})
@@ -202,6 +225,54 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
             best["found"].optimal = True
     record["total_s"] = time.monotonic()-began
     return solved, record
+
+
+def parallel_corridors(corridors, solve_corridor, settings, workers, cancelled, progress, live):
+    """solve_corridor(c, run) for every corridor on `workers` threads; entries in corridor order.
+
+    Each task builds edge tables on workers' share of settings.worker_count() threads, bounds its
+    searches' own arrays by memory_limit_mb / workers and checks the process RSS against the full
+    memory_limit_mb (a trip stops every task with memory_limit). The live view follows the
+    lowest-numbered running corridor. A task that raises stops the others; the exception propagates.
+    """
+    threads = max(1,settings.worker_count()//workers)
+    lock, abort, memory_event = threading.Lock(), threading.Event(), threading.Event()
+    state = {"running":(),"done":0}
+    memory = {"memory_limit_mb":settings.memory_limit_mb/workers,"rss_limit_mb":settings.memory_limit_mb,"memory_event":memory_event}
+    stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
+    phase = lambda: f"corridors: {state['done']}/{len(corridors)} solved, {len(state['running'])} running"
+    def task(c):
+        set_threads(threads)  # per Python thread in Numba
+        if stopped():
+            return None
+        cid = c["id"]
+        with lock:
+            state["running"] = tuple(sorted(state["running"]+(cid,)))
+        report = lambda info: progress(info|{"phase":phase()} if "phase" in info else info)
+        run = {"cancelled":stopped,"memory":memory,"progress":report,
+               "live":(lambda visits,points: live(visits,points) if state["running"][:1]==(cid,) else None) if live else None}
+        try:
+            progress({"phase":phase()})
+            return solve_corridor(c,run)
+        finally:
+            with lock:
+                state["running"] = tuple(i for i in state["running"] if i != cid)
+                state["done"] += 1
+            progress({"phase":phase()})
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="corridor") as pool:
+        futures = [pool.submit(task,c) for c in corridors]
+        try:
+            wait(futures,return_when=FIRST_EXCEPTION)
+            failed = next((f for f in futures if f.done() and not f.cancelled() and f.exception()),None)
+            if failed is not None:
+                failed.result()  # raises it
+            entries = [f.result() for f in futures]
+        except BaseException:
+            abort.set()
+            for f in futures:
+                f.cancel()
+            raise
+    return [e for e in entries if e is not None]
 
 
 def exit_bound(terrain, start, goal, weights, margin=0., max_grade_pct=math.inf):
@@ -927,6 +998,14 @@ def live_snapshot(visits, points, terrain, metadata):
             "frontier":to_wgs84(points,metadata),"expanded":int(visits.sum())}
 
 
+def _serialised(callback):
+    lock = threading.Lock()
+    def call(*args):
+        with lock:
+            return callback(*args)
+    return call
+
+
 def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, publish=lambda x:None, session=None,
                 min_resolution_m=None, escalate=ESCALATE):
     """One validated route minimising the weighted cost; it escalates to a harder profile when none is found.
@@ -938,6 +1017,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
     """
     settings.validate()
     requested = settings
+    # Parallel corridor tasks (parallel_corridors) report from their own threads.
+    progress, publish = _serialised(progress), _serialised(publish)
     settings = replace(settings,memory_limit_mb=settings.memory_limit_mb or psutil.virtual_memory().available*.6/1024**2)
     began = time.monotonic()
     threads = set_threads(settings.worker_count())
