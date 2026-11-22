@@ -974,8 +974,9 @@ def test_fine_grid_snaps_to_coarse_cell_centres():
                            Settings()) == {1: 11}
 
 
-def test_auto_resolution_refines_lidar_stretch_and_reports_pieces(two_tier):
-    result = find_routes(two_tier())
+@pytest.mark.parametrize('workers', [1, 4])
+def test_auto_resolution_refines_lidar_stretch_and_reports_pieces(two_tier, numba_threads, workers):
+    result = find_routes(two_tier(workers=workers))
     assert result['status'] == 'valid', result['warnings']
     route = result['routes'][0]
     assert route['validated'] and not route['optimal'] and result['search']['coarse_optimal'] is not None
@@ -1000,8 +1001,9 @@ def test_auto_resolution_refines_lidar_stretch_and_reports_pieces(two_tier):
     assert len(single['routes'][0]['pieces']) == 1 and single['routes'][0]['optimal']
 
 
-def test_refined_cost_is_pieces_plus_junction_terms(two_tier):
-    settings = two_tier()
+@pytest.mark.parametrize('workers', [1, 4])
+def test_refined_cost_is_pieces_plus_junction_terms(two_tier, numba_threads, workers):
+    settings = two_tier(workers=workers)
     result = find_routes(settings)
     route = result['routes'][0]
     stretch = result['search']['refinement'][0]['stretches'][0]
@@ -2010,3 +2012,157 @@ def test_memory_limited_parallel_corridors_are_resolved_alone(three_corridor_set
     # Every corridor, the incumbent's owner included, was re-solved alone; none was dropped.
     assert set(marks) == ({'memory_limit'} if trip == 'own' else {'memory_limit', 'not_started'})
     assert all(e['resolved_alone'] is None for e in serial['screen']['corridor_results'])
+
+
+# --- Refinement pieces in parallel (plan step B3) -----------------------------------------------
+
+PARALLEL_ONLY = ('runtime_s', 'field_s', 'rerun', 'piece_workers')
+
+
+def _refinement_view(result):
+    """Routes and refinement records without timings or the keys only a parallel stretch records."""
+    routes = [{k: r[k] for k in ('cost', 'cost_terms', 'coordinates', 'pieces', 'status', 'validated')} for r in result['routes']]
+    attempts = [[{k: v for k, v in s.items() if k not in PARALLEL_ONLY} | {'pieces': [{k: v for k, v in p.items() if k not in PARALLEL_ONLY}
+                                                                                     for p in s.get('pieces', [])]}
+                 for s in a['stretches']] for a in result['search']['refinement']]
+    return routes, attempts
+
+
+def _parallel_layer():
+    from aco_router import kernels
+    if kernels.threading_layer() not in ('tbb', 'omp'):
+        pytest.skip('refinement pieces run in parallel only on tbb or omp')
+
+
+def _stretch(result):
+    return result['search']['refinement'][0]['stretches'][0]
+
+
+def test_parallel_refinement_matches_serial(two_tier, numba_threads):
+    _parallel_layer()
+    serial, parallel = find_routes(two_tier(workers=1)), find_routes(two_tier(workers=4))
+    pieces = _stretch(parallel)['pieces']
+    assert len(pieces) >= 2 and _stretch(parallel)['piece_workers'] == min(4, len(pieces))
+    assert 'piece_workers' not in _stretch(serial) and not any('rerun' in p for p in pieces)
+    assert _refinement_view(parallel) == _refinement_view(serial)
+
+
+def test_parallel_piece_budgets_cover_the_serial_worst_case():
+    import threading
+    from aco_router import planner
+    lengths = [100., 300., 200., 400.]
+    pairs = [(i, i+1) for i in range(len(lengths))]
+    for workers in (2, 4):
+        budgets, threads = {}, set()
+        def search_piece(u, v, budget, new, run):
+            assert new == [] and run['memory']['memory_limit_mb'] == 1000/workers
+            budgets[u] = budget
+            threads.add(threading.current_thread().name)
+            return {'status': 'refined'}
+        began = time.monotonic()
+        outcomes = planner.parallel_pieces(pairs, lengths, search_piece, Settings(workers=workers, memory_limit_mb=1000), workers,
+                                           began+100, began+10, lambda: False, lambda info: None, None, 'stretch')
+        assert outcomes == [{'status': 'refined'}]*4 and all(t.startswith('piece') for t in threads)
+        for i, budget in budgets.items():
+            # At least the serial loop's worst case (stretch time x share of the stretch), never past the stretch's end.
+            assert 10*lengths[i]/sum(lengths)-.1 <= budget <= 10
+        if workers == 4:
+            assert all(b > 9.9 for b in budgets.values())  # a lane of one piece may use the whole stretch budget
+        else:
+            # Lane 0 holds pieces 0 and 2: piece 0 gets its share of the lane, piece 2 (instant searches) the rest.
+            assert budgets[0] == pytest.approx(10*100/300, abs=.1) and budgets[2] == pytest.approx(10, abs=.1)
+
+
+def test_parallel_pieces_that_cross_are_re_run_in_the_merge(two_tier, numba_threads, monkeypatch):
+    """Piece 1 bulges north of its coarse line; piece 2's route through that bulge is free while the pieces are searched
+    independently (its barrier is the coarse route only), so the merge finds the composite crossing and re-runs piece 2
+    with piece 1 in its barrier, as the serial loop searches it from the start."""
+    _parallel_layer()
+    from aco_router import planner
+    settings = lambda **extra: two_tier(construction=False, constraints={'min_turn_radius_m': 0}, **extra)
+    real, calls = planner.search, []
+    def spy(terrain, start, goal, *args, **kwargs):
+        calls.append((terrain.dx, tuple(start), tuple(goal)))
+        return real(terrain, start, goal, *args, **kwargs)
+    monkeypatch.setattr(planner, 'search', spy)
+    find_routes(settings(workers=1))
+    first, second = sorted({(s, g) for dx, s, g in calls if dx < 10})  # the 4 m grid (local metres)
+    assert first[1] == second[0]
+    local = lambda cell, dx, dy: np.array([cell[1]*dx, cell[0]*dy], float)
+    def crafted(terrain, start, goal):
+        """Straight legs (x east, y south) relative to the cut vertex v; None for searches the test leaves alone."""
+        a, b = local(start, terrain.dx, terrain.dy), local(goal, terrain.dx, terrain.dy)
+        if (start, goal) == first:
+            return [a, b+(-100, 0), b+(-100, -30), b+(-40, -30), b+(-20, 0), b]
+        if (start, goal) == second:
+            legs = [a, a+(-30, -5), a+(-70, -20), a+(-70, -50), a+(60, -50), a+(60, -5), b]
+            dense = np.concatenate([np.linspace(p, q, 40) for p, q in zip(legs[:-1], legs[1:])])
+            if not any(terrain.blocked[terrain.cell(p)] for p in dense):
+                return legs
+    def search_(terrain, start, goal, *args, **kwargs):
+        found = real(terrain, start, goal, *args, **kwargs)
+        legs = crafted(terrain, tuple(start), tuple(goal)) if terrain.dx < 10 and found.metrics is not None else None
+        if legs is not None:
+            found.segments = [straight(p, q, 1.) for p, q in zip(legs[:-1], legs[1:])]
+        return found
+    monkeypatch.setattr(planner, 'search', search_)
+    serial, parallel = find_routes(settings(workers=1)), find_routes(settings(workers=4))
+    pieces = _stretch(parallel)['pieces']
+    assert [p['status'] for p in pieces] == ['refined', 'refined'] and [p.get('rerun') for p in pieces] == [None, 'merge']
+    assert not any('rerun' in p for p in _stretch(serial)['pieces'])
+    assert _refinement_view(parallel) == _refinement_view(serial)
+    for result in (serial, parallel):
+        route = result['routes'][0]
+        assert route['validated'] and route['metrics']['self_crossings'] == 0 and route['self_crossings'] == []
+        assert [p['grid'] for p in route['pieces']] == ['coarse', 'fine', 'fine', 'coarse']
+
+
+def test_a_composite_failure_found_only_in_the_merge_re_runs_the_piece(two_tier, numba_threads, monkeypatch):
+    """Each piece passes against the coarse route; the composite of both fine pieces fails (any composite failure, here
+    a stand-in for a junction the validator rejects), so the merge re-runs the second piece as the serial loop runs it,
+    which rejects it the same way and keeps it coarse."""
+    _parallel_layer()
+    from aco_router import planner
+    real = planner.describe_route
+    def describe_route(pieces, settings, frame=None):
+        route = real(pieces, settings, frame)
+        if not isinstance(pieces, planner.Piece) and sum(p.grid == 'fine' for p in pieces) >= 2:
+            route = route | {'validated': False, 'validation_errors': ['two fine pieces meet']}
+        return route
+    monkeypatch.setattr(planner, 'describe_route', describe_route)
+    serial, parallel = find_routes(two_tier(workers=1)), find_routes(two_tier(workers=4))
+    pieces = _stretch(parallel)['pieces']
+    assert [p['status'] for p in pieces] == ['refined', 'validation_failed'] and [p.get('rerun') for p in pieces] == [None, 'merge']
+    assert pieces[1]['reason'] == 'two fine pieces meet' and _stretch(parallel)['status'] == 'partly refined'
+    assert _refinement_view(parallel) == _refinement_view(serial)
+    assert [p['grid'] for p in parallel['routes'][0]['pieces']] == ['coarse', 'fine', 'coarse']
+
+
+def test_parallel_refinement_failure_propagates(two_tier, numba_threads, monkeypatch):
+    import threading
+    _parallel_layer()
+    from aco_router import planner
+    real = planner._search_piece
+    def search_piece(*args, **kwargs):
+        if threading.current_thread().name.startswith('piece'):
+            raise RuntimeError('piece task failed')
+        return real(*args, **kwargs)
+    monkeypatch.setattr(planner, '_search_piece', search_piece)
+    with pytest.raises(RuntimeError, match='piece task failed'):
+        find_routes(two_tier(workers=4))
+    assert not [t for t in threading.enumerate() if t.name.startswith('piece')]
+
+
+@pytest.mark.parametrize('trip', ['own', 'rss'])
+def test_memory_limited_parallel_pieces_are_re_run_with_the_full_limit(two_tier, numba_threads, monkeypatch, trip):
+    # own: every lane's share is too small, so each piece search ends memory_limit (its accepted incumbent too).
+    # rss: the shared RSS valve trips at once, so running pieces end memory_limit and the rest never start.
+    _parallel_layer()
+    from aco_router import planner
+    serial = find_routes(two_tier(workers=1))
+    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (1e-6, settings.memory_limit_mb) if trip == 'own'
+                        else (settings.memory_limit_mb, 1e-6))
+    parallel = find_routes(two_tier(workers=4))
+    marks = {p.get('rerun') for p in _stretch(parallel)['pieces']}
+    assert marks == {'memory_limit'} if trip == 'own' else marks <= {'memory_limit', 'not_started'} and None not in marks
+    assert _refinement_view(parallel) == _refinement_view(serial)

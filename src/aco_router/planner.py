@@ -81,8 +81,8 @@ def usable(found):
 
 
 def corridor_workers(settings, count):
-    """Corridor bands solved at once: min(workers, count), or 1 unless the Numba threading layer is
-    thread-safe (tbb or omp; workqueue aborts the process when called from several Python threads)."""
+    """Parallel tasks (corridor bands, refinement lanes) run at once: min(workers, count), or 1 unless the Numba
+    threading layer is thread-safe (tbb or omp; workqueue aborts the process when called from several Python threads)."""
     if kernels.threading_layer() not in ("tbb","omp"):
         return 1
     return max(1,min(settings.worker_count(),count))
@@ -231,60 +231,77 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
 
 
 def worker_memory(settings, workers):
-    """(memory_limit_mb, rss_limit_mb) of each parallel corridor task: its share of the limit for its
-    searches' own arrays, the full limit for the process RSS."""
+    """(memory_limit_mb, rss_limit_mb) of each parallel task (corridor or refinement lane): its share of
+    the limit for its searches' own arrays, the full limit for the process RSS."""
     return settings.memory_limit_mb/workers, settings.memory_limit_mb
 
 
-def parallel_corridors(corridors, solve_corridor, settings, workers, cancelled, progress, live):
-    """solve_corridor(c, run) for every corridor on `workers` threads; entries in corridor order.
+def parallel_tasks(items, solve, settings, workers, cancelled, progress, live, phase, name):
+    """solve(item, run) for every item on `workers` threads (corridor_workers); returns (entries, memory_event):
+    entries in item order, None for a task that never started.
 
-    Each task builds edge tables on workers' share of settings.worker_count() threads and gets
-    worker_memory's limits (an RSS trip stops every task with memory_limit). The live view follows
-    the lowest-numbered running corridor. A task that raises stops the others; the exception
-    propagates. Afterwards, in corridor order, every corridor whose search ended memory_limit, or
-    that the RSS trip kept from starting, is re-solved alone with the full memory_limit_mb and a
-    fresh time_limit_s (resolved_alone: "memory_limit" or "not_started"), as a serial run would
-    have searched it. Only a cancel drops corridors.
-    """
+    Each task builds edge tables on its share (settings.worker_count() // workers) of the threads and
+    gets worker_memory's limits; an RSS trip sets memory_event, which stops every task with memory_limit.
+    run = {"cancelled": also true after the trip or another task's failure, "memory": search's memory
+    arguments, "progress": with any phase replaced by phase(done tasks, running focus keys), "live": called
+    only while this task's focus is the lowest running one (None without live), "focus": focus(key) sets
+    what the task works on (default its index)}. A task that raises stops the others; the exception
+    propagates once every thread has stopped (threads named name-…)."""
     threads = max(1,settings.worker_count()//workers)
     lock, abort, memory_event = threading.Lock(), threading.Event(), threading.Event()
-    state = {"running":(),"done":0}
+    state = {"running":{},"done":0}
     own_mb, rss_mb = worker_memory(settings,workers)
     memory = {"memory_limit_mb":own_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event}
     stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
-    phase = lambda: f"corridors: {state['done']}/{len(corridors)} solved, {len(state['running'])} running"
-    def task(c):
+    status = lambda: phase(state["done"],sorted(state["running"].values()))
+    def task(i, item):
         set_threads(threads)  # per Python thread in Numba
         if stopped():
             return None
-        cid = c["id"]
-        with lock:
-            state["running"] = tuple(sorted(state["running"]+(cid,)))
-        report = lambda info: progress(info|{"phase":phase()} if "phase" in info else info)
-        run = {"cancelled":stopped,"memory":memory,"progress":report,
-               "live":(lambda visits,points: live(visits,points) if state["running"][:1]==(cid,) else None) if live else None}
+        def focus(key):
+            with lock:
+                state["running"][i] = key
+        def live_(visits, points):
+            with lock:
+                first = state["running"].get(i)==min(state["running"].values())
+            if first:
+                live(visits,points)
+        focus(i)
+        report = lambda info: progress(info|{"phase":status()} if "phase" in info else info)
+        run = {"cancelled":stopped,"memory":memory,"progress":report,"live":live_ if live else None,"focus":focus}
         try:
-            progress({"phase":phase()})
-            return solve_corridor(c,run)
+            progress({"phase":status()})
+            return solve(item,run)
         finally:
             with lock:
-                state["running"] = tuple(i for i in state["running"] if i != cid)
+                del state["running"][i]
                 state["done"] += 1
-            progress({"phase":phase()})
-    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="corridor") as pool:
-        futures = [pool.submit(task,c) for c in corridors]
+            progress({"phase":status()})
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix=name) as pool:
+        futures = [pool.submit(task,i,item) for i,item in enumerate(items)]
         try:
             wait(futures,return_when=FIRST_EXCEPTION)
             failed = next((f for f in futures if f.done() and not f.cancelled() and f.exception()),None)
             if failed is not None:
                 failed.result()  # raises it
-            entries = [f.result() for f in futures]
+            return [f.result() for f in futures], memory_event
         except BaseException:
             abort.set()
             for f in futures:
                 f.cancel()
             raise
+
+
+def parallel_corridors(corridors, solve_corridor, settings, workers, cancelled, progress, live):
+    """solve_corridor(c, run) for every corridor on `workers` threads (parallel_tasks); entries in corridor order.
+
+    The live view follows the lowest-numbered running corridor. Afterwards, in corridor order, every
+    corridor whose search ended memory_limit, or that the RSS trip kept from starting, is re-solved
+    alone with the full memory_limit_mb and a fresh time_limit_s (resolved_alone: "memory_limit" or
+    "not_started"), as a serial run would have searched it. Only a cancel drops corridors.
+    """
+    entries, memory_event = parallel_tasks(corridors,solve_corridor,settings,workers,cancelled,progress,live,
+                                           lambda done,running: f"corridors: {done}/{len(corridors)} solved, {len(running)} running","corridor")
     for i,(c,entry) in enumerate(zip(corridors,entries)):
         if cancelled():
             break
@@ -720,7 +737,9 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
     (seam_tolerance_m) and along-route grade (seam_slope_tolerance_pct). Headings are fixed at both
     ends so tangents stay continuous; a piece starts from the coarse route's steep state and must
     arrive in one no worse, so the rest of the route stays valid. A piece is accepted when the
-    composite route passes describe_route; otherwise the coarse stretch is kept.
+    composite route passes describe_route; otherwise the coarse stretch is kept. With more than one
+    piece and corridor_workers > 1 a stretch's pieces are searched at once against the coarse route
+    (parallel_pieces) and merged in order (merge_pieces); workers = 1 runs them one after another.
     Returns (pieces, records, warnings).
     """
     terrain, metadata = coarse["terrain"], coarse["metadata"]
@@ -822,25 +841,42 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
         cuts.append(exit_)
         record.update(from_m=float(along[entry]),to_m=float(along[exit_]),resolution_m=fine_res,pieces=[])
         new, cut_short = [], False
-        for u,v in zip(cuts[:-1],cuts[1:]):
-            if cancelled() or time.monotonic() >= deadline:
-                cut_short = True
-                break
-            share = (along[v]-along[u])/max(remaining_length,1e-9)
-            budget = max(0.,deadline-time.monotonic())*min(share,1.)
-            remaining_length = max(remaining_length-(along[v]-along[u]),1e-9)
-            outcome = _search_piece(u,v,points,headings,states,line,line_along,along,last,fine_terrain,meta_f,offset,settings,limits,weights,
-                                    accepted,new,cursor,compose,segments,metadata,budget,cancelled,progress,live_for,info,fine_res,fine_h)
+        def search_piece(u, v, budget, new_, run=None):
+            return _search_piece(u,v,points,headings,states,line,line_along,along,last,fine_terrain,meta_f,offset,settings,limits,weights,
+                                 accepted,new_,cursor,compose,segments,metadata,budget,cancelled,progress,live_for,info,fine_res,fine_h,run)
+        def keep(u, v, outcome):
             piece_record = {k:v_ for k,v_ in outcome.items() if k!="piece"}
             if outcome["status"]!="refined" and coarse_line_breaks(outcome):
                 piece_record.update(search_status=outcome["status"],status=KEPT_BREAKS)
             record["pieces"].append(piece_record)
             if outcome.get("piece") is None:
-                continue
+                return
             outcome["piece"].seam_slope_diff_pct = max(checks[u][1],checks[v][1])
             new.append((u,outcome["piece"],v))
             stage(f"{info['label']} piece {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m",
                   to_wgs84([p for s in outcome["piece"].segments for p in s.points[::4]],meta_f))
+        pairs = list(zip(cuts[:-1],cuts[1:]))
+        workers = corridor_workers(settings,len(pairs))
+        if workers == 1:
+            for u,v in pairs:
+                if cancelled() or time.monotonic() >= deadline:
+                    cut_short = True
+                    break
+                share = (along[v]-along[u])/max(remaining_length,1e-9)
+                budget = max(0.,deadline-time.monotonic())*min(share,1.)
+                remaining_length = max(remaining_length-(along[v]-along[u]),1e-9)
+                keep(u,v,search_piece(u,v,budget,new))
+        else:
+            # The stretch gets its serial share of the time left; the pieces run at once, each against the
+            # coarse route only, then are merged in order (merge_pieces).
+            length = along[exit_]-along[entry]
+            stretch_end = time.monotonic()+max(0.,deadline-time.monotonic())*min(length/max(remaining_length,1e-9),1.)
+            remaining_length = max(remaining_length-length,1e-9)
+            record["piece_workers"] = workers
+            outcomes = parallel_pieces(pairs,[along[v]-along[u] for u,v in pairs],search_piece,settings,workers,deadline,stretch_end,cancelled,
+                                       progress,live_for(fine_terrain,meta_f),f"refining {info['label']} stretch {km}")
+            cut_short = merge_pieces(pairs,outcomes,search_piece,keep,lambda u,piece,v: compose(accepted,cursor,new+[(u,piece,v)]),
+                                     new,settings,metadata,deadline,stretch_end,cancelled)
         failed = [o for o in record["pieces"] if o.get("status")!="refined"]
         if cut_short:
             record["unmeasured"] = True
@@ -892,13 +928,79 @@ def piece_field(terrain, stretch, goal, width, limits, weights):
     return h
 
 
+def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, stretch_end, cancelled, progress, live, label):
+    """Parallel phase of a stretch: its pieces (pairs of cut vertices) dealt round-robin into `workers` lanes
+    (piece i to lane i mod workers) on parallel_tasks, each lane running its pieces in order, every piece
+    against the coarse route only (search_piece(u, v, budget, [], run): no other fine piece in its barrier or
+    composite check). Budgets: a lane splits the time to stretch_end (the stretch's serial share) by length
+    as the serial loop does, piece i getting (stretch_end - now) x l_i / (length of the lane's pieces from i
+    on). So each piece gets at least the serial loop's worst case (stretch time x l_i / stretch length), a
+    lane of one piece may use all of it, and no lane runs past stretch_end. Returns the outcomes in piece
+    order, None for a piece never started (cancel, the refinement deadline, or the RSS trip)."""
+    outcomes = [None]*len(pairs)
+    def lane(mine, run):
+        left = sum(lengths[i] for i in mine)
+        for i in mine:
+            if run["cancelled"]() or time.monotonic() >= deadline:
+                return
+            run["focus"](i)
+            budget = max(0.,stretch_end-time.monotonic())*min(lengths[i]/max(left,1e-9),1.)
+            left -= lengths[i]
+            outcomes[i] = search_piece(*pairs[i],budget,[],run)
+    phase = lambda done,running: f"{label}: {sum(o is not None for o in outcomes)}/{len(pairs)} pieces searched, {len(running)} running"
+    parallel_tasks([list(range(m,len(pairs),workers)) for m in range(workers)],lane,settings,workers,cancelled,progress,live,phase,"piece")
+    return outcomes
+
+
+def merge_pieces(pairs, outcomes, search_piece, keep, composite, new, settings, metadata, deadline, stretch_end, cancelled):
+    """Merge phase of a parallel stretch, in piece order. A piece found against the coarse route is kept when
+    composite(u, piece, v) (the pieces accepted so far, `new`, plus this one) passes describe_route. A piece
+    that fails it, one whose composite check already failed against the coarse route, one that hit its
+    memory share (memory_limited, even when its incumbent was accepted) and one the RSS trip kept from
+    starting are re-run as the serial loop runs them (search_piece with `new`: today's barrier and
+    acceptance) on the time left before stretch_end; their records carry rerun: "merge", "memory_limit" or
+    "not_started". Without time left, a memory-limited piece keeps what it found (merge-checked) and a piece
+    that fails the merge stays coarse. keep(u, v, outcome) records each piece as the serial loop does.
+    Returns cut_short: a piece was never started before the deadline or a cancel."""
+    cut_short = False
+    time_left = lambda: not cancelled() and time.monotonic() < stretch_end
+    for (u,v),outcome in zip(pairs,outcomes):
+        rerun, reason = None, None
+        if outcome is None:
+            if cancelled() or time.monotonic() >= deadline:
+                cut_short = True
+                continue
+            rerun = "not_started"
+        elif outcome.pop("memory_limited",False) and time_left():
+            rerun = "memory_limit"
+        elif outcome.get("piece") is not None:
+            route = describe_route(composite(u,outcome["piece"],v),settings,metadata)
+            if route["validated"] and not route["metrics"]["self_crossings"]:
+                outcome["cost"] = route["cost"]
+            else:
+                rerun, reason = "merge", "; ".join(route.get("validation_errors") or ["the spliced route crosses itself"])
+        elif outcome["status"]=="validation_failed":
+            rerun = "merge"  # checked against the coarse neighbours only
+        if rerun=="not_started" or (rerun is not None and time_left()):
+            outcome = search_piece(u,v,max(0.,stretch_end-time.monotonic()),new)|{"rerun":rerun}
+        elif reason is not None:
+            outcome = {k:x for k,x in outcome.items() if k not in ("piece","cost","weighted")}
+            outcome.update(status="validation_failed",reason=reason+"; no time left to re-run the piece")
+        keep(u,v,outcome)
+    return cut_short
+
+
 def _search_piece(u, v, points, headings, states, line, line_along, along, last, fine_terrain, meta_f, offset, settings, limits, weights,
-                  accepted, new, cursor, compose, segments, metadata, budget, cancelled, progress, live_for, info, fine_res, fine_h=None):
+                  accepted, new, cursor, compose, segments, metadata, budget, cancelled, progress, live_for, info, fine_res, fine_h=None, run=None):
     """Search one fine piece between coarse vertices u and v, widening its corridor when it is exhausted; accept it only if the composite validates.
 
     fine_h (the screen's cost-to-goal upsampled to the fine grid) guides it: the cost from x to the piece's end
     v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate. The larger of that
-    and piece_field (the relaxed field on the fine data itself) is the heuristic."""
+    and piece_field (the relaxed field on the fine data itself) is the heuristic. run (a parallel lane,
+    parallel_tasks) replaces cancelled, progress and live and adds the memory split."""
+    run = run or {}
+    cancelled, progress = run.get("cancelled",cancelled), run.get("progress",progress)
+    live = run["live"] if "live" in run else live_for(fine_terrain,meta_f)
     start_f, goal_f = fine_terrain.cell(points[u]+offset), fine_terrain.cell(points[v]+offset)
     outcome = {"from_m":float(along[u]),"to_m":float(along[v]),"status":"not searched"}
     if not (fine_terrain.valid_cell(*start_f) and fine_terrain.valid_cell(*goal_f)):
@@ -970,9 +1072,9 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
             return outcome
         corridor = corridor_mask(stretch.tolist(),shape,dx,dy,settings.corridor_width_m*multiplier)
         progress({"phase":f"refining {info['label']} {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m"+(f" (×{multiplier} corridor)" if multiplier>1 else "")})
-        args = dict(construction=settings.construction,memory_limit_mb=settings.memory_limit_mb,cancelled=cancelled,progress=progress,
+        args = dict(construction=settings.construction,cancelled=cancelled,progress=progress,
                     corridor=corridor,start_heading=h_start,goal_heading=h_goal,start_state=start_state,goal_state=goal_state,
-                    live=live_for(fine_terrain,meta_f),h_field=piece_h)
+                    live=live,h_field=piece_h,**({"memory_limit_mb":settings.memory_limit_mb}|(run.get("memory") or {})))
         fresh = None
         if incumbent is None and (seed is None or seed.metrics is None):
             # A quick weighted search supplies an incumbent that prunes the exact corridor search.
@@ -984,6 +1086,9 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         outcome.update(status=found.status,expanded=found.expanded+(fresh.expanded if fresh else 0),
                        runtime_s=found.runtime_s+(fresh.runtime_s if fresh else 0.),corridor_multiplier=multiplier)
         stopped = found.status in REFINE_STOP_STATUSES
+        if run and "memory_limit" in (found.status,getattr(fresh,"status",None)):
+            # On a parallel lane's share of the memory: merge_pieces re-runs it with the full limit, even when its incumbent is accepted.
+            outcome["memory_limited"] = True
         # A search stopped before improving on the weighted seed it started from returns the seed's route.
         weighted = stopped and seed is not None and found.segments is seed.segments
         if found.metrics is not None and accept(found.segments,**({"weighted":True} if weighted else {})):
