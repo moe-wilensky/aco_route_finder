@@ -1,0 +1,178 @@
+"""Terrain-measuring throughput: how fast `kernels._measure` scores lattice primitives on LiDAR.
+
+Reads a square window around a point on a cached LiDAR GeoTIFF (cached data only), averages it to
+the search resolution, builds the primitive library for that spacing and turn radius, and times
+`_measure` over every edge of randomly chosen cells. `calls_per_s / edges_per_heading` is the
+expansion rate measuring alone allows. With --search-seconds > 0 a timed A* search across the
+window reports the expansion rate actually reached.
+
+Backends: `serial` times `_measure` per call. `parallel` and `cuda` will time the edge-table build
+per cell once B1 (kernels.build_tiles) and C2 (the CUDA builder) exist.
+
+Usage (from the project root):
+    .venv/bin/python benchmarks/measure_throughput.py [--tif PATH] [--lat LAT --lon LON]
+        [--resolution 2.09] [--radius 3] [--side-m 2400] [--cells 20000] [--profile advanced]
+        [--backend serial|parallel|cuda] [--search-seconds 20] [--seed 0]
+Writes .trail-planner/benchmarks/measure-<time>.json and prints a summary.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import numba
+from numba import njit
+import numpy as np
+import rasterio
+from rasterio.enums import Resampling
+from rasterio.windows import from_bounds
+from pyproj import Transformer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"src"))
+from aco_router import kernels  # noqa: E402
+from aco_router.search import packed_library, search  # noqa: E402
+from aco_router.settings import PROFILES, Constraints, Weights  # noqa: E402
+from aco_router.terrain import Terrain  # noqa: E402
+
+WORK_DIR = Path(".trail-planner")
+BACKENDS = ("serial", "parallel", "cuda")
+
+
+def first_lidar(work_dir, side_m):
+    """First cached LiDAR GeoTIFF that can hold the window (single LidarBC tiles are about 1.9 x 1.4 km)."""
+    for path in sorted((work_dir/"downloads").glob("*.tif")):  # mrdem/ holds the only non-LiDAR downloads
+        with rasterio.open(path) as src:
+            if min(src.bounds.right-src.bounds.left, src.bounds.top-src.bounds.bottom) >= side_m:
+                return path
+    raise SystemExit(f"No cached LiDAR GeoTIFF in {work_dir/'downloads'} spans {side_m} m; pass --tif or a smaller --side-m")
+
+
+def read_window(path, lat, lon, side_m, resolution):
+    """Window of side_m around (lat, lon) (tile centre when None), averaged to resolution; NaN = no data."""
+    with rasterio.open(path) as src:
+        if lat is None or lon is None:
+            x, y = (src.bounds.left+src.bounds.right)/2, (src.bounds.bottom+src.bounds.top)/2
+        else:
+            x, y = Transformer.from_crs(4326, src.crs, always_xy=True).transform(lon, lat)
+        size = max(2, int(round(side_m/resolution)))
+        half = size*resolution/2
+        window = from_bounds(x-half, y-half, x+half, y+half, src.transform)
+        dem = src.read(1, window=window, out_shape=(size, size), resampling=Resampling.average,
+                       boundless=True, masked=True, fill_value=src.nodata).astype(np.float64)
+        to_wgs = Transformer.from_crs(src.crs, 4326, always_xy=True)
+        centre = to_wgs.transform(x, y)
+    return np.flipud(dem.filled(np.nan)), centre  # row 0 at the south edge, as in prepare_dem
+
+
+@njit(cache=True)
+def measure_all(cells, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar):
+    """Every edge from every cell, as astar_chunk's expansion loop calls _measure; returns the valid count."""
+    valid = 0
+    for k in range(cells.shape[0]):
+        r, c = cells[k, 0], cells[k, 1]
+        for e in range(e_len.shape[0]):
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = kernels._measure(
+                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
+            if ok:
+                valid += 1
+    return valid
+
+
+def time_measure(terrain, arrays, limits, cells):
+    buf = int(arrays["e_len"].max())
+    scratch = (np.empty(buf), np.empty(buf), np.zeros(buf, np.bool_), np.empty(buf, np.int64), np.empty(buf, np.int64))
+    args = (np.ascontiguousarray(terrain.elevation), terrain.blocked, terrain.streams,
+            np.ascontiguousarray(terrain.gx), np.ascontiguousarray(terrain.gy), float(terrain.dx), float(terrain.dy),
+            np.ones((1, 1), np.bool_), False, arrays["e_start"], arrays["e_len"], arrays["px"], arrays["py"],
+            arrays["psin"], arrays["pcos"], arrays["pk"], limits, *scratch, np.ascontiguousarray(terrain.lidar))
+    measure_all(cells[:1], *args)  # compile outside the timing
+    began = time.perf_counter()
+    valid = measure_all(cells, *args)
+    elapsed = time.perf_counter()-began
+    calls = len(cells)*len(arrays["e_len"])
+    return {"calls": calls, "valid": int(valid), "valid_pct": round(100*valid/calls, 2), "elapsed_s": round(elapsed, 3),
+            "calls_per_s": round(calls/elapsed), "ns_per_call": round(elapsed/calls*1e9, 1)}
+
+
+def time_search(terrain, constraints, weights, seconds):
+    """A* between two valid cells near opposite corners, stopped after `seconds`."""
+    rows, cols = terrain.elevation.shape
+    free = np.argwhere(~terrain.blocked)
+    pick = lambda r, c: tuple(int(v) for v in free[np.argmin((free[:, 0]-r)**2+(free[:, 1]-c)**2)])
+    start, goal = pick(rows*.2, cols*.2), pick(rows*.8, cols*.8)
+    search(terrain, start, goal, constraints, weights, time_limit_s=.5)  # compile outside the timing
+    began = time.monotonic()
+    result = search(terrain, start, goal, constraints, weights, time_limit_s=seconds)
+    elapsed = time.monotonic()-began
+    return {"start": list(start), "goal": list(goal), "status": result.status, "expanded": result.expanded,
+            "elapsed_s": round(elapsed, 2), "expansions_per_s": round(result.expanded/elapsed)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--tif", type=Path, help="cached LiDAR GeoTIFF (default: first in .trail-planner/downloads/ spanning --side-m)")
+    parser.add_argument("--lat", type=float)
+    parser.add_argument("--lon", type=float)
+    parser.add_argument("--resolution", type=float, default=2.09)
+    parser.add_argument("--radius", type=float, default=3., help="min_turn_radius_m of the primitive library")
+    parser.add_argument("--side-m", type=float, default=2400)
+    parser.add_argument("--cells", type=int, default=20000)
+    parser.add_argument("--profile", default="advanced", choices=list(PROFILES), help="limits used while measuring")
+    parser.add_argument("--backend", default="serial", choices=BACKENDS)
+    parser.add_argument("--search-seconds", type=float, default=20, help="timed A* search; 0 skips it")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output", type=Path, default=WORK_DIR/"benchmarks")
+    args = parser.parse_args()
+    if args.backend == "parallel" and not hasattr(kernels, "build_tiles"):
+        parser.error("backend parallel needs kernels.build_tiles (plan step B1)")
+    if args.backend == "cuda":
+        parser.error("backend cuda needs the CUDA builder (plan step C2)")
+
+    path = args.tif or first_lidar(WORK_DIR, args.side_m)
+    dem, centre = read_window(path, args.lat, args.lon, args.side_m, args.resolution)
+    if np.isfinite(dem).mean() < .5:
+        raise SystemExit(f"{path}: under half the window has data; pass --lat/--lon inside the tile")
+    terrain = Terrain(dem, args.resolution, args.resolution)
+    constraints = Constraints(**{**PROFILES[args.profile], "min_turn_radius_m": args.radius})
+    weights = Weights()
+    arrays, _, n_heading, max_edges = packed_library(terrain.dx, terrain.dy, args.radius, True)
+    limits = np.array([constraints.max_grade_pct, constraints.sustained_grade_pct, constraints.max_steep_m,
+                       constraints.recovery_m, constraints.min_turn_radius_m, constraints.max_side_slope_pct,
+                       constraints.coarse_grade_margin_pct], float)
+    free = np.argwhere(~terrain.blocked)
+    rng = np.random.default_rng(args.seed)
+    cells = np.ascontiguousarray(free[rng.choice(len(free), min(args.cells, len(free)), replace=False)], np.int64)
+
+    edges = len(arrays["e_len"])
+    library = {"edges": edges, "headings": n_heading, "max_per_heading": max_edges,
+               "edges_per_heading": round(edges/n_heading, 2),
+               "samples_mean": round(float(arrays["e_len"].mean()), 1), "samples_max": int(arrays["e_len"].max())}
+    measure = time_measure(terrain, arrays, limits, cells)
+    measure["expansions_cap_per_s"] = round(measure["calls_per_s"]/library["edges_per_heading"])
+    report = {
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "tif": str(path), "centre_lonlat": [round(v, 6) for v in centre],
+        "window": {"shape": list(dem.shape), "valid_pct": round(100*float(np.isfinite(dem).mean()), 1)},
+        "environment": {"cpu_count": os.cpu_count(), "numba": numba.__version__, "numba_threads": numba.get_num_threads()},
+        "library": library, "measure": measure,
+        "search": time_search(terrain, constraints, weights, args.search_seconds) if args.search_seconds > 0 else None,
+    }
+    args.output.mkdir(parents=True, exist_ok=True)
+    out = args.output/f"measure-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out.write_text(json.dumps(report, indent=1))
+    print(f"window {dem.shape[0]}x{dem.shape[1]} at {args.resolution} m, {edges} edges ({library['edges_per_heading']}/heading, "
+          f"{library['samples_mean']} samples mean, {library['samples_max']} max)")
+    print(f"_measure [{args.backend}]: {measure['calls_per_s']:,} calls/s ({measure['ns_per_call']} ns/call, "
+          f"{measure['valid_pct']}% valid) -> at most {measure['expansions_cap_per_s']:,} expansions/s")
+    if report["search"]:
+        s = report["search"]
+        print(f"A* search: {s['expanded']:,} expansions in {s['elapsed_s']} s = {s['expansions_per_s']:,}/s ({s['status']})")
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()
