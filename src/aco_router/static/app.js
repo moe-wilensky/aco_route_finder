@@ -929,9 +929,10 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
       card.append(text('p', 'Elevation sampling varies along the route: ' + Object.entries(totals).map(([k, v]) => (v / 1000).toFixed(1) + ' km at ' + k).join(', ') + '.', 'hint sampling'))
     }
     if (route.fine_check?.passed === false) {
-      const badge = text('p', '', 'coarse-only');
-      badge.append(text('span', 'Coarse only', 'chip warn'), ' Breaks a limit on finer data (' +
-        (route.fine_check?.violations || []).length + ' stretch(es)); kept at the coarse spacing and not verified on the finest data.');
+      const badge = text('p', '', 'coarse-only'), violations = route.fine_check.violations || [];
+      badge.append(text('span', 'Coarse only', 'chip warn'), ' Breaks a limit on finer data (' + violations.length + ' violation(s)); ' +
+        (violations.some(v => v.refined) ? 'a refined piece breaks it on the finer data.' :
+          'kept at the coarse spacing and not verified on the finest data.'));
       card.append(badge)
     }
     if (!route.validated) card.append(text('p', 'Failed the independent export check; not exportable: ' +

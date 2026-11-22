@@ -1151,7 +1151,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         best_entry = next(e for e in candidates if e["found"].metrics["objective_cost"] is not None and
                           (e.get("corridor") or {}).get("id")==best["corridor_id"])
         found = best_entry["found"]
-        record.update(best.pop("search"),optimal=found.optimal,status=found.status,loop_repairs=best_entry["repairs"])
+        # The reported route's claim: refined routes and routes failing the fine check are never optimal (coarse_optimal keeps pass 1's).
+        record.update(best.pop("search"),optimal=best["optimal"],status=found.status,loop_repairs=best_entry["repairs"])
         for route in keep[1:]:
             route.pop("search",None)
         result["warnings"] += best.pop("warnings")
@@ -1490,6 +1491,8 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
             refine_deadline = time.monotonic()+settings.time_limit_s
         else:
             cascade["reason"] = "the refined intermediate route failed validation; the coarse route was refined instead"
+            # The coarse route gets its own refinement budget, as when the cascade is skipped.
+            refine_deadline = time.monotonic()+settings.time_limit_s
     coarse = {"terrain":terrain,"metadata":metadata,"start":start,"goal":goal,"native_m":native}
     restricted, segments = terrain, found.segments
     best = None
