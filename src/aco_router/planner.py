@@ -1543,9 +1543,11 @@ def fine_check(route, terrain, metadata, settings, cancelled):
     """Independent check of a reported route on each refinable dataset under it (validation.fine_check).
 
     Every run of route vertices whose coarse cell came from a refinable tier is checked on that tier
-    alone, at its refinement spacing, in a window around the run. Returns
-    {passed, resolution_m, stretches, violations} (metres along the route), or None when no
-    refinable data lie under the route.
+    alone, in a window around the run: a run inside pieces refined on that tier at the spacing those
+    pieces were searched at (route["pieces"] resolution_m, e.g. 2.5 m after a 5 m cascade), any other
+    run (coarse pieces, intermediate pieces on other data) at the tier's refinement spacing. Each stretch and violation records that spacing and whether it lies
+    in a refined piece. Returns {passed, resolution_m, stretches, violations} (metres along the
+    route), or None when no refinable data lie under the route.
     """
     tiers = refinable_tiers(metadata,settings)
     if not tiers or terrain.datasets is None:
@@ -1559,18 +1561,34 @@ def fine_check(route, terrain, metadata, settings, cancelled):
         r, c = terrain.cell(p)
         tier_at.append(int(terrain.datasets[min(max(r,0),rows-1),min(max(c,0),cols-1)]))
     k = metadata.get("grid_scale_factor",1.)
+    coarse = abs(Affine(*metadata["transform"]).a)
+    pieces = route.get("pieces") or []
+    def searched(d, t):
+        """Spacing a vertex at distance d on tier t was searched at: that of its piece when it was refined on
+        tier t's resolution class (native within x1.1), else None."""
+        piece = next((p for p in pieces if d < p["to_m"]), pieces[-1]) if pieces else None
+        if not piece or not piece["refined"] or t not in tiers:
+            return None
+        native = metadata["tiers"][t]["native_m"]
+        return piece["resolution_m"] if max(piece["native_m"],native) <= 1.1*min(piece["native_m"],native) else None
+    spacing_at = [searched(d,t) for d,t in zip(distance,tier_at)]
     stretches, violations = [], []
     i, last = 0, len(coords)-1
     while i <= last:
         t, j = tier_at[i], i
-        while j < last and tier_at[j+1]==t:
+        while j < last and tier_at[j+1]==t and spacing_at[j+1]==spacing_at[i]:
             j += 1
         if t in tiers and not cancelled():
             a, b = max(i-1,0), min(j+1,last)  # include the segments into and out of the run
             info = metadata["tiers"][t]
-            stretch = {"dataset":info["label"],"from_m":float(distance[a]),"to_m":float(distance[b])}
+            n = tiers[t]
+            if spacing_at[i]:
+                m = round(coarse/spacing_at[i])
+                if m >= 1 and abs(coarse/m-spacing_at[i]) <= 1e-6*coarse:  # the pieces' grid is the coarse grid split m ways
+                    n = m
+            stretch = {"dataset":info["label"],"from_m":float(distance[a]),"to_m":float(distance[b]),"refined":spacing_at[i] is not None}
             try:
-                bounds,fine_res = fine_window(_to_proj(local[a:b+1],metadata),metadata,tiers[t],2*terrain.dx*k)
+                bounds,fine_res = fine_window(_to_proj(local[a:b+1],metadata),metadata,n,2*terrain.dx*k)
                 window = {"bounds":bounds,"resolution_m":fine_res,"grid_scale_factor":metadata["grid_scale_factor"]}
                 dem,meta_f,_,_ = prepare_dem(settings,cancelled,window=window,tiers=[info["key"]])
             except (MemoryError,InterruptedError) as exc:
@@ -1578,7 +1596,8 @@ def fine_check(route, terrain, metadata, settings, cancelled):
             else:
                 stretch["resolution_m"] = fine_res
                 for v in validation.fine_check(coords[a:b+1],np.asarray(dem),meta_f,settings.constraints,lidar=info["lidar"]):
-                    violations.append({"dataset":info["label"]} | v | {"from_m":v["from_m"]+distance[a],"to_m":v["to_m"]+distance[a]})
+                    violations.append({"dataset":info["label"]} | v | {"from_m":v["from_m"]+distance[a],"to_m":v["to_m"]+distance[a],
+                                                                     "refined":stretch["refined"],"resolution_m":fine_res})
             stretches.append(stretch)
         i = j+1
     if not stretches:
@@ -1592,13 +1611,16 @@ def fine_check_warnings(route):
     check = route.get("fine_check") or {}
     out = []
     for key,name in (("max_grade_pct","max grade"),("max_side_slope_pct","max side slope")):
-        found = [v for v in check.get("violations",[]) if key in v]
-        if found:
-            worst = max(found,key=lambda v:v[key])
-            datasets = ", ".join(sorted({v["dataset"] for v in found}))
-            length = sum(v["to_m"]-v["from_m"] for v in found)
-            out.append(f"{max(length,1):.0f} m of route {route.get('rank',1)} breaks {name} on {datasets} (worst {worst[key]:.0f}% at "
-                       f"{worst['from_m']/1000:.2f} km); the stretch was kept at the coarse spacing.")
+        for refined in (False,True):
+            found = [v for v in check.get("violations",[]) if key in v and bool(v.get("refined")) == refined]
+            if found:
+                worst = max(found,key=lambda v:v[key])
+                datasets = ", ".join(sorted({v["dataset"] for v in found}))
+                length = sum(v["to_m"]-v["from_m"] for v in found)
+                cause = (f"the piece was refined at {worst['resolution_m']:.3g} m but breaks the limit on the finer data" if refined
+                         else "the stretch was kept at the coarse spacing")
+                out.append(f"{max(length,1):.0f} m of route {route.get('rank',1)} breaks {name} on {datasets} (worst {worst[key]:.0f}% at "
+                           f"{worst['from_m']/1000:.2f} km); {cause}.")
     return out
 
 

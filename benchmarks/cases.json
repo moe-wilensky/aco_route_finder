@@ -98,6 +98,16 @@
    "end_lat": 49.75359,
    "end_lon": -117.61227,
    "notes": "Crosses a LidarBC edge; 1.7 of 4.7 km on LiDAR were refined at 2.09 m on 2026-11-20, the rest stayed coarse."
+  },
+  {
+   "name": "steep_lidar_climb",
+   "distance_km": 1.4,
+   "profile": "beginner",
+   "start_lat": 49.766048,
+   "start_lon": -117.474396,
+   "end_lat": 49.769512,
+   "end_lon": -117.493771,
+   "notes": "Evidence case of docs/lidar_refinement_and_parallel_plan_20261121.md (job f71029fe): 580 m climb in 1.4 km, auto resolution and buffer, route wholly on one LidarBC 1 m tile over CDED 23 m. v4.0 escalated to advanced, refined for ~1600 s and reported a route breaking 35% on LiDAR as valid."
   }
  ]
 }

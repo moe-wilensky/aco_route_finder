@@ -1417,6 +1417,30 @@ def test_cascade_re_solves_the_corridor_and_refines_from_it(two_tier):
     assert any('Elevation sampling varies along the route' in w and 'at 10 m' in w and 'at 5 m' in w for w in result['warnings'])
 
 
+def test_fine_check_uses_the_spacing_the_cascade_pieces_were_searched_at(two_tier):
+    # The LiDAR pieces of the cascade route were searched at 5 m (10 m cascade / 2), not at the 4 m
+    # refinement spacing of the 20 m grid: the fine check judges them on the grid they were searched on.
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    route = result['routes'][0]
+    assert result['search']['cascade']['used'] and route['fine_check']['passed'] is True
+    # Vertices on LiDAR cells inside a 10 m intermediate piece (searched on the 20 m data) were not refined on
+    # the LiDAR: they are checked at the 4 m refinement spacing, as a coarse stretch would be.
+    stretches = route['fine_check']['stretches']
+    assert any(s['refined'] for s in stretches)
+    assert all(s['resolution_m'] == (5 if s['refined'] else 4) for s in stretches)
+
+
+def test_fine_check_warning_says_whether_the_piece_was_refined():
+    from aco_router.planner import fine_check_warnings
+    kept = {'dataset': 'LiDAR', 'from_m': 100, 'to_m': 110, 'max_grade_pct': 46, 'limit': 35, 'refined': False, 'resolution_m': 2}
+    refined = {'dataset': 'LiDAR', 'from_m': 3973.6, 'to_m': 3973.9, 'max_side_slope_pct': 113, 'limit': 110, 'refined': True, 'resolution_m': 2.5}
+    warnings = fine_check_warnings({'rank': 1, 'fine_check': {'passed': False, 'violations': [kept, refined]}})
+    assert warnings == [
+        '10 m of route 1 breaks max grade on LiDAR (worst 46% at 0.10 km); the stretch was kept at the coarse spacing.',
+        '1 m of route 1 breaks max side slope on LiDAR (worst 113% at 3.97 km); '
+        'the piece was refined at 2.5 m but breaks the limit on the finer data.']
+
+
 def test_cascade_off_or_failing_reproduces_the_coarse_refinement(two_tier, monkeypatch):
     import sys
     from aco_router import planner
