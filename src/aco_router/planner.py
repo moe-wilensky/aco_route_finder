@@ -163,9 +163,11 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
             wider = c["band"] | (screen.route_buffer(c["points"],terrain,screen.band_width(terrain,settings.alternative_separation_m,4)) & ~terrain.blocked)
             entry = solved_in(wider,deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)} (wider band)",run)
             entry["widened"] = True
+        # Recorded before the owner's entry may become `first`, so parallel_corridors re-solves a memory-limited owner too.
+        limited = {"memory_limited":True} if entry["found"].status=="memory_limit" else {}
         if c is owner and not usable(entry["found"]):
             entry = first
-        return entry|{"corridor":c}
+        return entry|{"corridor":c}|limited
     workers = corridor_workers(settings,len(corridors))
     record["corridor_workers"] = workers
     if workers == 1:
@@ -194,7 +196,8 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
                                    "cost":e["found"].metrics["objective_cost"] if e["found"].metrics else None,
                                    "self_crossings":e["found"].metrics["self_crossings"] if e["found"].metrics else None,
                                    "expanded":e["found"].expanded,"runtime_s":e["found"].runtime_s,"loop_repairs":e["repairs"],
-                                   "widened":e.get("widened",False),"duplicate_of":e.get("duplicate_of")} for e in solved]
+                                   "widened":e.get("widened",False),"duplicate_of":e.get("duplicate_of"),
+                                   "resolved_alone":e.get("resolved_alone")} for e in solved]
     solved = [e for e in solved if "duplicate_of" not in e]
     best = min((e for e in solved if usable(e["found"])),key=lambda e:e["found"].metrics["objective_cost"],default=None)
     if best is not None and not cancelled():
@@ -227,18 +230,28 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
     return solved, record
 
 
+def worker_memory(settings, workers):
+    """(memory_limit_mb, rss_limit_mb) of each parallel corridor task: its share of the limit for its
+    searches' own arrays, the full limit for the process RSS."""
+    return settings.memory_limit_mb/workers, settings.memory_limit_mb
+
+
 def parallel_corridors(corridors, solve_corridor, settings, workers, cancelled, progress, live):
     """solve_corridor(c, run) for every corridor on `workers` threads; entries in corridor order.
 
-    Each task builds edge tables on workers' share of settings.worker_count() threads, bounds its
-    searches' own arrays by memory_limit_mb / workers and checks the process RSS against the full
-    memory_limit_mb (a trip stops every task with memory_limit). The live view follows the
-    lowest-numbered running corridor. A task that raises stops the others; the exception propagates.
+    Each task builds edge tables on workers' share of settings.worker_count() threads and gets
+    worker_memory's limits (an RSS trip stops every task with memory_limit). The live view follows
+    the lowest-numbered running corridor. A task that raises stops the others; the exception
+    propagates. Afterwards, in corridor order, every corridor whose search ended memory_limit, or
+    that the RSS trip kept from starting, is re-solved alone with the full memory_limit_mb and a
+    fresh time_limit_s (resolved_alone: "memory_limit" or "not_started"), as a serial run would
+    have searched it. Only a cancel drops corridors.
     """
     threads = max(1,settings.worker_count()//workers)
     lock, abort, memory_event = threading.Lock(), threading.Event(), threading.Event()
     state = {"running":(),"done":0}
-    memory = {"memory_limit_mb":settings.memory_limit_mb/workers,"rss_limit_mb":settings.memory_limit_mb,"memory_event":memory_event}
+    own_mb, rss_mb = worker_memory(settings,workers)
+    memory = {"memory_limit_mb":own_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event}
     stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
     phase = lambda: f"corridors: {state['done']}/{len(corridors)} solved, {len(state['running'])} running"
     def task(c):
@@ -272,6 +285,14 @@ def parallel_corridors(corridors, solve_corridor, settings, workers, cancelled, 
             for f in futures:
                 f.cancel()
             raise
+    for i,(c,entry) in enumerate(zip(corridors,entries)):
+        if cancelled():
+            break
+        if entry is None and not memory_event.is_set():
+            continue  # never started: cancelled
+        if entry is None or entry.get("memory_limited"):
+            progress({"phase":f"corridor {c['id']+1} of {len(corridors)}: re-solved alone after the memory limit"})
+            entries[i] = solve_corridor(c)|{"resolved_alone":"not_started" if entry is None else "memory_limit"}
     return [e for e in entries if e is not None]
 
 

@@ -1920,7 +1920,7 @@ def three_corridor_settings(tmp_path):
 
 def _corridor_view(result):
     routes = [(r['rank'], r['corridor_id'], r['cost'], r['coordinates'], r['status'], r['optimal']) for r in result['routes']]
-    return routes, [{k: v for k, v in e.items() if k != 'runtime_s'} for e in result['screen']['corridor_results']]
+    return routes, [{k: v for k, v in e.items() if k not in ('runtime_s', 'resolved_alone')} for e in result['screen']['corridor_results']]
 
 
 def test_parallel_corridors_match_serial(three_corridor_settings, numba_threads):
@@ -1977,3 +1977,36 @@ def test_search_memory_limit_counts_own_arrays_and_shared_rss_valve():
     # Another search sharing the event stops with memory_limit, even when cancelled too.
     assert search(t, *args, c, DISTANCE, construction=False, memory_limit_mb=1e9, rss_limit_mb=1e9, memory_event=event,
                   cancelled=event.is_set).status == 'memory_limit'
+
+
+@pytest.mark.parametrize('trip', ['own', 'rss'])
+def test_memory_limited_parallel_corridors_are_resolved_alone(three_corridor_settings, numba_threads, monkeypatch, trip):
+    # own: every task's share is too small, so each corridor search (the owner's too) ends memory_limit.
+    # rss: the shared RSS valve trips at once, so the running tasks end memory_limit and the rest never start.
+    from aco_router import kernels, planner
+    if kernels.threading_layer() not in ('tbb', 'omp'):
+        pytest.skip('corridors run in parallel only on tbb or omp')
+    serial = find_routes(replace(three_corridor_settings, workers=1))
+    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (1e-6, settings.memory_limit_mb) if trip == 'own'
+                        else (settings.memory_limit_mb, 1e-6))
+    if trip == 'own':
+        # A memory-limited search keeps the incumbent it was seeded with; drop it in the workers so the owner corridor
+        # ends without a route and its entry becomes the incumbent's (as when the incumbent needed loop repair).
+        import threading
+        real = planner.solve_route
+        def solve_route(*args, **kwargs):
+            found, attempts = real(*args, **kwargs)
+            if threading.current_thread().name.startswith('corridor') and found.status == 'memory_limit':
+                found.metrics, found.segments = None, []
+            return found, attempts
+        monkeypatch.setattr(planner, 'solve_route', solve_route)
+    parallel = find_routes(replace(three_corridor_settings, workers=4))
+    assert parallel['screen']['corridor_workers'] == 4
+    assert _corridor_view(parallel) == _corridor_view(serial)
+    marks = [e['resolved_alone'] for e in parallel['screen']['corridor_results'] if e['corridor_id'] is not None]
+    assert len(marks) == serial['screen']['corridors'] >= 3
+    # No entry without a corridor: the incumbent has an owner corridor, and it is among those re-solved.
+    assert all(e['corridor_id'] is not None for e in serial['screen']['corridor_results'] + parallel['screen']['corridor_results'])
+    # Every corridor, the incumbent's owner included, was re-solved alone; none was dropped.
+    assert set(marks) == ({'memory_limit'} if trip == 'own' else {'memory_limit', 'not_started'})
+    assert all(e['resolved_alone'] is None for e in serial['screen']['corridor_results'])
