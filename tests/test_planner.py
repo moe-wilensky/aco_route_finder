@@ -1041,7 +1041,7 @@ def test_refinement_rejects_a_wall_the_coarse_grid_smooths_over(two_tier):
     wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
     # 60 s: the refinement budget is shared by all attempts, and one cut short by it rejects nothing.
     result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60))
-    assert result['status'] == 'valid'
+    assert result['status'] == 'valid_coarse_only'  # the best route's fine-check downgrade is the run's status
     attempts = result['search']['refinement']
     first = attempts[0]['stretches'][0]
     assert first['status'] == 'infeasible on finer data'
@@ -1089,6 +1089,33 @@ def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
     route = result['routes'][0]
     assert route['validated'] and route['status'] == 'valid_coarse_only' and route['fine_check']['passed'] is False
     assert any('of route 1 breaks max grade' in w and 'kept at the coarse spacing' in w for w in result['warnings'])
+
+
+def test_a_worse_steep_state_is_not_a_limit_break(two_tier, monkeypatch):
+    # The coarse line holds on the LiDAR but (forced here) arrives mid steep run, and the fine search times
+    # out: the piece keeps its own status, is not rejected, and pass 1 is not re-solved around it.
+    import sys
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    real_validate, real_search = planner.validate_route, planner.search
+    def validate(*args, **kwargs):
+        out = real_validate(*args, **kwargs)
+        return out | {'end_state': (1e6, 0.)} if sys._getframe(1).f_code.co_name == '_search_piece' else out
+    def fake(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name != '_search_piece':
+            return real_search(*args, **kwargs)
+        return SearchResult('time_limit', runtime_s=.01)
+    monkeypatch.setattr(planner, 'validate_route', validate)
+    monkeypatch.setattr(planner, 'search', fake)
+    result = find_routes(two_tier())
+    attempts = result['search']['refinement']
+    pieces = [p for s in attempts[0]['stretches'] for p in s['pieces']]
+    assert pieces and all(p['coarse_line_on_fine_data'] == planner.WORSE_STATE for p in pieces)
+    assert all(p['status'] == 'time_limit' and 'search_status' not in p and not planner.rejects(p) for p in pieces)
+    assert all('arrives in a worse steep state' in p['reason'] and 'breaks a limit' not in p['reason'] for p in pieces)
+    assert len(attempts) == 1 and attempts[0]['rejected'] == 0 and attempts[0]['stretches'][0]['status'] == 'kept coarse'
+    assert not any('breaks a limit' in w for w in result['warnings'])
+    assert result['routes'][0]['status'] == 'valid' and result['status'] == 'valid'
 
 
 def test_piece_search_keeps_the_weighted_seed_after_a_time_out(two_tier, monkeypatch):
@@ -1428,6 +1455,50 @@ def test_fine_check_uses_the_spacing_the_cascade_pieces_were_searched_at(two_tie
     stretches = route['fine_check']['stretches']
     assert any(s['refined'] for s in stretches)
     assert all(s['resolution_m'] == (5 if s['refined'] else 4) for s in stretches)
+
+
+def test_fine_check_judges_intermediate_cascade_pieces_at_the_refinement_spacing(two_tier, monkeypatch):
+    # Every fine piece search times out, so the cascade route is reported as one 10 m intermediate piece,
+    # mostly on the LiDAR. It was never searched on the LiDAR alone: the fine check judges it at the 4 m
+    # refinement spacing, not at the 10 m it was searched at.
+    from aco_router import planner
+    def timed_out(u, v, points, headings, states, line, line_along, along, *args, **kwargs):
+        return {'from_m': float(along[u]), 'to_m': float(along[v]), 'status': 'time_limit', 'reason': 'refinement time ran out',
+                'coarse_line_on_fine_data': 'valid'}
+    monkeypatch.setattr(planner, '_search_piece', timed_out)
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    assert result['search']['cascade']['used']
+    route = result['routes'][0]
+    assert [(p['grid'], p['resolution_m'], p['native_m'], p['refined']) for p in route['pieces']] == [('intermediate', 10, 4, True)]
+    stretches = route['fine_check']['stretches']
+    assert stretches and all(s['resolution_m'] == 4 and not s['refined'] for s in stretches)
+
+
+def test_a_cascade_route_replaces_the_grid_fallback(two_tier, monkeypatch):
+    # The coarse lattice (forced) finds no route and the rounded 8-direction fallback (here the real coarse
+    # route) validates; the cascade's route is used, so it is reported as a valid lattice route.
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    real, kept = planner.screen_and_solve, {}
+    def no_route(*args, **kwargs):
+        solved, screened = real(*args, **kwargs)
+        kept['found'] = min((e['found'] for e in solved if planner.usable(e['found'])), key=lambda f: f.metrics['objective_cost'])
+        return [e | {'found': SearchResult('infeasible')} for e in solved], screened
+    monkeypatch.setattr(planner, 'screen_and_solve', no_route)
+    monkeypatch.setattr(planner, 'grid_check', lambda *a: ({'status': 'valid', 'length_m': kept['found'].metrics['distance_m'], 'self_crossings': 0,
+                                                            'expanded': 0, 'runtime_s': 0.}, kept['found']))
+    monkeypatch.setattr(planner, 'grid_fallback', lambda *a: (kept['found'].segments, kept['found'].metrics))
+    settings = two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10)
+    result = find_routes(settings, escalate=())
+    route = result['routes'][0]
+    assert result['search']['status'] == 'grid_fallback' and result['search']['cascade']['used']
+    assert route['status'] == 'valid' and not route['optimal'] and result['status'] == 'valid' and not result['search']['optimal']
+    assert any('the coarse lattice found no route, but the 10 m intermediate-resolution lattice did' in w.lower() for w in result['warnings'])
+    assert not any('8-direction route with its corners rounded' in w for w in result['warnings'])
+    # Without the cascade the rounded fallback is reported as such.
+    off = find_routes(replace(settings, cascade_resolution_m=0), escalate=())
+    assert off['routes'][0]['status'] == 'grid_fallback'
+    assert any('8-direction route with its corners rounded' in w for w in off['warnings'])
 
 
 def test_fine_check_warning_says_whether_the_piece_was_refined():

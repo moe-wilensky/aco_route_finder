@@ -265,6 +265,8 @@ class Piece:
     native_m: float = 0.
     resolution_m: float = 0.
     refined: bool = False
+    # Grid it was searched on: "coarse" (pass 1), "intermediate" (the cascade's mosaic of all tiers) or "fine" (one tier alone).
+    grid: str = "coarse"
     seam_slope_diff_pct: float | None = None
     # Steep state (steep, recovery) the piece was searched from; combine chains the actual states.
     start_state: tuple = (0, 0)
@@ -339,7 +341,7 @@ def describe_route(pieces, settings, frame=None):
     for piece,step,coords in zip(pieces,seams,per_piece):
         length = sum(float(np.linalg.norm(np.diff(s.points,axis=0),axis=1).sum()) for s in piece.segments)
         summary.append({"from_m":along,"to_m":along+length,"dataset":piece.dataset,"native_m":piece.native_m,"resolution_m":piece.resolution_m,
-                        "refined":piece.refined,"seam_step_m":step,"seam_slope_diff_pct":piece.seam_slope_diff_pct})
+                        "refined":piece.refined,"grid":piece.grid,"seam_step_m":step,"seam_slope_diff_pct":piece.seam_slope_diff_pct})
         along += length
     route["pieces"] = summary
     if errors:
@@ -507,6 +509,13 @@ REFINE_SEED_WEIGHT = 3
 REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
 # Status of a piece left at the coarse spacing although the fine data show its coarse line breaking a limit.
 KEPT_BREAKS = "kept coarse (breaks limit on finer data)"
+# coarse_line_on_fine_data of a coarse line that holds on the fine data but ends where no continuation is safe; not a limit break.
+WORSE_STATE = "arrives in a worse steep state"
+
+
+def coarse_line_breaks(outcome):
+    """True when a piece's coarse line broke a limit on the fine data (InvalidRoute), not merely its steep state."""
+    return outcome.get("coarse_line_on_fine_data") not in ("valid",WORSE_STATE,None)
 
 
 def rejects(piece):
@@ -635,7 +644,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
     def coarse_piece(i, j):
         return Piece(terrain,metadata,cells[i],cells[j],segments[i:j],dataset=tier_summary(terrain,metadata,points[i:j+1]),
                      native_m=majority_native(metadata,tier_at[i:j+1],coarse["native_m"]),resolution_m=metadata["resolution_m"],
-                     refined=coarse.get("refined",False))
+                     refined=coarse.get("refined",False),grid="intermediate" if coarse.get("refined") else "coarse")
     def compose(accepted, cursor, extra=(), tail=True):
         """accepted pieces (ending at vertex cursor), then extra (entry, piece, exit) with coarse gaps, then the coarse rest."""
         pieces = list(accepted)
@@ -731,7 +740,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             outcome = _search_piece(u,v,points,headings,states,line,line_along,along,last,fine_terrain,meta_f,offset,settings,limits,weights,
                                     accepted,new,cursor,compose,segments,metadata,budget,cancelled,progress,live_for,info,fine_res,fine_h)
             piece_record = {k:v_ for k,v_ in outcome.items() if k!="piece"}
-            if outcome["status"]!="refined" and outcome.get("coarse_line_on_fine_data") not in ("valid",None):
+            if outcome["status"]!="refined" and coarse_line_breaks(outcome):
                 piece_record.update(search_status=outcome["status"],status=KEPT_BREAKS)
             record["pieces"].append(piece_record)
             if outcome.get("piece") is None:
@@ -847,11 +856,11 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
             incumbent = shifted
     except InvalidRoute as exc:
         outcome["coarse_line_on_fine_data"] = str(exc)
-    outcome.setdefault("coarse_line_on_fine_data","valid" if incumbent else "arrives in a worse steep state")
+    outcome.setdefault("coarse_line_on_fine_data","valid" if incumbent else WORSE_STATE)
     seed = None
     def accept(segments_, **extra):
         piece = Piece(fine_terrain,meta_f,start_f,goal_f,segments_,dataset=info["label"],native_m=info["native_m"],resolution_m=fine_res,
-                      refined=True,start_state=start_state)
+                      refined=True,grid="fine",start_state=start_state)
         route = describe_route(compose(accepted,cursor,list(new)+[(u,piece,v)]),settings,metadata)
         if route["validated"] and not route["metrics"]["self_crossings"]:
             outcome.update(status="refined",cost=route["cost"],**extra)
@@ -890,11 +899,12 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         if stopped:
             break  # widening cannot fix a time-out
     if "reason" not in outcome:
-        line_note = outcome.get("coarse_line_on_fine_data")
         outcome["reason"] = ("the finer data show no route within the corridor" if outcome["status"] in ("infeasible","corridor_exhausted")
                              else f"the fine search ended with {outcome['status']}")
-        if line_note and line_note != "valid":
-            outcome["reason"] += f" (the coarse line breaks a limit there: {line_note})"
+        if coarse_line_breaks(outcome):
+            outcome["reason"] += f" (the coarse line breaks a limit there: {outcome['coarse_line_on_fine_data']})"
+        elif outcome.get("coarse_line_on_fine_data")==WORSE_STATE:
+            outcome["reason"] += " (the coarse line holds there but arrives in a worse steep state)"
     return outcome
 
 
@@ -1074,8 +1084,10 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
             found = SearchResult("grid_fallback",segments=rounded[0],metrics=rounded[1])
             primary = {"found":found,"repairs":primary["repairs"] if primary else 0,"attempts":[],"corridor":None,"solve":{}}
             solved = [primary]
-            result["warnings"].append(f"Reported route: the 8-direction route with its corners rounded to {route_settings.constraints.min_turn_radius_m:g} m "
-                                      "and re-validated. It is a fallback, not an optimised trail alignment.")
+            # Dropped below if the cascade's intermediate-resolution route replaces the fallback.
+            fallback_warning = (f"Reported route: the 8-direction route with its corners rounded to {route_settings.constraints.min_turn_radius_m:g} m "
+                                "and re-validated. It is a fallback, not an optimised trail alignment.")
+            result["warnings"].append(fallback_warning)
     status = found.status
     cost = None
 
@@ -1098,8 +1110,16 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
             pieces, refined = [coarse_piece], False
             route = describe_route(pieces,route_settings,metadata)
             warnings_.append("The refined route failed the export check; the coarse route is reported instead.")
-        route.update(optimal=found.optimal and route["validated"] and not refined,status=found.status,
+        cascade = corridor_record.get("cascade") or {}
+        # A used cascade route replaces the rounded 8-direction fallback: a lattice route, so plainly valid (never optimal).
+        fallback = found.status=="grid_fallback" and not (cascade.get("used") and refined)
+        route.update(optimal=found.optimal and route["validated"] and not refined,
+                     status="valid" if found.status=="grid_fallback" and not fallback else found.status,
                      corridor_id=entry["corridor"]["id"] if entry.get("corridor") else None,search=corridor_record)
+        if found.status=="grid_fallback" and not fallback:
+            route["optimal"] = False
+            warnings_.append(f"The coarse lattice found no route, but the {cascade['resolution_m']:.3g} m intermediate-resolution lattice did; "
+                             "that route is reported. Optimality is not proven.")
         if refine_requested and route["validated"] and not cancelled():
             check = fine_check(route,terrain,metadata,route_settings,cancelled)
             if check:
@@ -1122,6 +1142,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
                 f"a non-crossing route was found after {repairs} re-search(es) that forbid one pass through a crossing. Optimality is not proven."
                 if found.status!="grid_fallback" and not found.metrics["self_crossings"] else
                 f"{repairs} re-search(es) could not remove the crossing; the rounded 8-direction route is reported instead."
+                if fallback else f"{repairs} re-search(es) could not remove the crossing; the intermediate-resolution route is reported instead."
                 if found.status=="grid_fallback" else f"{repairs} re-search(es) could not remove the crossing, so the route is not exportable."))
         route["warnings"] = warnings_
         return route
@@ -1153,6 +1174,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         found = best_entry["found"]
         # The reported route's claim: refined routes and routes failing the fine check are never optimal (coarse_optimal keeps pass 1's).
         record.update(best.pop("search"),optimal=best["optimal"],status=found.status,loop_repairs=best_entry["repairs"])
+        if found.status=="grid_fallback" and best["status"]!="grid_fallback":
+            result["warnings"].remove(fallback_warning)
         for route in keep[1:]:
             route.pop("search",None)
         result["warnings"] += best.pop("warnings")
@@ -1173,7 +1196,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         result["routes"] = keep
         cost = best["cost"]
         if found.status not in ("cancelled","memory_limit"):
-            status = "valid" if best["validated"] else "validation_failed"
+            # A best route that breaks a limit on the finest data makes the run valid_coarse_only too.
+            status = ("valid_coarse_only" if best["status"]=="valid_coarse_only" else "valid") if best["validated"] else "validation_failed"
         bound, edge = exit_bound(terrain,start,goal,route_settings.weights,max_grade_pct=route_settings.constraints.max_grade_pct), edge_distance(found.metrics["points"],terrain)
         best["area_sufficient"] = bound>=found.metrics["objective_cost"]
         record.update(exit_lower_bound=bound,edge_distance_m=edge,area_sufficient=best["area_sufficient"])
@@ -1410,7 +1434,8 @@ def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve
     candidate = lambda segments_,metrics: mid_stage(f"cascade route · cost {metrics['objective_cost']:.0f}",metrics["points"])
     live = live_for(mid,meta_m)
     progress({"phase":f"cascade: corridor at {mid_res:.3g} m"})
-    deadline = time.monotonic()+settings.time_limit_s
+    # One time_limit_s for the whole cascade: preparing the grid and the relaxed fields count against it.
+    deadline = began+settings.time_limit_s
     found_m,attempts = solve_route(banded,start_m,goal_m,settings,deadline,cancelled,progress,candidate,mid_stage,live,
                                    corridor=band,h_field=h,incumbent=incumbent)
     found_m,repairs = repair_loops(banded,start_m,goal_m,settings,found_m,attempts,deadline,cancelled,progress,candidate,mid_stage,live,
@@ -1468,7 +1493,7 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         cascade = record["cascade"]
         checkpoint([Piece(mid["terrain"],mid["metadata"],mid["start"],mid["goal"],mid["segments"],native_m=mid["native_m"],
                           dataset=tier_summary(mid["terrain"],mid["metadata"],[s.points[0] for s in mid["segments"]]+[mid["segments"][-1].points[-1]]),
-                          resolution_m=mid["metadata"]["resolution_m"],refined=True)])
+                          resolution_m=mid["metadata"]["resolution_m"],refined=True,grid="intermediate")])
         progress({"phase":"refining the cascade route on finer data"})
         pieces,records,warnings_ = refine_route(mid,route_settings,mid["segments"],layers,refine_deadline,cancelled,progress,stage,live_for,
                                                 checkpoint,h_field=mid["h_field"])
@@ -1490,7 +1515,8 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
             cascaded = (score,pieces,warnings_)
             refine_deadline = time.monotonic()+settings.time_limit_s
         else:
-            cascade["reason"] = "the refined intermediate route failed validation; the coarse route was refined instead"
+            cascade["reason"] = ("the refined intermediate route failed validation" if not route["validated"] else
+                                 "its route crosses itself once refined") + "; the coarse route was refined instead"
             # The coarse route gets its own refinement budget, as when the cascade is skipped.
             refine_deadline = time.monotonic()+settings.time_limit_s
     coarse = {"terrain":terrain,"metadata":metadata,"start":start,"goal":goal,"native_m":native}
@@ -1546,9 +1572,10 @@ def fine_check(route, terrain, metadata, settings, cancelled):
     """Independent check of a reported route on each refinable dataset under it (validation.fine_check).
 
     Every run of route vertices whose coarse cell came from a refinable tier is checked on that tier
-    alone, in a window around the run: a run inside pieces refined on that tier at the spacing those
-    pieces were searched at (route["pieces"] resolution_m, e.g. 2.5 m after a 5 m cascade), any other
-    run (coarse pieces, intermediate pieces on other data) at the tier's refinement spacing. Each stretch and violation records that spacing and whether it lies
+    alone, in a window around the run: a run inside pieces searched on that tier alone (grid "fine")
+    at the spacing those pieces were searched at (route["pieces"] resolution_m, e.g. 2.5 m after a 5 m
+    cascade), any other run (coarse pieces, pieces kept on the cascade's intermediate grid) at the
+    tier's refinement spacing. Each stretch and violation records that spacing and whether it lies
     in a refined piece. Returns {passed, resolution_m, stretches, violations} (metres along the
     route), or None when no refinable data lie under the route.
     """
@@ -1567,10 +1594,10 @@ def fine_check(route, terrain, metadata, settings, cancelled):
     coarse = abs(Affine(*metadata["transform"]).a)
     pieces = route.get("pieces") or []
     def searched(d, t):
-        """Spacing a vertex at distance d on tier t was searched at: that of its piece when it was refined on
-        tier t's resolution class (native within x1.1), else None."""
+        """Spacing a vertex at distance d on tier t was searched at: that of its piece when it was searched on
+        tier t's resolution class alone (grid "fine", native within x1.1), else None."""
         piece = next((p for p in pieces if d < p["to_m"]), pieces[-1]) if pieces else None
-        if not piece or not piece["refined"] or t not in tiers:
+        if not piece or piece.get("grid")!="fine" or t not in tiers:
             return None
         native = metadata["tiers"][t]["native_m"]
         return piece["resolution_m"] if max(piece["native_m"],native) <= 1.1*min(piece["native_m"],native) else None
