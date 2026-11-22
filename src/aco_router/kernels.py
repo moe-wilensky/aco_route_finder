@@ -4,13 +4,21 @@
 update mirrors `terrain.advance_steep`, so accumulated costs equal what the Python
 validator recomputes from geometry (the search driver checks this on every candidate).
 State lives in caller-owned arrays; a chunk returns control to Python for time,
-memory, cancellation and progress checks, and to grow storage.
+memory, cancellation and progress checks, to grow storage, and to build edge tables.
+
+Edge tables (search.py, `use_tables`) hold `_measure`'s outcome per (origin cell, edge) for tiles
+of cells: `ok`, the weighted step cost and a bit per sub-step steeper than the sustained grade.
+A search looks them up instead of measuring; both paths give identical costs and expansions.
 """
 import math
 import numpy as np
 from numba import njit
 
-RUNNING, IMPROVED, EXHAUSTED, PROVED, GROW = 0, 1, 2, 3, 4
+RUNNING, IMPROVED, EXHAUSTED, PROVED, GROW, NEED_TILES = 0, 1, 2, 3, 4, 5
+# tile_index values: a tile not built yet, or one left to direct measuring (table pool full).
+TILE_MISSING, TILE_DIRECT = -1, -2
+# Sub-steps a uint64 of steep bits can hold.
+STEEP_BITS = 64
 EMPTY = -1
 # Indices into the float64 `limits` array.
 MAX_GRADE, SUSTAINED, MAX_STEEP, RECOVERY, MIN_RADIUS, MAX_SIDE, MARGIN = range(7)
@@ -172,8 +180,9 @@ def _measure(r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use
         max_side = max(max_side, s)
         kmax = max(kmax, pk[base + i])
         if i > 0:
-            ddx = (px[base + i] + ox) - (px[base + i - 1] + ox)
-            ddy = (py[base + i] + oy) - (py[base + i - 1] + oy)
+            # Origin-free, so the length is the same at every cell (edge_dists, edge tables).
+            ddx = px[base + i] - px[base + i - 1]
+            ddy = py[base + i] - py[base + i - 1]
             d = math.sqrt(ddx * ddx + ddy * ddy)
             if d <= 1e-10:
                 return bad
@@ -197,6 +206,95 @@ def _measure(r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use
     return (True, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n)
 
 
+@njit(cache=True)
+def edge_dists(px, py, e_start, e_len):
+    """Sub-step lengths per edge, aligned with px (entry base+i is sample i to i+1; the last is 0),
+    computed exactly as _measure computes them."""
+    out = np.zeros(len(px))
+    for e in range(len(e_len)):
+        base = e_start[e]
+        for i in range(1, e_len[e]):
+            ddx = px[base + i] - px[base + i - 1]
+            ddy = py[base + i] - py[base + i - 1]
+            out[base + i - 1] = math.sqrt(ddx * ddx + ddy * ddy)
+    return out
+
+
+@njit(cache=True, inline="always")
+def _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights):
+    """Same terms, same order as terrain.objective_cost."""
+    cost = distance
+    cost += weights[W_GRADE] * grade_exp + weights[W_ASCENT] * ascent + weights[W_DESCENT] * descent
+    cost += weights[W_SIDE] * side_exp + weights[W_CURVE] * curve + weights[W_CROSS] * crossings
+    return cost
+
+
+@njit(cache=True, inline="always")
+def _is_steep(dz, d, limits):
+    return (abs(dz) / d) * 100 > limits[SUSTAINED] + 1e-6
+
+
+@njit(cache=True, inline="always")
+def _advance(steep, recovery, is_steep, d, limits):
+    """One sub-step of the conservative steep-run update, identical to terrain.advance_steep."""
+    if is_steep:
+        steep += d
+        recovery = 0.
+        if steep > limits[MAX_STEEP] + 1e-7:
+            return steep, recovery, False
+    elif steep:
+        recovery += d
+        if recovery + 1e-7 >= limits[RECOVERY]:
+            steep = recovery = 0.
+    return steep, recovery, True
+
+
+@njit(cache=True)
+def build_tiles_serial(tiles, slots, tile, t_ok, t_cost, t_bits,
+                       elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                       e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar):
+    """Fill the table slots for tiles (flat ids, row-major over tile_index) of tile x tile cells.
+
+    Entry (slot * tile * tile + local row * tile + local col) * edges + e holds edge e from that
+    cell: ok 0/1, the weighted cost and the steep bits, as astar_chunk's direct path computes
+    them. Cells off the grid, edges whose target is off the grid or blocked, and edges _measure
+    rejects (corridor included) get ok = 0.
+    """
+    rows, cols = elevation.shape
+    n_edges = len(e_len)
+    tile_cols = (cols + tile - 1) // tile
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    dist = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    for k in range(len(tiles)):
+        tr, tc = tiles[k] // tile_cols, tiles[k] % tile_cols
+        for local in range(tile * tile):
+            r, c = tr * tile + local // tile, tc * tile + local % tile
+            at = (slots[k] * tile * tile + local) * n_edges
+            for e in range(n_edges):
+                t_ok[at + e] = 0
+                if r >= rows or c >= cols:
+                    continue
+                nr, nc = r + e_dr[e], c + e_dc[e]
+                if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
+                    continue
+                ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
+                    r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                    e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
+                if not ok:
+                    continue
+                bits = np.uint64(0)
+                for i in range(n - 1):
+                    if _is_steep(z[i + 1] - z[i], dist[i], limits):
+                        bits |= np.uint64(1) << np.uint64(i)
+                t_ok[at + e] = 1
+                t_cost[at + e] = _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
+                t_bits[at + e] = bits
+
+
 @njit(cache=True, inline="always")
 def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
     """Mirror of terrain.lower_bound."""
@@ -217,7 +315,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
                 limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges,
-                goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield):
+                goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield,
+                use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending):
     """Expand up to `budget` states. Returns a status code; scalars hold the running state.
 
     goal_h >= 0 accepts only goal arrivals with that heading; goal_steep >= 0 accepts only arrivals
@@ -228,6 +327,9 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     forbid is a sorted array of (start cell * edge count + edge) keys of primitives the search may
     not use (search-only loop repair). With use_hfield the heuristic is the larger of lower_bound and
     hfield at the cell (screen.heuristic_field), which guides but is not proven admissible.
+    With use_tables, edges from a cell are looked up in its tile's table (build_tiles_serial);
+    when the heap top is about to be expanded and its tile is TILE_MISSING, the chunk stores the
+    tile id in pending[0] and returns NEED_TILES without popping. TILE_DIRECT tiles are measured.
     """
     rows, cols = elevation.shape
     z_goal = elevation[goal_r, goal_c]
@@ -256,6 +358,13 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
         if (count + max_edges) * 2 > capacity or heap_n + max_edges > len(hf):
             status = GROW
             break
+        if use_tables and hf[0] < best:
+            cell = hk[0] // (n_rec * n_steep * n_heading)
+            tid_r, tid_c = (cell // width) // tile, (cell % width) // tile
+            if tile_index[tid_r, tid_c] == TILE_MISSING:
+                pending[0] = tid_r * tile_index.shape[1] + tid_c
+                status = NEED_TILES
+                break
         f, g, key = _pop(hf, hg, hk, hs, heap_n)
         heap_n -= 1
         if gvals[find(keys, key)] != g:
@@ -277,6 +386,13 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
         done += 1
         visits[r * v_rows // rows, c * v_cols // cols] += 1
         improved = False
+        tabled = False
+        cell_at = 0
+        if use_tables:
+            t = tile_index[r // tile, c // tile]
+            if t >= 0:
+                tabled = True
+                cell_at = (t * tile * tile + (r % tile) * tile + c % tile) * n_edges
         for e in range(h_start[heading], h_start[heading] + h_count[heading]):
             if n_forbid:
                 fk = (r * cols + c) * n_edges + e
@@ -286,35 +402,39 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             nr, nc = r + e_dr[e], c + e_dc[e]
             if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
                 continue
-            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
-                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
-                e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
-            if not ok:
-                continue
             # Conservative steep-run update, identical to terrain.advance_steep.
             steep, recovery = float(steep0), float(rec)
             valid = True
-            for i in range(n - 1):
-                if (abs(z[i + 1] - z[i]) / dist[i]) * 100 > limits[SUSTAINED] + 1e-6:
-                    steep += dist[i]
-                    recovery = 0.
-                    if steep > limits[MAX_STEEP] + 1e-7:
-                        valid = False
+            if tabled:
+                slot = cell_at + e
+                if t_ok[slot] == 0:
+                    continue
+                bits = t_bits[slot]
+                base = e_start[e]
+                for i in range(e_len[e] - 1):
+                    steep, recovery, valid = _advance(steep, recovery, (bits >> np.uint64(i)) & np.uint64(1),
+                                                      e_dist[base + i], limits)
+                    if not valid:
                         break
-                elif steep:
-                    recovery += dist[i]
-                    if recovery + 1e-7 >= limits[RECOVERY]:
-                        steep = recovery = 0.
+                cost = t_cost[slot]
+            else:
+                ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
+                    r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                    e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
+                if not ok:
+                    continue
+                for i in range(n - 1):
+                    steep, recovery, valid = _advance(steep, recovery, _is_steep(z[i + 1] - z[i], dist[i], limits),
+                                                      dist[i], limits)
+                    if not valid:
+                        break
+                cost = _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
             if not valid:
                 continue
             rounded = math.ceil(max(0., steep - 1e-8))
             if rounded > limits[MAX_STEEP] + 1e-7:
                 continue
             new_rec = math.floor(recovery + 1e-8)
-            # Same terms, same order as terrain.objective_cost.
-            cost = distance
-            cost += weights[W_GRADE] * grade_exp + weights[W_ASCENT] * ascent + weights[W_DESCENT] * descent
-            cost += weights[W_SIDE] * side_exp + weights[W_CURVE] * curve + weights[W_CROSS] * crossings
             ng = g + cost
             base = ((nr * width + nc) * n_heading + e_nh[e]) * n_steep
             succ = (base + rounded) * n_rec + new_rec

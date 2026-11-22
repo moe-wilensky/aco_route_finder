@@ -14,6 +14,14 @@ LIVE_VIEW_S = 2.
 VISITS_SIDE = 256
 # Points kept in a live-view partial route.
 FRONTIER_POINTS = 500
+# Edge tables (kernels.build_tiles_serial): cells per tile side, the pool cap (scaled down to a
+# quarter of a lower memory limit; past it tiles are measured directly) and the smallest grid
+# that uses them.
+EDGE_TILE = 64
+EDGE_TABLE_MAX_MB = 2048
+EDGE_TABLE_MIN_CELLS = 20_000
+# Bytes per (cell, edge): ok uint8, cost float64, steep bits uint64.
+EDGE_ENTRY_BYTES = 17
 
 
 @dataclass
@@ -26,6 +34,7 @@ class SearchResult:
     runtime_s: float = 0
     peak_memory_mb: float = 0
     lower_bound: float | None = None
+    edge_tables: dict | None = None
 
 
 @lru_cache(maxsize=64)
@@ -155,6 +164,54 @@ class _Store:
         return sum(a.nbytes for a in (self.keys,self.g,self.parent,self.edge,self.hf,self.hg,self.hk,self.hs))
 
 
+class _EdgeTables:
+    """Per-search tables of _measure outcomes for tiles of EDGE_TILE x EDGE_TILE cells.
+
+    index holds each tile's pool slot (kernels.TILE_MISSING until built, kernels.TILE_DIRECT once
+    the pool is full). The pool grows by doubling up to cap_mb.
+    """
+    def __init__(self, shape, n_edges, tile, cap_mb):
+        self.tile = tile
+        self.index = np.full((-(-shape[0]//tile),-(-shape[1]//tile)),kernels.TILE_MISSING,np.int32)
+        self.per_slot = tile*tile*n_edges
+        self.max_slots = int(cap_mb*1024**2//(self.per_slot*EDGE_ENTRY_BYTES))
+        self.ok = np.empty(0,np.uint8)
+        self.cost = np.empty(0)
+        self.bits = np.empty(0,np.uint64)
+        self.used = self.direct = 0
+        self.build_s = 0.
+
+    def build(self, tile_id, measure_args):
+        """Build tile_id and its unbuilt neighbours (A* spreads locally); past the cap, mark them direct."""
+        rows, cols = self.index.shape
+        tr, tc = divmod(int(tile_id),cols)
+        wanted = [tr*cols+tc]+[(tr+a)*cols+tc+b for a in (-1,0,1) for b in (-1,0,1) if (a or b)
+                               and 0<=tr+a<rows and 0<=tc+b<cols and self.index[tr+a,tc+b]==kernels.TILE_MISSING]
+        take = wanted[:max(0,self.max_slots-self.used)]
+        for t in wanted[len(take):]:
+            self.index.flat[t] = kernels.TILE_DIRECT
+            self.direct += 1
+        if not take:
+            return
+        need = self.used+len(take)
+        if need*self.per_slot > len(self.ok):
+            slots = min(self.max_slots,max(need,2*len(self.ok)//self.per_slot,8))
+            extra = slots*self.per_slot-len(self.ok)
+            self.ok = np.concatenate([self.ok,np.empty(extra,np.uint8)])
+            self.cost = np.concatenate([self.cost,np.empty(extra)])
+            self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
+        slots = np.arange(self.used,need,dtype=np.int64)
+        began = time.perf_counter()
+        kernels.build_tiles_serial(np.array(take,np.int64),slots,self.tile,self.ok,self.cost,self.bits,*measure_args)
+        self.build_s += time.perf_counter()-began
+        self.index.flat[take] = slots
+        self.used = need
+
+    def record(self):
+        return {"used":True,"tile":self.tile,"tiles_built":self.used,"tiles_direct":self.direct,
+                "build_s":round(self.build_s,3),"pool_mb":round(len(self.ok)*EDGE_ENTRY_BYTES/1024**2,1)}
+
+
 def heading_index(angle, dx, dy, construction=True):
     """Nearest of the 16 lattice headings to angle (radians, x east / y south); -1 in grid mode."""
     if not construction:
@@ -194,7 +251,7 @@ def search(terrain, start, goal, limits, weights, *,
            construction=True, time_limit_s=1800, memory_limit_mb=None,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
-           start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None):
+           start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -205,6 +262,8 @@ def search(terrain, start, goal, limits, weights, *,
     at least its value (screen.heuristic_field); it is not proven admissible, so a search using it
     never claims optimality. live(visits, partial_points) is called at
     most every LIVE_VIEW_S with the explored-area counts and the leading partial route.
+    use_tables (private, for tests) forces edge tables on or off; by default grids of at least
+    EDGE_TABLE_MIN_CELLS use them. Either way the search is identical (result.edge_tables says which ran).
     """
     began = time.monotonic()
     process = psutil.Process()
@@ -265,6 +324,19 @@ def search(terrain, start, goal, limits, weights, *,
     c = limits
     limit_array = np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float)
     weight_array = np.array([weights.grade,weights.ascent,weights.descent,weights.side_slope,weights.curvature,weights.stream_crossing],float)
+    n_edges = len(arrays["e_len"])
+    if arrays["e_len"].max()-1 > kernels.STEEP_BITS:
+        tables, reason = None, f"primitives have more than {kernels.STEEP_BITS} sub-steps"
+    elif use_tables is False or (use_tables is None and rows*cols < EDGE_TABLE_MIN_CELLS):
+        tables, reason = None, "off" if use_tables is False else f"grid under {EDGE_TABLE_MIN_CELLS} cells"
+    else:
+        tables, reason = _EdgeTables((rows,cols),n_edges,EDGE_TILE,min(EDGE_TABLE_MAX_MB,memory_limit_mb/4)), None
+    measure_args = (elevation,terrain.blocked,terrain.streams,gx,gy,float(terrain.dx),float(terrain.dy),mask,corridor is not None,
+                    arrays["e_dr"],arrays["e_dc"],arrays["e_start"],arrays["e_len"],arrays["px"],arrays["py"],
+                    arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,lidar)
+    e_dist = kernels.edge_dists(arrays["px"],arrays["py"],arrays["e_start"],arrays["e_len"]) if tables else np.zeros(1)
+    pending = np.full(64,-1,np.int64)
+    no_index = np.zeros((1,1),np.int32)
     peak = 0.
     last_report = began
     budget = 1024
@@ -292,10 +364,17 @@ def search(terrain, start, goal, limits, weights, *,
                                      arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,
                                      goal[0],goal[1],float(heuristic_weight),bool(heuristic),dims,max_edges,
                                      int(goal_h),int(goal_state[0]) if goal_state is not None else -1,
-                                     int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None)
-        # Aim for ~0.1 s per chunk so time, memory and cancellation stay responsive.
-        elapsed = time.monotonic()-tick
-        budget = int(min(max(budget*(2 if elapsed<.05 else .5 if elapsed>.2 else 1),256),1<<22))
+                                     int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None,
+                                     tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
+                                     tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
+                                     tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending)
+        if status == kernels.NEED_TILES:
+            # A chunk cut short by a missing tile says nothing about the chunk budget.
+            tables.build(pending[0],measure_args)
+        else:
+            # Aim for ~0.1 s per chunk so time, memory and cancellation stay responsive.
+            elapsed = time.monotonic()-tick
+            budget = int(min(max(budget*(2 if elapsed<.05 else .5 if elapsed>.2 else 1),256),1<<22))
         result.expanded = int(scalars[kernels.EXPANDED])
         result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
         if status == kernels.GROW:
@@ -320,6 +399,7 @@ def search(terrain, start, goal, limits, weights, *,
             break
     if corridor is not None and result.status=="infeasible":
         result.status = "corridor_exhausted"
+    result.edge_tables = tables.record() if tables else {"used":False,"reason":reason}
     result.runtime_s = time.monotonic()-began
     result.peak_memory_mb = max(peak,process.memory_info().rss/1024**2)
     return result

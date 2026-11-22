@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from aco_router.settings import Settings, Constraints, Weights
 from aco_router.terrain import (Terrain,InvalidRoute,straight,bezier,evaluate_segment,lower_bound,
                                 advance_steep,validate_route,objective_cost)
-from aco_router.search import search,primitives
+from aco_router.search import search,primitives,primitive_keys
 from aco_router.geodata import prepare_dem,load_layers,discover_lidar,terrain_with_layers,to_wgs84
 from aco_router.planner import find_routes,geojson,gpx,corridor_mask
 from aco_router.web import create_app
@@ -1705,3 +1705,114 @@ def test_auto_uses_data_covering_most_of_a_drawn_area(two_tier):
     assert strict.resolution_m == 20 and 'of the search area (auto_coverage_min_pct = 100)' in auto['reason']
     with pytest.raises(ValueError):
         replace(settings, auto_coverage_min_pct=0).validate()
+
+
+# --- Edge tables (plan step B1): the table path must reproduce the measured path exactly --------
+
+def _relief(seed, shape=(11, 11)):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+    z = xx*rng.uniform(.5, 2.5)+np.sin(yy/2+seed)*rng.uniform(0, 4)+rng.uniform(0, .5, shape)
+    t = Terrain(z, 5, 5, blocked=rng.random(shape) < .06)
+    t.blocked[1, 1] = t.blocked[9, 9] = False
+    return t
+
+
+def _table_cases():
+    relief_limits = limits(max_grade_pct=60, sustained_grade_pct=30, max_steep_m=40, recovery_m=5, max_side_slope_pct=200)
+    narrow = Terrain(np.tile((np.arange(40)[::-1]*1.5)[:, None], (1, 12)), 5, 5)
+    obstacle = np.full((40, 40), 100.); obstacle[12:28, 15:22] = np.nan
+    hillside, h_start, h_goal = steep_hillside()
+    return {
+        'relief_grid': (_relief(0), (1, 1), (9, 9), relief_limits, Weights(), dict(construction=False)),
+        'relief_lattice': (_relief(1), (1, 1), (9, 9), replace(relief_limits, min_turn_radius_m=2), Weights(), {}),
+        'narrow_switchbacks': (narrow, (37, 6), (2, 6), limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30,
+                                                                recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100), DISTANCE, {}),
+        'obstacle': (Terrain(obstacle, 10, 10), (20, 5), (20, 35), limits(min_turn_radius_m=5), Weights(), {}),
+        'steep_hillside': (hillside, h_start, h_goal, Constraints(**PROFILES['advanced']), Weights(), {}),
+        'tired_start': (narrow, (37, 6), (2, 6), limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30,
+                                                         recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100),
+                        Weights(), dict(start_state=(20, 0), goal_state=(0, 0))),
+    }
+
+
+def _same_search(a, b):
+    assert (a.status, a.expanded, a.optimal) == (b.status, b.expanded, b.optimal)
+    assert (a.metrics is None) == (b.metrics is None)
+    if a.metrics:
+        assert a.metrics['objective_cost'] == b.metrics['objective_cost']
+        assert len(a.segments) == len(b.segments)
+        assert all(np.array_equal(x.points, y.points) and np.array_equal(x.headings, y.headings) for x, y in zip(a.segments, b.segments))
+
+
+@pytest.mark.parametrize('tile', [64, 8])
+@pytest.mark.parametrize('case', list(_table_cases()))
+def test_edge_tables_reproduce_the_measured_search(case, tile, monkeypatch):
+    terrain, start, goal, c, w, kwargs = _table_cases()[case]
+    monkeypatch.setattr(search_module, 'EDGE_TILE', tile)
+    measured = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=False, **kwargs)
+    tabled = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, **kwargs)
+    assert measured.edge_tables == {'used': False, 'reason': 'off'}
+    assert tabled.edge_tables['used'] and tabled.edge_tables['tile'] == tile and tabled.edge_tables['tiles_built'] > 0
+    assert measured.status in ('valid', 'infeasible')
+    _same_search(measured, tabled)
+
+
+def test_edge_tables_respect_corridor_and_forbid(monkeypatch):
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    terrain, start, goal, c, w, _ = _table_cases()['obstacle']
+    free = search(terrain, start, goal, c, w, time_limit_s=60)
+    # A corridor north of the block and a ban on the free route's middle primitives both move the route.
+    corridor = np.zeros(terrain.elevation.shape, bool); corridor[:14] = True; corridor[18:23, :8] = corridor[18:23, 32:] = True
+    corridor[14:18, 2:8] = corridor[14:18, 32:38] = True
+    keys = primitive_keys(terrain, free.segments, c)
+    forbid = keys[len(keys)//3:2*len(keys)//3]
+    for extra in (dict(corridor=corridor), dict(forbid=forbid), dict(corridor=corridor, forbid=forbid)):
+        measured = search(terrain, start, goal, c, w, time_limit_s=60, use_tables=False, **extra)
+        tabled = search(terrain, start, goal, c, w, time_limit_s=60, use_tables=True, **extra)
+        _same_search(measured, tabled)
+        assert tabled.edge_tables['used'] and measured.metrics['objective_cost'] >= free.metrics['objective_cost']
+        if 'forbid' in extra:
+            assert set(primitive_keys(terrain, tabled.segments, c)).isdisjoint(forbid)
+
+
+def test_edge_table_fallbacks(monkeypatch):
+    terrain, start, goal, c, w, _ = _table_cases()['obstacle']
+    # Small grids measure directly unless forced.
+    assert search(terrain, start, goal, c, w).edge_tables == {'used': False, 'reason': 'grid under 20000 cells'}
+    # Past the pool cap the remaining tiles are measured directly, with the same outcome.
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    measured = search(terrain, start, goal, c, w, use_tables=False)
+    per_tile_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[1])*search_module.EDGE_ENTRY_BYTES/1024**2
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_MAX_MB', 3.5*per_tile_mb)
+    capped = search(terrain, start, goal, c, w, use_tables=True)
+    assert capped.edge_tables['tiles_built'] == 3 and capped.edge_tables['tiles_direct'] > 0
+    _same_search(measured, capped)
+    # Primitives with more sub-steps than the steep bits hold (a 3 m radius on a 1 m grid) never use tables.
+    fine = Terrain(np.zeros((30, 30)), 1, 1)
+    assert search_module.packed_library(1., 1., 3., True)[0]['e_len'].max()-1 > 64
+    assert 'sub-steps' in search(fine, (5, 5), (20, 20), limits(min_turn_radius_m=3), w, use_tables=True, time_limit_s=10).edge_tables['reason']
+
+
+def test_edge_tables_reproduce_the_planner(obstacle_settings, monkeypatch):
+    # Corridor bands, screen-guided heuristics and the whole-area proof, all with tables on 8-cell tiles.
+    settings = replace(obstacle_settings, construction=True, constraints=replace(obstacle_settings.constraints, min_turn_radius_m=5))
+    measured = find_routes(settings)
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_MIN_CELLS', 0)
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    tabled = find_routes(settings)
+    assert [(r['cost'], r['coordinates']) for r in measured['routes']] == [(r['cost'], r['coordinates']) for r in tabled['routes']]
+    assert measured['search']['expanded'] == tabled['search']['expanded']
+    assert not measured['model']['edge_tables']['used'] and tabled['model']['edge_tables']['used']
+
+
+def test_live_view_does_not_change_the_table_search(monkeypatch):
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    t = Terrain(np.random.default_rng(3).uniform(0, 2, (30, 30)), 10, 10)
+    c = limits(max_grade_pct=40, sustained_grade_pct=40, max_side_slope_pct=100)
+    plain = search(t, (2, 2), (27, 27), c, Weights(), use_tables=False)
+    monkeypatch.setattr(search_module, 'LIVE_VIEW_S', 0.)
+    shots = []
+    live = search(t, (2, 2), (27, 27), c, Weights(), use_tables=True, live=lambda visits, points: shots.append((visits, points)))
+    _same_search(plain, live)
+    assert shots and shots[-1][0].sum() > 0

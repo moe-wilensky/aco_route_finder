@@ -1074,6 +1074,8 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
               "peak_memory_mb":found.peak_memory_mb,"lower_bound":found.lower_bound,"corridor_attempts":primary["attempts"] if primary else [],
               "profile_attempts":tried}
     result["search"] = record
+    # Whether the best route's search looked edges up in tables (search.EDGE_TILE) or measured them.
+    result["model"]["edge_tables"] = found.edge_tables
     unusable = found.status=="infeasible" if found.metrics is None else bool(found.metrics["self_crossings"])
     if unusable and settings.construction and not blocked_endpoint and not cancelled():
         record["grid_check"],grid_route = grid_check(terrain,start,goal,route_settings,cancelled,progress)

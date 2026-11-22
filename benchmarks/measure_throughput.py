@@ -4,10 +4,11 @@ Reads a square window around a point on a cached LiDAR GeoTIFF (cached data only
 the search resolution, builds the primitive library for that spacing and turn radius, and times
 `_measure` over every edge of randomly chosen cells. `calls_per_s / edges_per_heading` is the
 expansion rate measuring alone allows. With --search-seconds > 0 a timed A* search across the
-window reports the expansion rate actually reached.
+window reports the expansion rate actually reached, once measuring every edge (`search`) and once
+with edge tables (`search_tables`, built by kernels.build_tiles_serial).
 
 Backends: `serial` times `_measure` per call. `parallel` and `cuda` will time the edge-table build
-per cell once B1 (kernels.build_tiles) and C2 (the CUDA builder) exist.
+per cell once B1b (kernels.build_tiles) and C2 (the CUDA builder) exist.
 
 Usage (from the project root):
     .venv/bin/python benchmarks/measure_throughput.py [--tif PATH] [--lat LAT --lon LON]
@@ -97,18 +98,18 @@ def time_measure(terrain, arrays, limits, cells):
             "calls_per_s": round(calls/elapsed), "ns_per_call": round(elapsed/calls*1e9, 1)}
 
 
-def time_search(terrain, constraints, weights, seconds):
+def time_search(terrain, constraints, weights, seconds, use_tables):
     """A* between two valid cells near opposite corners, stopped after `seconds`."""
     rows, cols = terrain.elevation.shape
     free = np.argwhere(~terrain.blocked)
     pick = lambda r, c: tuple(int(v) for v in free[np.argmin((free[:, 0]-r)**2+(free[:, 1]-c)**2)])
     start, goal = pick(rows*.2, cols*.2), pick(rows*.8, cols*.8)
-    search(terrain, start, goal, constraints, weights, time_limit_s=.5)  # compile outside the timing
+    search(terrain, start, goal, constraints, weights, time_limit_s=.5, use_tables=use_tables)  # compile outside the timing
     began = time.monotonic()
-    result = search(terrain, start, goal, constraints, weights, time_limit_s=seconds)
+    result = search(terrain, start, goal, constraints, weights, time_limit_s=seconds, use_tables=use_tables)
     elapsed = time.monotonic()-began
     return {"start": list(start), "goal": list(goal), "status": result.status, "expanded": result.expanded,
-            "elapsed_s": round(elapsed, 2), "expansions_per_s": round(result.expanded/elapsed)}
+            "elapsed_s": round(elapsed, 2), "expansions_per_s": round(result.expanded/elapsed), "edge_tables": result.edge_tables}
 
 
 def main():
@@ -159,7 +160,8 @@ def main():
         "window": {"shape": list(dem.shape), "valid_pct": round(100*float(np.isfinite(dem).mean()), 1)},
         "environment": {"cpu_count": os.cpu_count(), "numba": numba.__version__, "numba_threads": numba.get_num_threads()},
         "library": library, "measure": measure,
-        "search": time_search(terrain, constraints, weights, args.search_seconds) if args.search_seconds > 0 else None,
+        "search": time_search(terrain, constraints, weights, args.search_seconds, False) if args.search_seconds > 0 else None,
+        "search_tables": time_search(terrain, constraints, weights, args.search_seconds, True) if args.search_seconds > 0 else None,
     }
     args.output.mkdir(parents=True, exist_ok=True)
     out = args.output/f"measure-{time.strftime('%Y%m%d-%H%M%S')}.json"
@@ -168,9 +170,11 @@ def main():
           f"{library['samples_mean']} samples mean, {library['samples_max']} max)")
     print(f"_measure [{args.backend}]: {measure['calls_per_s']:,} calls/s ({measure['ns_per_call']} ns/call, "
           f"{measure['valid_pct']}% valid) -> at most {measure['expansions_cap_per_s']:,} expansions/s")
-    if report["search"]:
-        s = report["search"]
-        print(f"A* search: {s['expanded']:,} expansions in {s['elapsed_s']} s = {s['expansions_per_s']:,}/s ({s['status']})")
+    for name, label in (("search", "A* search, measured"), ("search_tables", "A* search, edge tables")):
+        if report[name]:
+            s, t = report[name], report[name]["edge_tables"]
+            built = f", {t['tiles_built']} tiles built in {t['build_s']} s, {t['tiles_direct']} direct" if t["used"] else ""
+            print(f"{label}: {s['expanded']:,} expansions in {s['elapsed_s']} s = {s['expansions_per_s']:,}/s ({s['status']}{built})")
     print(f"wrote {out}")
 
 
