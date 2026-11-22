@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, field, fields
 import configparser
 import math
 from pathlib import Path
+import psutil
 
 
 @dataclass
@@ -146,6 +147,8 @@ class Settings:
     seam_slope_tolerance_pct: float = 2
     seam_correction_m: float = 300
     live_view: bool = True
+    # CPU threads for searches (edge-table builds); auto = logical CPUs - 1, 1 = serial.
+    workers: int | str = AUTO
 
     def __post_init__(self):
         if self.constraints is None:
@@ -183,6 +186,8 @@ class Settings:
         for key in ("seam_tolerance_m", "seam_slope_tolerance_pct", "seam_correction_m"):
             if getattr(self, key) < 0:
                 raise ValueError(f"{key} must not be negative")
+        if self.workers != AUTO and (isinstance(self.workers,bool) or not isinstance(self.workers,int) or self.workers < 1):
+            raise ValueError("workers must be an integer of at least 1 or 'auto'")
         if self.cascade_resolution_m != 0 and not self.cascade_resolution_m >= self.refine_resolution_min_m:
             raise ValueError("cascade_resolution_m must be 0 (off) or at least refine_resolution_min_m")
         if self.memory_limit_mb is not None and self.memory_limit_mb <= 0:
@@ -232,6 +237,10 @@ class Settings:
             if not all(point_in_polygon(lon, lat, ring) for lat, lon in ((self.start_lat, self.start_lon), (self.end_lat, self.end_lon))):
                 raise ValueError("Endpoints must lie inside search_polygon")
         return self
+
+    def worker_count(self):
+        """workers as a number: auto is max(1, logical CPUs - 1)."""
+        return max(1,(psutil.cpu_count(logical=True) or 1)-1) if self.workers == AUTO else self.workers
 
     def to_dict(self):
         return asdict(self)
@@ -283,8 +292,13 @@ class Settings:
                 elif key == "search_polygon":
                     # lon lat pairs separated by semicolons; empty means no drawn area.
                     target[key] = [[float(v) for v in pair.split()] for pair in value.split(";") if pair.strip()] or None
-                elif key in ("resolution_m", "buffer_m") and value.strip().lower() == AUTO:
+                elif key in ("resolution_m", "buffer_m", "workers") and value.strip().lower() == AUTO:
                     target[key] = AUTO
+                elif key == "workers":
+                    try:
+                        target[key] = int(value)
+                    except ValueError as exc:
+                        raise ValueError("workers must be an integer of at least 1 or 'auto'") from exc
                 elif isinstance(default, (int, float)) or key in ("memory_limit_mb", "resolution_m", "buffer_m"):
                     target[key] = int(value) if key in ("calibration_runs",) else float(value)
                 else:

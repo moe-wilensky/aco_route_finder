@@ -52,6 +52,8 @@ seam_slope_tolerance_pct = 2
 seam_correction_m = 300
 # Live view: explored area and intermediate routes on the map while searching (false: no snapshots).
 live_view = true
+# CPU threads for searches (parallel edge-table builds): auto = logical CPUs - 1; 1 = serial.
+workers = auto
 # memory_limit_mb = 8000
 # target_crs = EPSG:32611
 # bounds = -117.8,49.6,-117.4,49.9

@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 import time
+import numba
 import numpy as np
 import psutil
 from . import kernels
@@ -14,14 +15,29 @@ LIVE_VIEW_S = 2.
 VISITS_SIDE = 256
 # Points kept in a live-view partial route.
 FRONTIER_POINTS = 500
-# Edge tables (kernels.build_tiles_serial): cells per tile side, the pool cap (scaled down to a
-# quarter of a lower memory limit; past it tiles are measured directly) and the smallest grid
-# that uses them.
+# Edge tables (kernels.build_tiles, or build_tiles_serial on one thread): cells per tile side,
+# the pool cap (scaled down to a quarter of a lower memory limit; past it tiles are measured
+# directly) and the smallest grid that uses them.
 EDGE_TILE = 64
 EDGE_TABLE_MAX_MB = 2048
 EDGE_TABLE_MIN_CELLS = 20_000
 # Bytes per (cell, edge): ok uint8, cost float64, steep bits uint64.
 EDGE_ENTRY_BYTES = 17
+
+
+def set_threads(workers):
+    """Threads the edge-table builder uses in the calling thread (numba.set_num_threads is per thread):
+    workers, at most NUMBA_NUM_THREADS, or 1 without a threading layer. Returns the count set."""
+    if not kernels.threading_layer():
+        return 1
+    threads = max(1, min(int(workers), numba.config.NUMBA_NUM_THREADS))
+    numba.set_num_threads(threads)
+    return threads
+
+
+def build_threads():
+    """Threads an edge-table build in the calling thread runs on (1: build_tiles_serial)."""
+    return numba.get_num_threads() if kernels.threading_layer() else 1
 
 
 @dataclass
@@ -168,7 +184,8 @@ class _EdgeTables:
     """Per-search tables of _measure outcomes for tiles of EDGE_TILE x EDGE_TILE cells.
 
     index holds each tile's pool slot (kernels.TILE_MISSING until built, kernels.TILE_DIRECT once
-    the pool is full). The pool grows by doubling up to cap_mb.
+    the pool is full). The pool grows by doubling up to cap_mb. Tiles are built on build_threads()
+    threads (kernels.build_tiles), serially on one; both give the same entries bit for bit.
     """
     def __init__(self, shape, n_edges, tile, cap_mb):
         self.tile = tile
@@ -180,6 +197,8 @@ class _EdgeTables:
         self.bits = np.empty(0,np.uint64)
         self.used = self.direct = 0
         self.build_s = 0.
+        self.threads = build_threads()
+        self.builder = kernels.build_tiles if self.threads > 1 else kernels.build_tiles_serial
 
     def build(self, tile_id, measure_args):
         """Build tile_id and its unbuilt neighbours (A* spreads locally); past the cap, mark them direct."""
@@ -202,14 +221,26 @@ class _EdgeTables:
             self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
         slots = np.arange(self.used,need,dtype=np.int64)
         began = time.perf_counter()
-        kernels.build_tiles_serial(np.array(take,np.int64),slots,self.tile,self.ok,self.cost,self.bits,*measure_args)
+        self.builder(np.array(take,np.int64),slots,self.tile,self.ok,self.cost,self.bits,*measure_args)
         self.build_s += time.perf_counter()-began
         self.index.flat[take] = slots
         self.used = need
 
     def record(self):
-        return {"used":True,"tile":self.tile,"tiles_built":self.used,"tiles_direct":self.direct,
+        return {"used":True,"tile":self.tile,"threads":self.threads,"tiles_built":self.used,"tiles_direct":self.direct,
                 "build_s":round(self.build_s,3),"pool_mb":round(len(self.ok)*EDGE_ENTRY_BYTES/1024**2,1)}
+
+
+def measure_args(terrain, arrays, limits, weights, corridor=None):
+    """What kernels.build_tiles(_serial) take after the table arrays: terrain, corridor, library (pack), limits, weights."""
+    c, w = limits, weights
+    return (np.ascontiguousarray(terrain.elevation),terrain.blocked,terrain.streams,np.ascontiguousarray(terrain.gx),
+            np.ascontiguousarray(terrain.gy),float(terrain.dx),float(terrain.dy),
+            np.ascontiguousarray(corridor,dtype=bool) if corridor is not None else np.ones((1,1),bool),corridor is not None,
+            arrays["e_dr"],arrays["e_dc"],arrays["e_start"],arrays["e_len"],arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],
+            np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float),
+            np.array([w.grade,w.ascent,w.descent,w.side_slope,w.curvature,w.stream_crossing],float),
+            np.ascontiguousarray(terrain.lidar))
 
 
 def heading_index(angle, dx, dy, construction=True):
@@ -309,7 +340,6 @@ def search(terrain, start, goal, limits, weights, *,
     goal_h = goal_heading if construction and goal_heading is not None and goal_heading >= 0 else -1
     forbid = np.unique(np.asarray(list(forbid) if forbid is not None else [],np.int64))
     visits = np.zeros((min(rows,VISITS_SIDE),min(cols,VISITS_SIDE)) if live else (1,1),np.int32)
-    lidar = np.ascontiguousarray(terrain.lidar)
     def path_to(key):
         parents, edges = kernels.trace(store.keys,store.parent,store.edge,int(key))
         path = []
@@ -318,12 +348,8 @@ def search(terrain, start, goal, limits, weights, *,
             path.append(translated(segments[edge],(col*terrain.dx,r*terrain.dy)))
         return path
     last_live = began
-    mask = np.ascontiguousarray(corridor,dtype=bool) if corridor is not None else np.ones((1,1),bool)
-    elevation = np.ascontiguousarray(terrain.elevation)
-    gx, gy = np.ascontiguousarray(terrain.gx), np.ascontiguousarray(terrain.gy)
-    c = limits
-    limit_array = np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float)
-    weight_array = np.array([weights.grade,weights.ascent,weights.descent,weights.side_slope,weights.curvature,weights.stream_crossing],float)
+    args = measure_args(terrain,arrays,limits,weights,corridor)
+    elevation,_,_,gx,gy,_,_,mask,*_,limit_array,weight_array,lidar = args
     n_edges = len(arrays["e_len"])
     if arrays["e_len"].max()-1 > kernels.STEEP_BITS:
         tables, reason = None, f"primitives have more than {kernels.STEEP_BITS} sub-steps"
@@ -331,9 +357,6 @@ def search(terrain, start, goal, limits, weights, *,
         tables, reason = None, "off" if use_tables is False else f"grid under {EDGE_TABLE_MIN_CELLS} cells"
     else:
         tables, reason = _EdgeTables((rows,cols),n_edges,EDGE_TILE,min(EDGE_TABLE_MAX_MB,memory_limit_mb/4)), None
-    measure_args = (elevation,terrain.blocked,terrain.streams,gx,gy,float(terrain.dx),float(terrain.dy),mask,corridor is not None,
-                    arrays["e_dr"],arrays["e_dc"],arrays["e_start"],arrays["e_len"],arrays["px"],arrays["py"],
-                    arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,lidar)
     e_dist = kernels.edge_dists(arrays["px"],arrays["py"],arrays["e_start"],arrays["e_len"]) if tables else np.zeros(1)
     pending = np.full(64,-1,np.int64)
     no_index = np.zeros((1,1),np.int32)
@@ -370,7 +393,7 @@ def search(terrain, start, goal, limits, weights, *,
                                      tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending)
         if status == kernels.NEED_TILES:
             # A chunk cut short by a missing tile says nothing about the chunk budget.
-            tables.build(pending[0],measure_args)
+            tables.build(pending[0],args)
         else:
             # Aim for ~0.1 s per chunk so time, memory and cancellation stay responsive.
             elapsed = time.monotonic()-tick

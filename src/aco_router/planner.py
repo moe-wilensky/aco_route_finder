@@ -10,10 +10,10 @@ from scipy.ndimage import distance_transform_edt
 from rasterio.features import rasterize
 from rasterio.transform import Affine
 from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
-from .search import SearchResult, search, heading_index, decimate, primitive_keys
+from .search import SearchResult, search, heading_index, decimate, primitive_keys, set_threads
 from .settings import AUTO, PROFILES, Constraints, harder_profile
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
-from . import screen, validation
+from . import kernels, screen, validation
 
 # Route outcomes that move a route up to the next harder hiking profile.
 ESCALATE = ("infeasible", "corridor_exhausted", "time_limit")
@@ -940,6 +940,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
     requested = settings
     settings = replace(settings,memory_limit_mb=settings.memory_limit_mb or psutil.virtual_memory().available*.6/1024**2)
     began = time.monotonic()
+    threads = set_threads(settings.worker_count())
     refine_requested = requested.resolution_m==AUTO and not min_resolution_m
     phases = ["whole-area screen: relaxed forward/backward cost fields","incumbent: lattice A* in a band around the best relaxed route",
               "viable region and distinct corridors (alternatives)","lattice A* per corridor band, guided by the screen (never claims optimality)",
@@ -958,7 +959,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
                         f"; refinement adds up to one more time_limit_s, and each of up to {MAX_REFINE_RETRIES} re-solves around a stretch "
                         "the finer data reject adds one more")
     result = {"status":"preparing","settings":requested.to_dict(),"model":{"version":"4.0.0","graph":"16-heading state lattice" if settings.construction else "8-neighbor grid","steep_state_quantum_m":1,"phases":phases,"validator":validation.VERSION,
-              "budget":budget_note},
+              "budget":budget_note,"threading_layer":kernels.threading_layer(),"threads":threads},
               "routes":[],"warnings":["Hiking profiles are provisional planning presets; alignments require field assessment."]}
     native = 0.
     try:

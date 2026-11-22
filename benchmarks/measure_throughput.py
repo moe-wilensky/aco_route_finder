@@ -3,17 +3,19 @@
 Reads a square window around a point on a cached LiDAR GeoTIFF (cached data only), averages it to
 the search resolution, builds the primitive library for that spacing and turn radius, and times
 `_measure` over every edge of randomly chosen cells. `calls_per_s / edges_per_heading` is the
-expansion rate measuring alone allows. With --search-seconds > 0 a timed A* search across the
-window reports the expansion rate actually reached, once measuring every edge (`search`) and once
-with edge tables (`search_tables`, built by kernels.build_tiles_serial).
+expansion rate measuring alone allows. `build` times the edge-table build of a square block of
+--build-tiles tiles around the centre with the backend's builder. With --search-seconds > 0 a timed
+A* search across the window reports the expansion rate actually reached, once measuring every edge
+(`search`) and once with edge tables (`search_tables`).
 
-Backends: `serial` times `_measure` per call. `parallel` and `cuda` will time the edge-table build
-per cell once B1b (kernels.build_tiles) and C2 (the CUDA builder) exist.
+Backends: `serial` builds tables with kernels.build_tiles_serial (one thread), `parallel` with
+kernels.build_tiles on --threads threads (default: workers = auto). `cuda` needs the CUDA builder
+(plan step C2). `_measure` per call is always timed on one thread.
 
 Usage (from the project root):
     .venv/bin/python benchmarks/measure_throughput.py [--tif PATH] [--lat LAT --lon LON]
         [--resolution 2.09] [--radius 3] [--side-m 2400] [--cells 20000] [--profile advanced]
-        [--backend serial|parallel|cuda] [--search-seconds 20] [--seed 0]
+        [--backend serial|parallel|cuda] [--threads N] [--build-tiles 16] [--search-seconds 20] [--seed 0]
 Writes .trail-planner/benchmarks/measure-<time>.json and prints a summary.
 """
 import argparse
@@ -32,8 +34,8 @@ from pyproj import Transformer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"src"))
 from aco_router import kernels  # noqa: E402
-from aco_router.search import packed_library, search  # noqa: E402
-from aco_router.settings import PROFILES, Constraints, Weights  # noqa: E402
+from aco_router.search import EDGE_TILE, build_threads, measure_args, packed_library, search, set_threads  # noqa: E402
+from aco_router.settings import PROFILES, Constraints, Settings, Weights  # noqa: E402
 from aco_router.terrain import Terrain  # noqa: E402
 
 WORK_DIR = Path(".trail-planner")
@@ -98,6 +100,30 @@ def time_measure(terrain, arrays, limits, cells):
             "calls_per_s": round(calls/elapsed), "ns_per_call": round(elapsed/calls*1e9, 1)}
 
 
+def time_build(terrain, arrays, constraints, weights, count):
+    """Edge tables of a square block of about `count` tiles around the window centre, as search builds them."""
+    rows, cols = terrain.elevation.shape
+    tile_rows, tile_cols = -(-rows//EDGE_TILE), -(-cols//EDGE_TILE)
+    side = max(1, min(int(round(count**.5)), tile_rows, tile_cols))
+    r0, c0 = (tile_rows-side)//2, (tile_cols-side)//2
+    tiles = np.array([(r0+a)*tile_cols+c0+b for a in range(side) for b in range(side)], np.int64)
+    edges = len(arrays["e_len"])
+    size = len(tiles)*EDGE_TILE*EDGE_TILE*edges
+    out = (np.empty(size, np.uint8), np.empty(size), np.empty(size, np.uint64))
+    args = measure_args(terrain, arrays, constraints, weights)
+    threads = build_threads()
+    builder = kernels.build_tiles if threads > 1 else kernels.build_tiles_serial
+    builder(tiles[:1], np.zeros(1, np.int64), EDGE_TILE, *out, *args)  # compile outside the timing
+    began = time.perf_counter()
+    builder(tiles, np.arange(len(tiles), dtype=np.int64), EDGE_TILE, *out, *args)
+    elapsed = time.perf_counter()-began
+    cells = len(tiles)*EDGE_TILE*EDGE_TILE
+    return {"builder": builder.__name__, "threads": threads, "tiles": len(tiles), "cells": cells,
+            "elapsed_s": round(elapsed, 3), "s_per_tile": round(elapsed/len(tiles), 4),
+            "cells_per_s": round(cells/elapsed), "calls_per_s": round(cells*edges/elapsed),
+            "valid_pct": round(100*float(out[0].mean()), 2)}
+
+
 def time_search(terrain, constraints, weights, seconds, use_tables):
     """A* between two valid cells near opposite corners, stopped after `seconds`."""
     rows, cols = terrain.elevation.shape
@@ -123,14 +149,17 @@ def main():
     parser.add_argument("--cells", type=int, default=20000)
     parser.add_argument("--profile", default="advanced", choices=list(PROFILES), help="limits used while measuring")
     parser.add_argument("--backend", default="serial", choices=BACKENDS)
+    parser.add_argument("--threads", type=int, help="threads of the parallel backend (default: workers = auto)")
+    parser.add_argument("--build-tiles", type=int, default=16, help=f"tiles ({EDGE_TILE}x{EDGE_TILE} cells) in the timed table build")
     parser.add_argument("--search-seconds", type=float, default=20, help="timed A* search; 0 skips it")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=WORK_DIR/"benchmarks")
     args = parser.parse_args()
-    if args.backend == "parallel" and not hasattr(kernels, "build_tiles"):
-        parser.error("backend parallel needs kernels.build_tiles (plan step B1)")
     if args.backend == "cuda":
         parser.error("backend cuda needs the CUDA builder (plan step C2)")
+    if args.backend == "parallel" and not kernels.threading_layer():
+        parser.error("backend parallel needs a Numba threading layer (tbb or omp); none loaded")
+    threads = set_threads(1 if args.backend == "serial" else args.threads or Settings().worker_count())
 
     path = args.tif or first_lidar(WORK_DIR, args.side_m)
     dem, centre = read_window(path, args.lat, args.lon, args.side_m, args.resolution)
@@ -158,8 +187,9 @@ def main():
         "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         "tif": str(path), "centre_lonlat": [round(v, 6) for v in centre],
         "window": {"shape": list(dem.shape), "valid_pct": round(100*float(np.isfinite(dem).mean()), 1)},
-        "environment": {"cpu_count": os.cpu_count(), "numba": numba.__version__, "numba_threads": numba.get_num_threads()},
-        "library": library, "measure": measure,
+        "environment": {"cpu_count": os.cpu_count(), "numba": numba.__version__, "threading_layer": kernels.threading_layer(),
+                        "threads": threads},
+        "library": library, "measure": measure, "build": time_build(terrain, arrays, constraints, weights, args.build_tiles),
         "search": time_search(terrain, constraints, weights, args.search_seconds, False) if args.search_seconds > 0 else None,
         "search_tables": time_search(terrain, constraints, weights, args.search_seconds, True) if args.search_seconds > 0 else None,
     }
@@ -170,10 +200,14 @@ def main():
           f"{library['samples_mean']} samples mean, {library['samples_max']} max)")
     print(f"_measure [{args.backend}]: {measure['calls_per_s']:,} calls/s ({measure['ns_per_call']} ns/call, "
           f"{measure['valid_pct']}% valid) -> at most {measure['expansions_cap_per_s']:,} expansions/s")
+    b = report["build"]
+    print(f"table build [{b['builder']}, {b['threads']} thread(s), {report['environment']['threading_layer']}]: {b['tiles']} tiles in "
+          f"{b['elapsed_s']} s = {b['s_per_tile']} s/tile, {b['calls_per_s']:,} calls/s")
     for name, label in (("search", "A* search, measured"), ("search_tables", "A* search, edge tables")):
         if report[name]:
             s, t = report[name], report[name]["edge_tables"]
-            built = f", {t['tiles_built']} tiles built in {t['build_s']} s, {t['tiles_direct']} direct" if t["used"] else ""
+            built = (f", {t['tiles_built']} tiles built in {t['build_s']} s on {t['threads']} thread(s), "
+                     f"{t['tiles_direct']} direct" if t["used"] else "")
             print(f"{label}: {s['expanded']:,} expansions in {s['elapsed_s']} s = {s['expansions_per_s']:,}/s ({s['status']}{built})")
     print(f"wrote {out}")
 

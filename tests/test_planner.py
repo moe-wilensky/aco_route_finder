@@ -1816,3 +1816,87 @@ def test_live_view_does_not_change_the_table_search(monkeypatch):
     live = search(t, (2, 2), (27, 27), c, Weights(), use_tables=True, live=lambda visits, points: shots.append((visits, points)))
     _same_search(plain, live)
     assert shots and shots[-1][0].sum() > 0
+
+
+# --- Parallel tile builds (plan step B1b): kernels.build_tiles equals build_tiles_serial bit for bit --
+
+@pytest.fixture
+def numba_threads():
+    """search.set_threads, with the calling thread's Numba thread count restored afterwards."""
+    import numba
+    before = numba.get_num_threads()
+    yield search_module.set_threads
+    numba.set_num_threads(before)
+
+
+def _build_all(builder, terrain, c, w, corridor=None, tile=8):
+    """Every tile of the grid, in reverse order into shuffled slots, on zeroed tables."""
+    arrays = search_module.packed_library(terrain.dx, terrain.dy, c.min_turn_radius_m, True)[0]
+    rows, cols = terrain.elevation.shape
+    count = -(-rows//tile)*-(-cols//tile)
+    size = count*tile*tile*len(arrays['e_len'])
+    out = (np.zeros(size, np.uint8), np.zeros(size), np.zeros(size, np.uint64))
+    tiles = np.arange(count, dtype=np.int64)[::-1].copy()
+    slots = np.random.default_rng(0).permutation(count).astype(np.int64)
+    builder(tiles, slots, tile, *out, *search_module.measure_args(terrain, arrays, c, w, corridor))
+    return out
+
+
+@pytest.mark.parametrize('case', list(_table_cases()))
+def test_parallel_tile_builder_matches_serial_bit_for_bit(case, numba_threads):
+    from aco_router import kernels
+    terrain, _, _, c, w, kwargs = _table_cases()[case]
+    if kwargs.get('construction') is False:
+        c = replace(c, min_turn_radius_m=0)
+    assert numba_threads(4) == 4
+    corridors = [None]
+    if case == 'obstacle':
+        corridors.append(np.random.default_rng(1).random(terrain.elevation.shape) < .7)
+    for corridor in corridors:
+        serial = _build_all(kernels.build_tiles_serial, terrain, c, w, corridor)
+        parallel = _build_all(kernels.build_tiles, terrain, c, w, corridor)
+        assert serial[0].any() and serial[0].max() == 1
+        assert np.array_equal(serial[0], parallel[0])
+        assert np.array_equal(serial[1].view(np.uint64), parallel[1].view(np.uint64))
+        assert np.array_equal(serial[2], parallel[2])
+
+
+def test_table_search_is_the_same_on_one_and_many_threads(numba_threads, monkeypatch):
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    for case in ('steep_hillside', 'obstacle'):
+        terrain, start, goal, c, w, kwargs = _table_cases()[case]
+        measured = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=False, **kwargs)
+        for threads in (1, 4):
+            assert numba_threads(threads) == threads == search_module.build_threads()
+            tabled = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, **kwargs)
+            assert tabled.edge_tables['threads'] == threads
+            _same_search(measured, tabled)
+
+
+def test_tables_are_built_serially_without_a_threading_layer(numba_threads, monkeypatch):
+    from aco_router import kernels
+    assert kernels.threading_layer() in ('tbb', 'omp')  # tbb is a dependency on x86-64
+    monkeypatch.setattr(kernels, 'threading_layer', lambda: None)
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    assert numba_threads(8) == 1 and search_module.build_threads() == 1
+    terrain, start, goal, c, w, _ = _table_cases()['obstacle']
+    assert search(terrain, start, goal, c, w, use_tables=True).edge_tables['threads'] == 1
+
+
+def test_workers_setting(obstacle_settings, numba_threads, tmp_path):
+    import numba
+    import psutil
+    from aco_router import kernels
+    ini = Settings.from_ini('config.ini.template')
+    assert ini.workers == 'auto' and ini.worker_count() == max(1, psutil.cpu_count(logical=True)-1)
+    assert Settings.from_dict({'workers': 3}).worker_count() == 3
+    (tmp_path/'w.ini').write_text('[planner]\nworkers = 2\n')
+    assert Settings.from_ini(tmp_path/'w.ini').workers == 2
+    for value in (0, -1, 1.5, True, 'two'):
+        with pytest.raises(ValueError):
+            Settings.from_dict({'workers': value})
+    (tmp_path/'w.ini').write_text('[planner]\nworkers = two\n')
+    with pytest.raises(ValueError):
+        Settings.from_ini(tmp_path/'w.ini')
+    result = find_routes(replace(obstacle_settings, workers=2))
+    assert result['model']['threading_layer'] == kernels.threading_layer() and result['model']['threads'] == 2 == numba.get_num_threads()

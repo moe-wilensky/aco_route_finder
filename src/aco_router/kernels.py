@@ -9,10 +9,14 @@ memory, cancellation and progress checks, to grow storage, and to build edge tab
 Edge tables (search.py, `use_tables`) hold `_measure`'s outcome per (origin cell, edge) for tiles
 of cells: `ok`, the weighted step cost and a bit per sub-step steeper than the sustained grade.
 A search looks them up instead of measuring; both paths give identical costs and expansions.
+build_tiles fills them on numba.get_num_threads() threads; it needs a threading layer
+(threading_layer()), else search.py builds them with build_tiles_serial.
 """
+import functools
 import math
+import numba
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 RUNNING, IMPROVED, EXHAUSTED, PROVED, GROW, NEED_TILES = 0, 1, 2, 3, 4, 5
 # tile_index values: a tile not built yet, or one left to direct measuring (table pool full).
@@ -250,6 +254,45 @@ def _advance(steep, recovery, is_steep, d, limits):
 
 
 @njit(cache=True)
+def _build_cells(k, first, last, tiles, slots, tile, t_ok, t_cost, t_bits,
+                 elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                 e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar):
+    """Table entries of tiles[k]'s local cells first..last-1 (own scratch, so calls may run in parallel)."""
+    rows, cols = elevation.shape
+    n_edges = len(e_len)
+    tile_cols = (cols + tile - 1) // tile
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    dist = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    tr, tc = tiles[k] // tile_cols, tiles[k] % tile_cols
+    for local in range(first, last):
+        r, c = tr * tile + local // tile, tc * tile + local % tile
+        at = (slots[k] * tile * tile + local) * n_edges
+        for e in range(n_edges):
+            t_ok[at + e] = 0
+            if r >= rows or c >= cols:
+                continue
+            nr, nc = r + e_dr[e], c + e_dc[e]
+            if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
+                continue
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
+                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
+            if not ok:
+                continue
+            bits = np.uint64(0)
+            for i in range(n - 1):
+                if _is_steep(z[i + 1] - z[i], dist[i], limits):
+                    bits |= np.uint64(1) << np.uint64(i)
+            t_ok[at + e] = 1
+            t_cost[at + e] = _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
+            t_bits[at + e] = bits
+
+
+@njit(cache=True, nogil=True)
 def build_tiles_serial(tiles, slots, tile, t_ok, t_cost, t_bits,
                        elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
                        e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar):
@@ -260,39 +303,42 @@ def build_tiles_serial(tiles, slots, tile, t_ok, t_cost, t_bits,
     them. Cells off the grid, edges whose target is off the grid or blocked, and edges _measure
     rejects (corridor included) get ok = 0.
     """
-    rows, cols = elevation.shape
-    n_edges = len(e_len)
-    tile_cols = (cols + tile - 1) // tile
-    buf = int(e_len.max())
-    z = np.empty(buf)
-    dist = np.empty(buf)
-    wet = np.zeros(buf, np.bool_)
-    nr_ = np.empty(buf, np.int64)
-    nc_ = np.empty(buf, np.int64)
     for k in range(len(tiles)):
-        tr, tc = tiles[k] // tile_cols, tiles[k] % tile_cols
-        for local in range(tile * tile):
-            r, c = tr * tile + local // tile, tc * tile + local % tile
-            at = (slots[k] * tile * tile + local) * n_edges
-            for e in range(n_edges):
-                t_ok[at + e] = 0
-                if r >= rows or c >= cols:
-                    continue
-                nr, nc = r + e_dr[e], c + e_dc[e]
-                if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
-                    continue
-                ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, n = _measure(
-                    r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
-                    e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
-                if not ok:
-                    continue
-                bits = np.uint64(0)
-                for i in range(n - 1):
-                    if _is_steep(z[i + 1] - z[i], dist[i], limits):
-                        bits |= np.uint64(1) << np.uint64(i)
-                t_ok[at + e] = 1
-                t_cost[at + e] = _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
-                t_bits[at + e] = bits
+        _build_cells(k, 0, tile * tile, tiles, slots, tile, t_ok, t_cost, t_bits,
+                     elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                     e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar)
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def build_tiles(tiles, slots, tile, t_ok, t_cost, t_bits,
+                elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar):
+    """build_tiles_serial on numba.get_num_threads() threads, one tile row per iteration; the same
+    entries bit for bit (each entry is computed by the same code from the same inputs)."""
+    for j in prange(len(tiles) * tile):
+        row = j % tile
+        _build_cells(j // tile, row * tile, (row + 1) * tile, tiles, slots, tile, t_ok, t_cost, t_bits,
+                     elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                     e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk, limits, weights, lidar)
+
+
+@njit(parallel=True, cache=True)
+def _parallel_probe(n):
+    total = 0
+    for i in prange(n):
+        total += i
+    return total
+
+
+@functools.cache
+def threading_layer():
+    """The threading layer parallel kernels run on (NUMBA_THREADING_LAYER, which aco_router/__init__.py
+    defaults to "threadsafe": tbb, else omp), or None when none loads (tables are then built serially)."""
+    try:
+        _parallel_probe(2)
+    except Exception:  # numba raises ValueError when no layer of the requested kind loads
+        return None
+    return numba.threading_layer()
 
 
 @njit(cache=True, inline="always")
