@@ -375,7 +375,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     hfield at the cell (screen.heuristic_field), which guides but is not proven admissible.
     With use_tables, edges from a cell are looked up in its tile's table (build_tiles_serial);
     when the heap top is about to be expanded and its tile is TILE_MISSING, the chunk stores the
-    tile id in pending[0] and returns NEED_TILES without popping. TILE_DIRECT tiles are measured.
+    tile id in pending[0] and returns NEED_TILES without popping (a stale heap top is discarded first,
+    as it would be after the pop, so no tile is built for it). TILE_DIRECT tiles are measured.
     """
     rows, cols = elevation.shape
     z_goal = elevation[goal_r, goal_c]
@@ -405,6 +406,10 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             status = GROW
             break
         if use_tables and hf[0] < best:
+            if gvals[find(keys, hk[0])] != hg[0]:
+                _pop(hf, hg, hk, hs, heap_n)
+                heap_n -= 1
+                continue
             cell = hk[0] // (n_rec * n_steep * n_heading)
             tid_r, tid_c = (cell // width) // tile, (cell % width) // tile
             if tile_index[tid_r, tid_c] == TILE_MISSING:

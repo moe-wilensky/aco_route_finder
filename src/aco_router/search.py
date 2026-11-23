@@ -191,7 +191,8 @@ class _EdgeTables:
     """Per-search tables of _measure outcomes for tiles of EDGE_TILE x EDGE_TILE cells.
 
     index holds each tile's pool slot (kernels.TILE_MISSING until built, kernels.TILE_DIRECT once
-    the pool is full). The pool grows by doubling up to cap_mb. Tiles are built on build_threads()
+    the pool is full). The pool grows by doubling up to cap_mb and the grid's tile count; freeze() stops
+    it where it is (a growth that would cross a memory limit). Tiles are built on build_threads()
     threads (kernels.build_tiles), serially on one; both give the same entries bit for bit.
     """
     def __init__(self, shape, n_edges, tile, cap_mb):
@@ -207,11 +208,19 @@ class _EdgeTables:
         self.threads = build_threads()
         self.builder = kernels.build_tiles if self.threads > 1 else kernels.build_tiles_serial
 
+    def _slots(self):
+        """Pool slots after the next doubling: at least 8, at most the cap and the grid's tiles."""
+        return min(self.max_slots,self.index.size,max(self.used+1,2*self.used,8))
+
     def growth(self):
         """Bytes the next build would allocate for a larger pool (the old pool stays alive while it is copied)."""
         if self.used >= self.max_slots or self.used < len(self.ok)//self.per_slot:
             return 0
-        return min(self.max_slots,max(self.used+1,2*self.used,8))*self.per_slot*EDGE_ENTRY_BYTES
+        return self._slots()*self.per_slot*EDGE_ENTRY_BYTES
+
+    def freeze(self):
+        """Keep the pool at its size: this and every later unbuilt tile is measured directly (TILE_DIRECT)."""
+        self.max_slots = self.used
 
     def build(self, tile_id, measure_args):
         """Build tile_id alone (its neighbours too cost more than they save on 1-15 threads: A* never
@@ -222,8 +231,7 @@ class _EdgeTables:
             self.direct += 1
             return
         if self.used == len(self.ok)//self.per_slot:
-            slots = min(self.max_slots,max(self.used+1,2*self.used,8))
-            extra = slots*self.per_slot-len(self.ok)
+            extra = self._slots()*self.per_slot-len(self.ok)
             self.ok = np.concatenate([self.ok,np.empty(extra,np.uint8)])
             self.cost = np.concatenate([self.cost,np.empty(extra)])
             self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
@@ -312,8 +320,9 @@ def search(terrain, start, goal, limits, weights, *,
     run side by side: when it trips, memory_event (a threading.Event shared by them) is set, and
     every search that sees it set stops with memory_limit. Before the hash table, heap or edge-table
     pool grows, the search checks that its own arrays plus the new ones (both alive while the old are
-    copied) fit memory_limit_mb and that the RSS plus the new ones stays under rss_limit_mb; otherwise it
-    stops with memory_limit instead of growing. time_up() true also ends it with time_limit (a budget
+    copied) fit memory_limit_mb and that the RSS plus the new ones stays under rss_limit_mb; otherwise a
+    hash table or heap growth stops it with memory_limit, and a pool growth freezes the pool instead (the
+    tiles it cannot hold are measured directly, so the search goes on unchanged). time_up() true also ends it with time_limit (a budget
     that changes while it runs, e.g. a parallel refinement piece's).
     """
     began = time.monotonic()
@@ -422,11 +431,14 @@ def search(terrain, start, goal, limits, weights, *,
         result.expanded = int(scalars[kernels.EXPANDED])
         result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
         if status in (kernels.NEED_TILES,kernels.GROW):
-            # Growing allocates the new arrays while the old ones are alive: stop instead if that would cross a limit.
+            # Growing allocates the new arrays while the old ones are alive: if that would cross a limit, measure
+            # the remaining tiles directly instead of growing the pool, or stop instead of growing the store.
             extra = (tables.growth() if status==kernels.NEED_TILES else
                      store.growth(int(scalars[kernels.COUNT]),int(scalars[kernels.HEAP_N]),max_edges))/1024**2
             if extra and (own+extra > memory_limit_mb or process.memory_info().rss/1024**2+extra > rss_limit_mb):
-                result.status = "memory_limit"; break
+                if status == kernels.GROW:
+                    result.status = "memory_limit"; break
+                tables.freeze()
         if status == kernels.NEED_TILES:
             # A chunk cut short by a missing tile says nothing about the chunk budget.
             tables.build(pending[0],args)

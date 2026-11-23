@@ -147,7 +147,8 @@ class Settings:
     seam_slope_tolerance_pct: float = 2
     seam_correction_m: float = 300
     live_view: bool = True
-    # CPU threads for searches (edge-table builds); auto = logical CPUs - 1, 1 = serial.
+    # CPU threads for searches; auto = logical CPUs - 1, 1 = serial. Also how many corridor bands and refinement
+    # pieces run at once (planner.corridor_workers) and how memory_limit_mb is shared between them (worker_memory).
     workers: int | str = AUTO
 
     def __post_init__(self):

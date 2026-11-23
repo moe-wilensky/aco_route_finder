@@ -164,7 +164,8 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
             entry = solved_in(wider,deadline,incumbent,f"corridor {c['id']+1} of {len(corridors)} (wider band)",run)
             entry["widened"] = True
         # Recorded before the owner's entry may become `first`, so parallel_corridors re-solves a memory-limited owner too.
-        limited = {"memory_limited":True} if entry["found"].status=="memory_limit" else {}
+        # A task that ends after the shared RSS trip may have skipped its wider band or loop repair: re-solved as well.
+        limited = {"memory_limited":True} if entry["found"].status=="memory_limit" or memory_tripped(run) else {}
         if c is owner and not usable(entry["found"]):
             entry = first
         return entry|{"corridor":c}|limited
@@ -230,6 +231,12 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
     return solved, record
 
 
+def memory_tripped(run):
+    """True when run (a parallel task's, parallel_tasks) has seen the shared RSS valve trip: whatever the task
+    finished with may have been cut short by it, so it is re-done alone with the full limit."""
+    return bool(run) and run["memory"]["memory_event"].is_set()
+
+
 def worker_memory(settings, workers):
     """(memory_limit_mb, rss_limit_mb) of each parallel task (corridor or refinement lane): its share of
     the limit for its searches' own arrays, the full limit for the process RSS."""
@@ -253,7 +260,10 @@ def parallel_tasks(items, solve, settings, workers, cancelled, progress, live, p
     own_mb, rss_mb = worker_memory(settings,workers)
     memory = {"memory_limit_mb":own_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event}
     stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
-    status = lambda: phase(state["done"],sorted(state["running"].values()))
+    def status():
+        with lock:
+            done, running = state["done"], sorted(state["running"].values())
+        return phase(done,running)
     def task(i, item):
         set_threads(threads)  # per Python thread in Numba
         if stopped():
@@ -876,7 +886,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             outcomes = parallel_pieces(pairs,[along[v]-along[u] for u,v in pairs],search_piece,settings,workers,deadline,stretch_end,cancelled,
                                        progress,live_for(fine_terrain,meta_f),f"refining {info['label']} stretch {km}",later_m=remaining_length)
             cut_short = merge_pieces(pairs,outcomes,search_piece,keep,lambda u,piece,v: compose(accepted,cursor,new+[(u,piece,v)]),
-                                     new,settings,metadata,deadline,stretch_end,cancelled)
+                                     new,settings,metadata,stretch_end,cancelled)
         failed = [o for o in record["pieces"] if o.get("status")!="refined"]
         if cut_short:
             record["unmeasured"] = True
@@ -939,8 +949,10 @@ def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, s
     for those not started). So the stretch's pieces together never exceed its serial share (to
     stretch_end), and with later_m = 0 piece i gets (B - T_before_i) x l_i / L_from_i of the stretch's time B.
     budget is a callable giving the piece's start plus that allowance now, so a piece stops (time_limit)
-    once the earlier pieces have used what the serial loop would have left it. Returns the outcomes in
-    piece order, None for a piece never started (cancel, the refinement deadline, or the RSS trip)."""
+    once the earlier pieces have used what the serial loop would have left it; a piece whose allowance is
+    already used up when its lane reaches it is not started. A piece that ends after the shared RSS trip is
+    marked memory_limited (merge_pieces re-runs it). Returns the outcomes in piece order, None for a piece
+    never started (cancel, the refinement deadline, no allowance left, or the RSS trip)."""
     outcomes = [None]*len(pairs)
     time_s = max(0.,deadline-time.monotonic())
     after = np.cumsum(np.asarray(lengths,float)[::-1])[::-1]+later_m
@@ -953,10 +965,15 @@ def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, s
         for i in mine:
             if run["cancelled"]() or time.monotonic() >= deadline:
                 return
-            run["focus"](i)
             started[i] = time.monotonic()
+            if piece_end(i) <= started[i]:
+                started[i] = None  # the serial loop would have left it no time
+                continue
+            run["focus"](i)
             try:
                 outcomes[i] = search_piece(*pairs[i],lambda i=i: piece_end(i),[],run)
+                if memory_tripped(run):
+                    outcomes[i]["memory_limited"] = True
             finally:
                 finished[i] = time.monotonic()
     phase = lambda done,running: f"{label}: {sum(o is not None for o in outcomes)}/{len(pairs)} pieces searched, {len(running)} running"
@@ -964,22 +981,23 @@ def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, s
     return outcomes
 
 
-def merge_pieces(pairs, outcomes, search_piece, keep, composite, new, settings, metadata, deadline, stretch_end, cancelled):
+def merge_pieces(pairs, outcomes, search_piece, keep, composite, new, settings, metadata, stretch_end, cancelled):
     """Merge phase of a parallel stretch, in piece order. A piece found against the coarse route is kept when
     composite(u, piece, v) (the pieces accepted so far, `new`, plus this one) passes describe_route. A piece
     that fails it, one whose composite check already failed against the coarse route, one that hit its
-    memory share (memory_limited, even when its incumbent was accepted) and one the RSS trip kept from
-    starting are re-run as the serial loop runs them (search_piece with `new`: today's barrier and
+    memory share or ended after the RSS trip (memory_limited, even when its incumbent was accepted) and one
+    never started are re-run as the serial loop runs them (search_piece with `new`: today's barrier and
     acceptance) on the time left before stretch_end; their records carry rerun: "merge", "memory_limit" or
-    "not_started". Without time left, a memory-limited piece keeps what it found (merge-checked) and a piece
-    that fails the merge stays coarse. keep(u, v, outcome) records each piece as the serial loop does.
-    Returns cut_short: a piece was never started before the deadline or a cancel."""
+    "not_started". Without time left, a memory-limited piece keeps what it found (merge-checked), a piece
+    that fails the merge stays coarse and a piece never started is skipped, as the serial loop stops at
+    its deadline. keep(u, v, outcome) records each piece as the serial loop does.
+    Returns cut_short: a piece was never searched (no time left, or a cancel)."""
     cut_short = False
     time_left = lambda: not cancelled() and time.monotonic() < stretch_end
     for (u,v),outcome in zip(pairs,outcomes):
         rerun, reason = None, None
         if outcome is None:
-            if cancelled() or time.monotonic() >= deadline:
+            if not time_left():
                 cut_short = True
                 continue
             rerun = "not_started"

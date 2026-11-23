@@ -24,16 +24,17 @@ import os
 from pathlib import Path
 import sys
 import time
-import numba
-from numba import njit
-import numpy as np
-import rasterio
-from rasterio.enums import Resampling
-from rasterio.windows import from_bounds
-from pyproj import Transformer
 
+# aco_router sets the Numba threading-layer default, which Numba reads when it is first imported.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"src"))
 from aco_router import kernels  # noqa: E402
+import numba  # noqa: E402
+from numba import njit  # noqa: E402
+import numpy as np  # noqa: E402
+import rasterio  # noqa: E402
+from rasterio.enums import Resampling  # noqa: E402
+from rasterio.windows import from_bounds  # noqa: E402
+from pyproj import Transformer  # noqa: E402
 from aco_router.search import EDGE_TILE, build_threads, measure_args, packed_library, search, set_threads  # noqa: E402
 from aco_router.settings import PROFILES, Constraints, Settings, Weights  # noqa: E402
 from aco_router.terrain import Terrain  # noqa: E402

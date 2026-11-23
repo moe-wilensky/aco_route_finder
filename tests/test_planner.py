@@ -1992,9 +1992,10 @@ def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatc
     run = lambda **kw: search(t, *args, c, DISTANCE, construction=False, heuristic=False, **({'use_tables': False} | kw))
     assert run(memory_limit_mb=7, rss_limit_mb=1e9).status == 'memory_limit'
     assert run(memory_limit_mb=9, rss_limit_mb=1e9).status == 'valid'
-    # The first edge-table pool (two 0.53 MiB tiles under a 4.5 MiB limit) would not fit beside the store: never allocated.
+    # The first edge-table pool (eight 0.53 MiB tiles under a 4.5 MiB limit) would not fit beside the store: never
+    # allocated, the tiles are measured directly, and the store's growth still stops the search.
     tables = run(memory_limit_mb=4.5, rss_limit_mb=1e9, use_tables=True)
-    assert tables.status == 'memory_limit' and tables.edge_tables['pool_mb'] == 0
+    assert tables.status == 'memory_limit' and tables.edge_tables['pool_mb'] == 0 and tables.edge_tables['tiles_direct'] > 0
     assert run(memory_limit_mb=1e9, rss_limit_mb=1e9, use_tables=True).edge_tables['pool_mb'] > 0
     # The process RSS plus the new arrays must stay under rss_limit_mb (RSS fixed at 1000 MiB here).
     class Process:
@@ -2003,6 +2004,32 @@ def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatc
     monkeypatch.setattr(search_module.psutil, 'Process', Process)
     assert run(memory_limit_mb=1e9, rss_limit_mb=1003).status == 'memory_limit'
     assert run(memory_limit_mb=1e9, rss_limit_mb=1005).status == 'valid'
+
+
+def test_a_pool_growth_past_a_memory_limit_measures_tiles_directly(monkeypatch):
+    # A pool that cannot grow within memory_limit_mb (never allocated) or rss_limit_mb (frozen after its first
+    # eight tiles) leaves the remaining tiles measured directly: the search goes on to the same route.
+    from aco_router import search as search_module
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    terrain, start, goal, c, w, _ = _table_cases()['obstacle']
+    measured = search(terrain, start, goal, c, w, use_tables=False)
+    store_mb = search_module._Store().nbytes/1024**2
+    slot_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[0]['e_len'])*search_module.EDGE_ENTRY_BYTES/1024**2
+    never = search(terrain, start, goal, c, w, use_tables=True, memory_limit_mb=store_mb+4*slot_mb, rss_limit_mb=1e9)
+    assert never.edge_tables['tiles_built'] == 0 and never.edge_tables['tiles_direct'] > 0
+    _same_search(measured, never)
+    class Process:
+        def memory_info(self):
+            return type('info', (), {'rss': 1000*1024**2})()
+    monkeypatch.setattr(search_module.psutil, 'Process', Process)
+    frozen = search(terrain, start, goal, c, w, use_tables=True, memory_limit_mb=1e9, rss_limit_mb=1000+12*slot_mb)
+    assert frozen.edge_tables['tiles_built'] == 8 and frozen.edge_tables['tiles_direct'] > 0
+    _same_search(measured, frozen)
+    # The first pool holds no more slots than the grid has tiles (2 x 2 of 32 cells).
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 32)
+    small = search(terrain, start, goal, c, w, use_tables=True)
+    assert round(small.edge_tables['pool_mb']/(16*slot_mb)) == 4  # 16 x the 8-cell slot; not the minimum of 8
+    _same_search(measured, small)
 
 
 def test_search_time_up_ends_with_time_limit():
@@ -2042,6 +2069,33 @@ def test_memory_limited_parallel_corridors_are_resolved_alone(three_corridor_set
     # Every corridor, the incumbent's owner included, was re-solved alone; none was dropped.
     assert set(marks) == ({'memory_limit'} if trip == 'own' else {'memory_limit', 'not_started'})
     assert all(e['resolved_alone'] is None for e in serial['screen']['corridor_results'])
+
+
+def test_a_corridor_finishing_after_the_rss_trip_is_resolved_alone(three_corridor_settings, numba_threads, monkeypatch):
+    # The valve trips just as a corridor's first search ends exhausted: its wider band is skipped (the run is
+    # stopping), so the corridor is re-solved alone, as are the others the trip stopped or kept from starting.
+    import threading
+    from aco_router import kernels, planner
+    if kernels.threading_layer() not in ('tbb', 'omp'):
+        pytest.skip('corridors run in parallel only on tbb or omp')
+    serial = find_routes(replace(three_corridor_settings, workers=1))
+    real, lock, fired = planner.solve_route, threading.Lock(), []
+    def solve_route(*args, **kwargs):
+        found, attempts = real(*args, **kwargs)
+        with lock:
+            fire = threading.current_thread().name.startswith('corridor') and not fired
+            if fire:
+                fired.append(True)
+        if fire:
+            found.status, found.metrics, found.segments = 'corridor_exhausted', None, []
+            kwargs['memory']['memory_event'].set()
+        return found, attempts
+    monkeypatch.setattr(planner, 'solve_route', solve_route)
+    parallel = find_routes(replace(three_corridor_settings, workers=4))
+    assert fired and parallel['screen']['corridor_workers'] == 4
+    assert _corridor_view(parallel) == _corridor_view(serial)
+    assert all(e['resolved_alone'] in ('memory_limit', 'not_started') for e in parallel['screen']['corridor_results'])
+    assert 'memory_limit' in {e['resolved_alone'] for e in parallel['screen']['corridor_results']}
 
 
 # --- Refinement pieces in parallel (plan step B3) -----------------------------------------------
@@ -2244,3 +2298,65 @@ def test_memory_limited_parallel_pieces_are_re_run_with_the_full_limit(two_tier,
     marks = {p.get('rerun') for p in _stretch(parallel)['pieces']}
     assert marks == {'memory_limit'} if trip == 'own' else marks <= {'memory_limit', 'not_started'} and None not in marks
     assert _refinement_view(parallel) == _refinement_view(serial)
+
+
+def test_a_piece_stopped_by_the_rss_trip_before_its_search_is_re_run(two_tier, numba_threads, monkeypatch):
+    # The valve trips after a lane has started a piece but before its first search (while its field is computed):
+    # the piece ends without searching, so it is marked memory_limited and re-run in the merge with the full limit.
+    import threading
+    _parallel_layer()
+    from aco_router import planner
+    serial = find_routes(two_tier(workers=1))
+    real, lock, fired = planner._search_piece, threading.Lock(), []
+    def search_piece(*args):
+        run = args[-1]
+        with lock:
+            fire = threading.current_thread().name.startswith('piece') and not fired
+            if fire:
+                fired.append(True)
+        if fire:
+            run['memory']['memory_event'].set()
+        return real(*args)
+    monkeypatch.setattr(planner, '_search_piece', search_piece)
+    parallel = find_routes(two_tier(workers=4))
+    pieces = _stretch(parallel)['pieces']
+    assert fired and 'memory_limit' in {p.get('rerun') for p in pieces} and None not in {p.get('rerun') for p in pieces}
+    assert not any(p.get('reason') == 'refinement time ran out' for p in pieces)
+    assert _refinement_view(parallel) == _refinement_view(serial)
+
+
+def test_a_piece_left_no_time_by_the_pieces_before_it_is_not_searched(two_tier, numba_threads, monkeypatch):
+    # Three pieces in two lanes; pieces 0 and 1 overrun (0.6 D and 1.1 D of the stretch's time D). When lane 0
+    # reaches piece 2 they have used 1.2 D, so the serial loop would leave it nothing: it is not started, and with
+    # the stretch's time gone by the merge it stays unsearched, so the attempt counts the stretch unmeasured.
+    import threading
+    _parallel_layer()
+    from aco_router import planner
+    monkeypatch.setattr(planner, 'REFINE_PIECE_M', 250)
+    settings = lambda **extra: two_tier(time_limit_s=3, **extra)
+    real, calls = planner._search_piece, []
+    def record_cuts(*args):
+        calls.append(args[:2])
+        return real(*args)
+    monkeypatch.setattr(planner, '_search_piece', record_cuts)
+    find_routes(settings(workers=1))
+    cuts = sorted(set(calls))
+    assert len(cuts) == 3
+    began, seen = {}, []
+    def search_piece(*args):
+        seen.append((threading.current_thread().name, cuts.index(args[:2])))
+        if threading.current_thread().name.startswith('piece'):
+            time.sleep({0: .6, 1: 1.1}.get(cuts.index(args[:2]), 0)*began['D'])
+        return real(*args)
+    real_parallel = planner.parallel_pieces
+    def parallel_pieces(pairs, lengths, search_piece_, settings_, workers, deadline, *rest, **kwargs):
+        began['D'] = deadline-time.monotonic()
+        return real_parallel(pairs, lengths, search_piece_, settings_, workers, deadline, *rest, **kwargs)
+    monkeypatch.setattr(planner, '_search_piece', search_piece)
+    monkeypatch.setattr(planner, 'parallel_pieces', parallel_pieces)
+    result = find_routes(settings(workers=2))
+    attempt = result['search']['refinement'][0]
+    stretch = attempt['stretches'][0]
+    assert stretch['piece_workers'] == 2 and stretch['unmeasured'] and attempt['unmeasured'] == 1
+    assert sorted(i for _, i in seen) == [0, 1]  # piece 2 was never searched, in a lane or the merge
+    assert len(stretch['pieces']) == 2 and 'refinement time ran out before every piece was checked' in stretch['reason']
