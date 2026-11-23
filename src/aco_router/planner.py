@@ -874,7 +874,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             remaining_length = max(remaining_length-length,1e-9)
             record["piece_workers"] = workers
             outcomes = parallel_pieces(pairs,[along[v]-along[u] for u,v in pairs],search_piece,settings,workers,deadline,stretch_end,cancelled,
-                                       progress,live_for(fine_terrain,meta_f),f"refining {info['label']} stretch {km}")
+                                       progress,live_for(fine_terrain,meta_f),f"refining {info['label']} stretch {km}",later_m=remaining_length)
             cut_short = merge_pieces(pairs,outcomes,search_piece,keep,lambda u,piece,v: compose(accepted,cursor,new+[(u,piece,v)]),
                                      new,settings,metadata,deadline,stretch_end,cancelled)
         failed = [o for o in record["pieces"] if o.get("status")!="refined"]
@@ -928,25 +928,37 @@ def piece_field(terrain, stretch, goal, width, limits, weights):
     return h
 
 
-def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, stretch_end, cancelled, progress, live, label):
+def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, stretch_end, cancelled, progress, live, label, later_m=0.):
     """Parallel phase of a stretch: its pieces (pairs of cut vertices) dealt round-robin into `workers` lanes
     (piece i to lane i mod workers) on parallel_tasks, each lane running its pieces in order, every piece
     against the coarse route only (search_piece(u, v, budget, [], run): no other fine piece in its barrier or
-    composite check). Budgets: a lane splits the time to stretch_end (the stretch's serial share) by length
-    as the serial loop does, piece i getting (stretch_end - now) x l_i / (length of the lane's pieces from i
-    on). So each piece gets at least the serial loop's worst case (stretch time x l_i / stretch length), a
-    lane of one piece may use all of it, and no lane runs past stretch_end. Returns the outcomes in piece
-    order, None for a piece never started (cancel, the refinement deadline, or the RSS trip)."""
+    composite check). Budgets are the serial loop's, evaluated live: with D the refinement time left when
+    the stretch starts (to deadline), piece i may run (D - T_before_i) x l_i / (L_from_i + later_m) seconds,
+    where L_from_i is the length of pieces i, i+1, ..., later_m the length still to refine after this
+    stretch, and T_before_i sums the runtimes of pieces 0..i-1 (the elapsed time of those still running, 0
+    for those not started). So the stretch's pieces together never exceed its serial share (to
+    stretch_end), and with later_m = 0 piece i gets (B - T_before_i) x l_i / L_from_i of the stretch's time B.
+    budget is a callable giving the piece's start plus that allowance now, so a piece stops (time_limit)
+    once the earlier pieces have used what the serial loop would have left it. Returns the outcomes in
+    piece order, None for a piece never started (cancel, the refinement deadline, or the RSS trip)."""
     outcomes = [None]*len(pairs)
+    time_s = max(0.,deadline-time.monotonic())
+    after = np.cumsum(np.asarray(lengths,float)[::-1])[::-1]+later_m
+    started, finished = [None]*len(pairs), [None]*len(pairs)
+    def piece_end(i):
+        now = time.monotonic()
+        used = sum((finished[j] or now)-started[j] for j in range(i) if started[j] is not None)
+        return min(started[i]+max(0.,time_s-used)*min(lengths[i]/max(after[i],1e-9),1.),stretch_end)
     def lane(mine, run):
-        left = sum(lengths[i] for i in mine)
         for i in mine:
             if run["cancelled"]() or time.monotonic() >= deadline:
                 return
             run["focus"](i)
-            budget = max(0.,stretch_end-time.monotonic())*min(lengths[i]/max(left,1e-9),1.)
-            left -= lengths[i]
-            outcomes[i] = search_piece(*pairs[i],budget,[],run)
+            started[i] = time.monotonic()
+            try:
+                outcomes[i] = search_piece(*pairs[i],lambda i=i: piece_end(i),[],run)
+            finally:
+                finished[i] = time.monotonic()
     phase = lambda done,running: f"{label}: {sum(o is not None for o in outcomes)}/{len(pairs)} pieces searched, {len(running)} running"
     parallel_tasks([list(range(m,len(pairs),workers)) for m in range(workers)],lane,settings,workers,cancelled,progress,live,phase,"piece")
     return outcomes
@@ -997,7 +1009,9 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     fine_h (the screen's cost-to-goal upsampled to the fine grid) guides it: the cost from x to the piece's end
     v is at least B(x) - B(v), so max(0, fine_h - fine_h[v]) is the screen's estimate. The larger of that
     and piece_field (the relaxed field on the fine data itself) is the heuristic. run (a parallel lane,
-    parallel_tasks) replaces cancelled, progress and live and adds the memory split."""
+    parallel_tasks) replaces cancelled, progress and live and adds the memory split. budget is the piece's
+    time in seconds, or (parallel_pieces) a callable giving the monotonic time it must stop by, which may move
+    earlier while the piece runs: the searches then stop with time_limit once it has passed."""
     run = run or {}
     cancelled, progress = run.get("cancelled",cancelled), run.get("progress",progress)
     live = run["live"] if "live" in run else live_for(fine_terrain,meta_f)
@@ -1027,7 +1041,11 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     stretch = line[(line_along >= lo-1e-9) & (line_along <= hi+1e-9)]+offset
     h_start = None if u==0 else heading_index(headings[u],dx,dy,settings.construction)
     h_goal = None if v==last else heading_index(headings[v],dx,dy,settings.construction)
-    deadline = time.monotonic()+budget
+    if callable(budget):
+        deadline, time_up = budget, lambda: time.monotonic() >= budget()
+    else:
+        stop_at = time.monotonic()+budget
+        deadline, time_up = (lambda: stop_at), None
     piece_h = None
     if fine_h is not None and (v == last or fine_h[goal_f] > 0):
         piece_h = np.where(fine_h > 0, np.maximum(fine_h-fine_h[goal_f], 0.), 0.)
@@ -1064,7 +1082,7 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         return False
     # Each attempt gets all the time left: only an exhausted corridor (fast) moves on to a wider one.
     for multiplier in REFINE_CORRIDOR_MULTIPLIERS:
-        remaining = max(0.,deadline-time.monotonic())
+        remaining = max(0.,deadline()-time.monotonic())
         if cancelled() or remaining <= 0:
             outcome.setdefault("reason","refinement time ran out")
             if outcome["status"]=="not searched":
@@ -1074,7 +1092,7 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         progress({"phase":f"refining {info['label']} {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m"+(f" (×{multiplier} corridor)" if multiplier>1 else "")})
         args = dict(construction=settings.construction,cancelled=cancelled,progress=progress,
                     corridor=corridor,start_heading=h_start,goal_heading=h_goal,start_state=start_state,goal_state=goal_state,
-                    live=live,h_field=piece_h,**({"memory_limit_mb":settings.memory_limit_mb}|(run.get("memory") or {})))
+                    live=live,h_field=piece_h,time_up=time_up,**({"memory_limit_mb":settings.memory_limit_mb}|(run.get("memory") or {})))
         fresh = None
         if incumbent is None and (seed is None or seed.metrics is None):
             # A quick weighted search supplies an incumbent that prunes the exact corridor search.
@@ -1387,7 +1405,10 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if found.status=="grid_fallback" and best["status"]!="grid_fallback":
             result["warnings"].remove(fallback_warning)
         for route in keep[1:]:
-            route.pop("search",None)
+            # Alternatives keep only their refinement records (with each attempt's runtime_s).
+            refinement = route.pop("search",{}).get("refinement")
+            if refinement is not None:
+                route["search"] = {"refinement":refinement}
         result["warnings"] += best.pop("warnings")
         for route in keep:
             result["warnings"] += fine_check_warnings(route)
@@ -1705,12 +1726,13 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
                           dataset=tier_summary(mid["terrain"],mid["metadata"],[s.points[0] for s in mid["segments"]]+[mid["segments"][-1].points[-1]]),
                           resolution_m=mid["metadata"]["resolution_m"],refined=True,grid="intermediate")])
         progress({"phase":"refining the cascade route on finer data"})
+        clock = time.monotonic()
         pieces,records,warnings_ = refine_route(mid,route_settings,mid["segments"],layers,refine_deadline,cancelled,progress,stage,live_for,
                                                 checkpoint,h_field=mid["h_field"])
         route = describe_route(pieces,route_settings,metadata)
         score = refine_score(records,route)
         attempts.append({"attempt":"cascade","stretches":records,"unmeasured":score[0],"rejected":score[1],"cost":route["cost"],
-                         "validated":route["validated"]})
+                         "validated":route["validated"],"runtime_s":time.monotonic()-clock})
         if route["validated"] and not route["metrics"]["self_crossings"]:
             if cascade["moved"]:
                 warnings_.insert(0,f"The {cascade['resolution_m']:.3g} m intermediate search moved the route more than "
@@ -1734,13 +1756,14 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
     best = None
     for attempt in range(MAX_REFINE_RETRIES+1):
         progress({"phase":"refining stretches on finer data"+(f" (re-solve {attempt})" if attempt else "")})
+        clock = time.monotonic()
         pieces,records,warnings_ = refine_route(coarse,route_settings,segments,layers,refine_deadline,cancelled,progress,stage,live_for,checkpoint,
                                                 h_field=solve.get("h_field"))
         rejected = rejected_of(records)
         route = describe_route(pieces,route_settings,metadata)
         score = refine_score(records,route)
         attempts.append({"attempt":attempt,"stretches":records,"unmeasured":score[0],"rejected":len(rejected),"cost":route["cost"],
-                         "validated":route["validated"]})
+                         "validated":route["validated"],"runtime_s":time.monotonic()-clock})
         if best is None or score < best[0]:
             best = (score,pieces,warnings_)
         if not rejected or attempt==MAX_REFINE_RETRIES or cancelled() or time.monotonic() >= refine_deadline:

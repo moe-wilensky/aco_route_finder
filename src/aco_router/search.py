@@ -160,6 +160,13 @@ class _Store:
         self.hf, self.hg = np.empty(capacity), np.empty(capacity)
         self.hk, self.hs = np.empty(capacity,np.int64), np.empty(capacity,np.int64)
 
+    def growth(self, count, heap_n, max_edges):
+        """Bytes grow() would allocate now (the old arrays stay alive while they are copied)."""
+        table = (count+max_edges)*2 > len(self.keys)
+        heap = heap_n+max_edges > len(self.hf)
+        return 2*sum(a.nbytes for a in ((self.keys,self.g,self.parent,self.edge) if table else ())+
+                     ((self.hf,self.hg,self.hk,self.hs) if heap else ()))
+
     def grow(self, count, heap_n, max_edges):
         if (count+max_edges)*2 > len(self.keys):
             size = len(self.keys)*2
@@ -199,6 +206,12 @@ class _EdgeTables:
         self.build_s = 0.
         self.threads = build_threads()
         self.builder = kernels.build_tiles if self.threads > 1 else kernels.build_tiles_serial
+
+    def growth(self):
+        """Bytes the next build would allocate for a larger pool (the old pool stays alive while it is copied)."""
+        if self.used >= self.max_slots or self.used < len(self.ok)//self.per_slot:
+            return 0
+        return min(self.max_slots,max(self.used+1,2*self.used,8))*self.per_slot*EDGE_ENTRY_BYTES
 
     def build(self, tile_id, measure_args):
         """Build tile_id alone (its neighbours too cost more than they save on 1-15 threads: A* never
@@ -281,7 +294,7 @@ def search(terrain, start, goal, limits, weights, *,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
            start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None,
-           rss_limit_mb=None, memory_event=None):
+           rss_limit_mb=None, memory_event=None, time_up=None):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -297,7 +310,11 @@ def search(terrain, start, goal, limits, weights, *,
     memory_limit_mb bounds the search's own arrays (hash table, heap and edge tables); the process
     RSS is checked against rss_limit_mb (default memory_limit_mb), a safety valve for searches that
     run side by side: when it trips, memory_event (a threading.Event shared by them) is set, and
-    every search that sees it set stops with memory_limit.
+    every search that sees it set stops with memory_limit. Before the hash table, heap or edge-table
+    pool grows, the search checks that its own arrays plus the new ones (both alive while the old are
+    copied) fit memory_limit_mb and that the RSS plus the new ones stays under rss_limit_mb; otherwise it
+    stops with memory_limit instead of growing. time_up() true also ends it with time_limit (a budget
+    that changes while it runs, e.g. a parallel refinement piece's).
     """
     began = time.monotonic()
     process = psutil.Process()
@@ -378,8 +395,9 @@ def search(terrain, start, goal, limits, weights, *,
         if cancelled():
             result.status = "cancelled"; break
         own = (store.nbytes+(tables.nbytes if tables else 0))/1024**2
-        if now-began >= time_limit_s or own >= memory_limit_mb or rss >= rss_limit_mb:
-            result.status = "time_limit" if now-began >= time_limit_s else "memory_limit"; break
+        timed_out = now-began >= time_limit_s or (time_up is not None and time_up())
+        if timed_out or own >= memory_limit_mb or rss >= rss_limit_mb:
+            result.status = "time_limit" if timed_out else "memory_limit"; break
         if now-last_report >= .5:
             best = scalars[kernels.BEST]
             progress({"expanded":result.expanded,"elapsed_s":now-began,"memory_mb":peak,"candidate_cost":None if best==math.inf else best})
@@ -401,6 +419,14 @@ def search(terrain, start, goal, limits, weights, *,
                                      tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
                                      tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
                                      tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending)
+        result.expanded = int(scalars[kernels.EXPANDED])
+        result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
+        if status in (kernels.NEED_TILES,kernels.GROW):
+            # Growing allocates the new arrays while the old ones are alive: stop instead if that would cross a limit.
+            extra = (tables.growth() if status==kernels.NEED_TILES else
+                     store.growth(int(scalars[kernels.COUNT]),int(scalars[kernels.HEAP_N]),max_edges))/1024**2
+            if extra and (own+extra > memory_limit_mb or process.memory_info().rss/1024**2+extra > rss_limit_mb):
+                result.status = "memory_limit"; break
         if status == kernels.NEED_TILES:
             # A chunk cut short by a missing tile says nothing about the chunk budget.
             tables.build(pending[0],args)
@@ -408,8 +434,6 @@ def search(terrain, start, goal, limits, weights, *,
             # Aim for ~0.1 s per chunk so time, memory and cancellation stay responsive.
             elapsed = time.monotonic()-tick
             budget = int(min(max(budget*(2 if elapsed<.05 else .5 if elapsed>.2 else 1),256),1<<22))
-        result.expanded = int(scalars[kernels.EXPANDED])
-        result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
         if status == kernels.GROW:
             store.grow(int(scalars[kernels.COUNT]),int(scalars[kernels.HEAP_N]),max_edges)
         elif status == kernels.IMPROVED:

@@ -1570,7 +1570,9 @@ def test_alternatives_refine_from_their_coarse_route_without_the_cascade(two_tie
         assert record['cascade']['expanded'] == 0
         assert [a['attempt'] for a in record['refinement']] == list(range(len(record['refinement'])))  # coarse attempts only
     for route in result['routes'][1:]:
-        assert 'search' not in route and {p['resolution_m'] for p in route['pieces']} <= {20, 4}
+        # An alternative keeps only its refinement records, each attempt timed.
+        assert list(route['search']) == ['refinement'] and {p['resolution_m'] for p in route['pieces']} <= {20, 4}
+        assert route['search']['refinement'] and all(a['runtime_s'] > 0 for a in route['search']['refinement'])
 
 
 def test_cascade_is_skipped_without_enough_finer_data(two_tier):
@@ -1981,6 +1983,34 @@ def test_search_memory_limit_counts_own_arrays_and_shared_rss_valve():
                   cancelled=event.is_set).status == 'memory_limit'
 
 
+def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatch):
+    # A 200 x 200 Dijkstra grows the 4 MiB store once, to 6 MiB, allocating 4 MiB while the old 2 MiB hash table
+    # is still alive (8 MiB): a 7 MiB limit is crossed only during that step.
+    from aco_router import search as search_module
+    t = Terrain(np.full((200, 200), 100.), 10, 10)
+    c, args = Constraints(min_turn_radius_m=0), ((1, 1), (198, 198))
+    run = lambda **kw: search(t, *args, c, DISTANCE, construction=False, heuristic=False, **({'use_tables': False} | kw))
+    assert run(memory_limit_mb=7, rss_limit_mb=1e9).status == 'memory_limit'
+    assert run(memory_limit_mb=9, rss_limit_mb=1e9).status == 'valid'
+    # The first edge-table pool (two 0.53 MiB tiles under a 4.5 MiB limit) would not fit beside the store: never allocated.
+    tables = run(memory_limit_mb=4.5, rss_limit_mb=1e9, use_tables=True)
+    assert tables.status == 'memory_limit' and tables.edge_tables['pool_mb'] == 0
+    assert run(memory_limit_mb=1e9, rss_limit_mb=1e9, use_tables=True).edge_tables['pool_mb'] > 0
+    # The process RSS plus the new arrays must stay under rss_limit_mb (RSS fixed at 1000 MiB here).
+    class Process:
+        def memory_info(self):
+            return type('info', (), {'rss': 1000*1024**2})()
+    monkeypatch.setattr(search_module.psutil, 'Process', Process)
+    assert run(memory_limit_mb=1e9, rss_limit_mb=1003).status == 'memory_limit'
+    assert run(memory_limit_mb=1e9, rss_limit_mb=1005).status == 'valid'
+
+
+def test_search_time_up_ends_with_time_limit():
+    t = Terrain(np.full((40, 40), 100.), 10, 10)
+    found = search(t, (5, 5), (35, 35), Constraints(min_turn_radius_m=0), DISTANCE, construction=False, time_up=lambda: True)
+    assert found.status == 'time_limit'
+
+
 @pytest.mark.parametrize('trip', ['own', 'rss'])
 def test_memory_limited_parallel_corridors_are_resolved_alone(three_corridor_settings, numba_threads, monkeypatch, trip):
     # own: every task's share is too small, so each corridor search (the owner's too) ends memory_limit.
@@ -2047,30 +2077,78 @@ def test_parallel_refinement_matches_serial(two_tier, numba_threads):
     assert _refinement_view(parallel) == _refinement_view(serial)
 
 
-def test_parallel_piece_budgets_cover_the_serial_worst_case():
+def test_parallel_piece_budgets_are_the_serial_loops_evaluated_live():
+    # Piece i may run (D - T_before_i) x l_i / (L_from_i + later_m), as in the serial loop: D the refinement time
+    # left at the stretch's start, T_before_i what pieces 0..i-1 have used so far (finished or still running),
+    # L_from_i the length of pieces i, i+1, ... and later_m the length still to refine after the stretch.
     import threading
     from aco_router import planner
-    lengths = [100., 300., 200., 400.]
-    pairs = [(i, i+1) for i in range(len(lengths))]
-    for workers in (2, 4):
-        budgets, threads = {}, set()
+    def run(lengths, workers, time_s, later_m, piece):
+        pairs, threads = [(i, i+1) for i in range(len(lengths))], set()
         def search_piece(u, v, budget, new, run):
             assert new == [] and run['memory']['memory_limit_mb'] == 1000/workers
-            budgets[u] = budget
             threads.add(threading.current_thread().name)
-            return {'status': 'refined'}
+            began = time.monotonic()
+            return piece(u, budget, began) | {'runtime_s': time.monotonic()-began}
         began = time.monotonic()
+        stretch_end = began+time_s*sum(lengths)/(sum(lengths)+later_m)  # the stretch's serial share, as refine_route sets it
         outcomes = planner.parallel_pieces(pairs, lengths, search_piece, Settings(workers=workers, memory_limit_mb=1000), workers,
-                                           began+100, began+10, lambda: False, lambda info: None, None, 'stretch')
-        assert outcomes == [{'status': 'refined'}]*4 and all(t.startswith('piece') for t in threads)
-        for i, budget in budgets.items():
-            # At least the serial loop's worst case (stretch time x share of the stretch), never past the stretch's end.
-            assert 10*lengths[i]/sum(lengths)-.1 <= budget <= 10
-        if workers == 4:
-            assert all(b > 9.9 for b in budgets.values())  # a lane of one piece may use the whole stretch budget
-        else:
-            # Lane 0 holds pieces 0 and 2: piece 0 gets its share of the lane, piece 2 (instant searches) the rest.
-            assert budgets[0] == pytest.approx(10*100/300, abs=.1) and budgets[2] == pytest.approx(10, abs=.1)
+                                           began+time_s, stretch_end, lambda: False, lambda info: None, None, 'stretch', later_m=later_m)
+        assert all(t.startswith('piece') for t in threads)
+        return outcomes
+    lengths = [100., 300., 200., 400.]
+    for workers in (2, 4):
+        for later_m in (0., 1000.):
+            # Instant pieces: each gets the serial budget with nothing used before it.
+            out = run(lengths, workers, 10, later_m, lambda u, budget, began: {'status': 'refined', 'budget': budget()-began})
+            assert [o['budget'] for o in out] == pytest.approx([10*l/(sum(lengths[i:])+later_m) for i, l in enumerate(lengths)], abs=.1)
+    def until_spent(u, budget, began):
+        while time.monotonic() < budget():
+            time.sleep(.002)
+        return {'status': 'time_limit'}
+    def quick_first(u, budget, began):
+        if u == 0:
+            time.sleep(.1)
+            return {'status': 'refined'}
+        return until_spent(u, budget, began)
+    # Last stretch (later_m = 0, B = D = 1 s). Piece 0 uses its whole half while piece 1 runs beside it: piece 1's
+    # budget shrinks with piece 0's elapsed time, so both stop after B/2, as in the serial loop (not after B, as a
+    # lane of one could). When piece 0 finishes after 0.1 s, piece 1 may use the rest of the stretch.
+    assert [o['runtime_s'] for o in run([100., 100.], 2, 1., 0., until_spent)] == pytest.approx([.5, .5], abs=.06)
+    assert [o['runtime_s'] for o in run([100., 100.], 2, 1., 0., quick_first)] == pytest.approx([.1, .9], abs=.06)
+    # 200 m still to refine after the stretch (D = 2 s, B = 1 s): piece 1 gets (2 - 0.1) x 100/300 s, not B - 0.1.
+    assert [o['runtime_s'] for o in run([100., 100.], 2, 2., 200., until_spent)] == pytest.approx([.5, .5], abs=.06)
+    assert [o['runtime_s'] for o in run([100., 100.], 2, 2., 200., quick_first)] == pytest.approx([.1, 1.9/3], abs=.06)
+
+
+def test_a_parallel_piece_whose_live_budget_runs_out_ends_time_limit(two_tier, numba_threads, monkeypatch):
+    # The fine searches run until their budget is spent: each piece ends time_limit (never cancelled), within
+    # the serial budget given what the pieces before it used.
+    import sys
+    from aco_router import planner
+    from aco_router.search import SearchResult
+    _parallel_layer()
+    real = planner.search
+    def fake(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name != '_search_piece':
+            return real(*args, **kwargs)
+        began = time.monotonic()
+        while not kwargs['time_up']() and time.monotonic()-began < kwargs['time_limit_s']:
+            time.sleep(.002)
+        return SearchResult('time_limit', runtime_s=time.monotonic()-began)
+    monkeypatch.setattr(planner, 'search', fake)
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=3, workers=4))
+    stretch = _stretch(result)
+    pieces = stretch['pieces']
+    assert stretch['piece_workers'] >= 2 and len(pieces) >= 2
+    assert all(p['search_status'] == 'time_limit' and p['status'] == planner.KEPT_BREAKS for p in pieces)
+    assert all(p['reason'].startswith(('the fine search ended with time_limit', 'refinement time ran out')) for p in pieces)
+    lengths = [p['to_m']-p['from_m'] for p in pieces]
+    used = [p['runtime_s']+p['field_s'] for p in pieces]
+    for i, p in enumerate(pieces):
+        assert p['runtime_s'] <= (3-sum(used[:i]))*lengths[i]/sum(lengths[i:])+.25
+    assert result['search']['refinement'][0]['runtime_s'] > 0
 
 
 def test_parallel_pieces_that_cross_are_re_run_in_the_merge(two_tier, numba_threads, monkeypatch):
