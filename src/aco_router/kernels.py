@@ -360,7 +360,7 @@ def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
 def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
-                limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges,
+                limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges, max_load,
                 goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield,
                 use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending):
     """Expand up to `budget` states. Returns a status code; scalars hold the running state.
@@ -377,6 +377,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     when the heap top is about to be expanded and its tile is TILE_MISSING, the chunk stores the
     tile id in pending[0] and returns NEED_TILES without popping (a stale heap top is discarded first,
     as it would be after the pop, so no tile is built for it). TILE_DIRECT tiles are measured.
+    GROW is returned before the hash table's load (states / slots) could pass max_load (search.TABLE_LOAD,
+    or TABLE_LOAD_FULL once a doubling would not fit the memory limit) or the heap could fill.
     """
     rows, cols = elevation.shape
     z_goal = elevation[goal_r, goal_c]
@@ -402,7 +404,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
         if heap_n == 0:
             status = EXHAUSTED
             break
-        if (count + max_edges) * 2 > capacity or heap_n + max_edges > len(hf):
+        if count + max_edges > capacity * max_load or heap_n + max_edges > len(hf):
             status = GROW
             break
         if use_tables and hf[0] < best:

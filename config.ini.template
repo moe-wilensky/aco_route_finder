@@ -54,7 +54,7 @@ seam_correction_m = 300
 live_view = true
 # CPU threads for searches: auto = logical CPUs - 1; 1 = serial. Also how many corridor bands and refinement
 # pieces run at once (at most this many; each builds edge tables on its share of the threads) and how
-# memory_limit_mb is shared: each runs on memory_limit_mb / that count, with the whole limit as RSS ceiling.
+# memory_limit_mb is shared: their searches draw on one pool of memory_limit_mb, the whole limit also the RSS ceiling.
 workers = auto
 # memory_limit_mb = 8000
 # target_crs = EPSG:32611

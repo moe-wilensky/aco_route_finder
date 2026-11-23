@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from aco_router.settings import Settings, Constraints, Weights
 from aco_router.terrain import (Terrain,InvalidRoute,straight,bezier,evaluate_segment,lower_bound,
                                 advance_steep,validate_route,objective_cost)
-from aco_router.search import search,primitives,primitive_keys
+from aco_router.search import MemoryPool,search,primitives,primitive_keys
 from aco_router.geodata import prepare_dem,load_layers,discover_lidar,terrain_with_layers,to_wgs84
 from aco_router.planner import find_routes,geojson,gpx,corridor_mask
 from aco_router.web import create_app
@@ -1984,14 +1984,17 @@ def test_search_memory_limit_counts_own_arrays_and_shared_rss_valve():
 
 
 def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatch):
-    # A 200 x 200 Dijkstra grows the 4 MiB store once, to 6 MiB, allocating 4 MiB while the old 2 MiB hash table
-    # is still alive (8 MiB): a 7 MiB limit is crossed only during that step.
+    # A 300 x 300 Dijkstra (90 000 states) grows the 3.625 MiB store (1.625 MiB table of 65 536 26-byte slots, 2 MiB
+    # heap) to 5.25 MiB, allocating 3.25 MiB while the old table is still alive (6.875 MiB): a 6 MiB limit is crossed
+    # only during that step. Refused, the table fills to load 0.75 (49 152 states), too few, so the search stops.
+    # Allowed, the second doubling (11.75 MiB) is refused under 7 MiB and the 131 072-slot table at load 0.75 holds it.
     from aco_router import search as search_module
-    t = Terrain(np.full((200, 200), 100.), 10, 10)
-    c, args = Constraints(min_turn_radius_m=0), ((1, 1), (198, 198))
+    t = Terrain(np.full((300, 300), 100.), 10, 10)
+    c, args = Constraints(min_turn_radius_m=0), ((1, 1), (298, 298))
     run = lambda **kw: search(t, *args, c, DISTANCE, construction=False, heuristic=False, **({'use_tables': False} | kw))
-    assert run(memory_limit_mb=7, rss_limit_mb=1e9).status == 'memory_limit'
-    assert run(memory_limit_mb=9, rss_limit_mb=1e9).status == 'valid'
+    assert search_module._Store().nbytes == 65536*(26+32)
+    assert run(memory_limit_mb=6, rss_limit_mb=1e9).status == 'memory_limit'
+    assert run(memory_limit_mb=7, rss_limit_mb=1e9).status == 'valid'
     # The first edge-table pool (eight 0.53 MiB tiles under a 4.5 MiB limit) would not fit beside the store: never
     # allocated, the tiles are measured directly, and the store's growth still stops the search.
     tables = run(memory_limit_mb=4.5, rss_limit_mb=1e9, use_tables=True)
@@ -2003,7 +2006,71 @@ def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatc
             return type('info', (), {'rss': 1000*1024**2})()
     monkeypatch.setattr(search_module.psutil, 'Process', Process)
     assert run(memory_limit_mb=1e9, rss_limit_mb=1003).status == 'memory_limit'
-    assert run(memory_limit_mb=1e9, rss_limit_mb=1005).status == 'valid'
+    assert run(memory_limit_mb=1e9, rss_limit_mb=1004).status == 'valid'
+
+
+def test_a_refused_table_doubling_fills_the_table_to_three_quarters(monkeypatch):
+    # The 300 x 300 Dijkstra's second doubling (5.25 + 6.5 MiB) does not fit 9 MiB. Filling the 131 072-slot table to
+    # load 0.75 instead holds all 90 000 states: the search finishes with the unlimited search's expansions and
+    # route, where stopping at the refused doubling (load 0.5 only, as before) ended it with memory_limit.
+    from aco_router import search as search_module
+    t = Terrain(np.full((300, 300), 100.), 10, 10)
+    c = Constraints(min_turn_radius_m=0)
+    run = lambda mb: search(t, (1, 1), (298, 298), c, DISTANCE, construction=False, heuristic=False, use_tables=False,
+                            memory_limit_mb=mb, rss_limit_mb=1e9)
+    # Under 6 MiB even the first doubling is refused: the 65 536-slot table at 0.75 holds more, then the search stops.
+    free, filled, small = run(1e9), run(9), run(6)
+    assert free.table_load == search_module.TABLE_LOAD == .5 and filled.table_load == search_module.TABLE_LOAD_FULL == .75
+    _same_search(free, filled)
+    monkeypatch.setattr(search_module, 'TABLE_LOAD_FULL', search_module.TABLE_LOAD)
+    stopped, small_stopped = run(9), run(6)
+    assert stopped.status == 'memory_limit' and stopped.table_load == .5 and stopped.expanded < filled.expanded
+    assert small.status == small_stopped.status == 'memory_limit' and small.expanded > small_stopped.expanded
+
+
+def test_edges_are_int16_and_a_larger_library_is_rejected():
+    from aco_router import search as search_module
+    assert search_module._Store().edge.dtype == np.int16
+    edge = (0, 1, 0, straight((0, 0), (10, 0), 2.5))
+    assert len(search_module.pack([[edge]*100])[1]) == 100
+    with pytest.raises(ValueError, match='int16'):
+        search_module.pack([[edge]*search_module.EDGE_INDEX_LIMIT])
+
+
+def test_parallel_tasks_share_one_memory_pool():
+    # memory_limit_mb 10 over two tasks (a fixed share would be 5 MiB). One task holds `held` MiB of the pool while
+    # the other runs the 300 x 300 Dijkstra, whose first doubling needs 6.875 MiB and whose 90 000 states need it:
+    # beside 2 MiB it grows past the 5 MiB share and finishes; beside 4 MiB the sum would pass 10 MiB, so it stops.
+    import threading
+    from aco_router import planner
+    t = Terrain(np.full((300, 300), 100.), 10, 10)
+    c = Constraints(min_turn_radius_m=0)
+    free = search(t, (1, 1), (298, 298), c, DISTANCE, construction=False, heuristic=False, use_tables=False)
+    def run(held):
+        ready, finished, pools = threading.Event(), threading.Event(), []
+        def solve(item, run):
+            pool = run['memory']['memory_pool']
+            pools.append(pool)
+            if item == 'hold':
+                token = object()
+                assert pool.request(token, 0, held)
+                ready.set()
+                finished.wait(60)
+                pool.release(token)
+                return None
+            assert ready.wait(60)
+            try:
+                return search(t, (1, 1), (298, 298), c, DISTANCE, construction=False, heuristic=False, use_tables=False,
+                              **(run['memory'] | {'rss_limit_mb': 1e9}))
+            finally:
+                finished.set()
+        entries, _ = planner.parallel_tasks(['hold', 'search'], solve, Settings(workers=2, memory_limit_mb=10), 2,
+                                            lambda: False, lambda info: None, None, lambda done, running: '', 'task')
+        assert pools[0] is pools[1] and (pools[0].limit_mb, pools[0].share_mb) == (10, 5) and pools[0].used_mb == 0
+        return entries[1]
+    beside_small = run(2)
+    _same_search(free, beside_small)
+    assert run(4).status == 'memory_limit'
 
 
 def test_a_pool_growth_past_a_memory_limit_measures_tiles_directly(monkeypatch):
@@ -2015,7 +2082,7 @@ def test_a_pool_growth_past_a_memory_limit_measures_tiles_directly(monkeypatch):
     measured = search(terrain, start, goal, c, w, use_tables=False)
     store_mb = search_module._Store().nbytes/1024**2
     slot_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[0]['e_len'])*search_module.EDGE_ENTRY_BYTES/1024**2
-    never = search(terrain, start, goal, c, w, use_tables=True, memory_limit_mb=store_mb+4*slot_mb, rss_limit_mb=1e9)
+    never = search(terrain, start, goal, c, w, use_tables=True, memory_limit_mb=store_mb+3*slot_mb, rss_limit_mb=1e9)
     assert never.edge_tables['tiles_built'] == 0 and never.edge_tables['tiles_direct'] > 0
     _same_search(measured, never)
     class Process:
@@ -2040,14 +2107,14 @@ def test_search_time_up_ends_with_time_limit():
 
 @pytest.mark.parametrize('trip', ['own', 'rss'])
 def test_memory_limited_parallel_corridors_are_resolved_alone(three_corridor_settings, numba_threads, monkeypatch, trip):
-    # own: every task's share is too small, so each corridor search (the owner's too) ends memory_limit.
+    # own: the shared pool is too small, so each corridor search (the owner's too) ends memory_limit.
     # rss: the shared RSS valve trips at once, so the running tasks end memory_limit and the rest never start.
     from aco_router import kernels, planner
     if kernels.threading_layer() not in ('tbb', 'omp'):
         pytest.skip('corridors run in parallel only on tbb or omp')
     serial = find_routes(replace(three_corridor_settings, workers=1))
-    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (1e-6, settings.memory_limit_mb) if trip == 'own'
-                        else (settings.memory_limit_mb, 1e-6))
+    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (MemoryPool(1e-6, 1e-6), settings.memory_limit_mb)
+                        if trip == 'own' else (MemoryPool(settings.memory_limit_mb, settings.memory_limit_mb/workers), 1e-6))
     if trip == 'own':
         # A memory-limited search keeps the incumbent it was seeded with; drop it in the workers so the owner corridor
         # ends without a route and its entry becomes the incumbent's (as when the incumbent needed loop repair).
@@ -2140,7 +2207,7 @@ def test_parallel_piece_budgets_are_the_serial_loops_evaluated_live():
     def run(lengths, workers, time_s, later_m, piece):
         pairs, threads = [(i, i+1) for i in range(len(lengths))], set()
         def search_piece(u, v, budget, new, run):
-            assert new == [] and run['memory']['memory_limit_mb'] == 1000/workers
+            assert new == [] and run['memory']['memory_pool'].share_mb == 1000/workers
             threads.add(threading.current_thread().name)
             began = time.monotonic()
             return piece(u, budget, began) | {'runtime_s': time.monotonic()-began}
@@ -2287,13 +2354,13 @@ def test_parallel_refinement_failure_propagates(two_tier, numba_threads, monkeyp
 
 @pytest.mark.parametrize('trip', ['own', 'rss'])
 def test_memory_limited_parallel_pieces_are_re_run_with_the_full_limit(two_tier, numba_threads, monkeypatch, trip):
-    # own: every lane's share is too small, so each piece search ends memory_limit (its accepted incumbent too).
+    # own: the shared pool is too small, so each piece search ends memory_limit (its accepted incumbent too).
     # rss: the shared RSS valve trips at once, so running pieces end memory_limit and the rest never start.
     _parallel_layer()
     from aco_router import planner
     serial = find_routes(two_tier(workers=1))
-    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (1e-6, settings.memory_limit_mb) if trip == 'own'
-                        else (settings.memory_limit_mb, 1e-6))
+    monkeypatch.setattr(planner, 'worker_memory', lambda settings, workers: (MemoryPool(1e-6, 1e-6), settings.memory_limit_mb)
+                        if trip == 'own' else (MemoryPool(settings.memory_limit_mb, settings.memory_limit_mb/workers), 1e-6))
     parallel = find_routes(two_tier(workers=4))
     marks = {p.get('rerun') for p in _stretch(parallel)['pieces']}
     assert marks == {'memory_limit'} if trip == 'own' else marks <= {'memory_limit', 'not_started'} and None not in marks

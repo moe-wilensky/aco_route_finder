@@ -12,7 +12,7 @@ from scipy.ndimage import distance_transform_edt
 from rasterio.features import rasterize
 from rasterio.transform import Affine
 from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
-from .search import SearchResult, search, heading_index, decimate, primitive_keys, set_threads
+from .search import MemoryPool, SearchResult, search, heading_index, decimate, primitive_keys, set_threads
 from .settings import AUTO, PROFILES, Constraints, harder_profile
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
 from . import kernels, screen, validation
@@ -60,8 +60,8 @@ def solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidat
                 stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None,memory=None):
     """One A* attempt until deadline: inside `corridor` (a screen band) guided by h_field, or over
     the whole area. Only a completed whole-area search with the analytic heuristic (no h_field)
-    is optimal. memory (parallel corridors) overrides search's memory_limit_mb and adds rss_limit_mb
-    and memory_event. Returns (result, attempt records)."""
+    is optimal. memory (parallel corridors) overrides search's memory_limit_mb and adds rss_limit_mb,
+    memory_event and memory_pool. Returns (result, attempt records)."""
     result = search(terrain,start,goal,settings.constraints,settings.weights,construction=settings.construction,
                     time_limit_s=max(0.,deadline-time.monotonic()),cancelled=cancelled,
                     progress=progress,candidate=candidate,live=live,forbid=forbid,corridor=corridor,h_field=h_field,incumbent=incumbent,
@@ -238,17 +238,19 @@ def memory_tripped(run):
 
 
 def worker_memory(settings, workers):
-    """(memory_limit_mb, rss_limit_mb) of each parallel task (corridor or refinement lane): its share of
-    the limit for its searches' own arrays, the full limit for the process RSS."""
-    return settings.memory_limit_mb/workers, settings.memory_limit_mb
+    """(memory pool, rss_limit_mb) of parallel tasks (corridors or refinement lanes): one MemoryPool of the full
+    limit shared by their searches' own arrays (each edge-table pool still capped by its share, limit / workers),
+    and the full limit for the process RSS."""
+    return MemoryPool(settings.memory_limit_mb,settings.memory_limit_mb/workers), settings.memory_limit_mb
 
 
 def parallel_tasks(items, solve, settings, workers, cancelled, progress, live, phase, name):
     """solve(item, run) for every item on `workers` threads (corridor_workers); returns (entries, memory_event):
     entries in item order, None for a task that never started.
 
-    Each task builds edge tables on its share (settings.worker_count() // workers) of the threads and
-    gets worker_memory's limits; an RSS trip sets memory_event, which stops every task with memory_limit.
+    Each task builds edge tables on its share (settings.worker_count() // workers) of the threads; their
+    searches share worker_memory's pool (a search grows while all running searches' own arrays fit the limit),
+    and an RSS trip sets memory_event, which stops every task with memory_limit.
     run = {"cancelled": also true after the trip or another task's failure, "memory": search's memory
     arguments, "progress": with any phase replaced by phase(done tasks, running focus keys), "live": called
     only while this task's focus is the lowest running one (None without live), "focus": focus(key) sets
@@ -257,8 +259,8 @@ def parallel_tasks(items, solve, settings, workers, cancelled, progress, live, p
     threads = max(1,settings.worker_count()//workers)
     lock, abort, memory_event = threading.Lock(), threading.Event(), threading.Event()
     state = {"running":{},"done":0}
-    own_mb, rss_mb = worker_memory(settings,workers)
-    memory = {"memory_limit_mb":own_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event}
+    pool, rss_mb = worker_memory(settings,workers)
+    memory = {"memory_limit_mb":pool.limit_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event,"memory_pool":pool}
     stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
     def status():
         with lock:
@@ -985,7 +987,7 @@ def merge_pieces(pairs, outcomes, search_piece, keep, composite, new, settings, 
     """Merge phase of a parallel stretch, in piece order. A piece found against the coarse route is kept when
     composite(u, piece, v) (the pieces accepted so far, `new`, plus this one) passes describe_route. A piece
     that fails it, one whose composite check already failed against the coarse route, one that hit its
-    memory share or ended after the RSS trip (memory_limited, even when its incumbent was accepted) and one
+    shared memory pool's limit or ended after the RSS trip (memory_limited, even when its incumbent was accepted) and one
     never started are re-run as the serial loop runs them (search_piece with `new`: today's barrier and
     acceptance) on the time left before stretch_end; their records carry rerun: "merge", "memory_limit" or
     "not_started". Without time left, a memory-limited piece keeps what it found (merge-checked), a piece
