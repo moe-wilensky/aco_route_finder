@@ -180,6 +180,10 @@ For every piece that is not refined, record:
 Also record whether the retries (re-solves around a rejected stretch, `MAX_REFINE_RETRIES`)
 ran, and why they stopped.
 
+For each cascade whose coarse line fails on the intermediate grid (15km-slocan-valley since DM),
+also record what D1 item 6 needs. Re-run only the cascade search from the saved run, at weight
+3 for 0.3 of `time_limit_s`.
+
 These numbers decide which fixes in D1 are built.
 
 ---
@@ -225,6 +229,32 @@ Candidate fixes. Build those that D0b supports, in this order:
      parallel run loses to the serial one.
    - Test: with a spy on `search.set_threads`, the last lane running gets all `workers`
      threads; routes still equal `workers = 1` on the existing B3 fixtures.
+6. **The same ladder for the cascade when the coarse line does not hold there**
+   (`cascade_route`).
+   - Evidence (DM, `.trail-planner/benchmarks/dm-memory-20261123/`): on 15km-slocan-valley the
+     coarse line breaks the maximum grade on the 5.75 m grid (`coarse_line: "maximum grade"`),
+     so the cascade has no incumbent. Its exact search over a 60 km² band then found no route:
+     - before DM it stopped `memory_limit` after 249 s and 66 M expansions;
+     - since DM it runs its whole `time_limit_s`: 600 s, 149 M expansions, 12.9 GB peak RSS.
+
+     The result is the same either way, the cascade unused. So DM added ~350 s at 600 s per
+     corridor, and more at the production 1800 s, until the table reaches load 0.75.
+   - Fix: when the coarse line fails on the intermediate grid, run the cascade search as item
+     1's ladder (weighted first, then falling weights, each with the best route so far as its
+     incumbent), within the cascade's existing `time_limit_s`. A weighted route found this way
+     is refined and compared by `refine_score` as today (`search.cascade.weighted: true`).
+     Never optimal.
+   - This turns a budget spent on nothing into a candidate route. It also ends the search
+     early once the exact rung proves the incumbent or runs out of memory.
+   - D0b also records, for each cascade without an incumbent: band size, expansions, runtime,
+     status, and whether a weight-3 search of the same band finds a route within 0.3 of the
+     budget.
+   - Build it if that weight-3 search finds a route on 15km-slocan-valley. If no weighted route
+     appears either, stop such a cascade after its weight-3 rung instead, so it doesn't spend
+     the rest of the budget.
+   - Test: a `two_tier` fixture whose coarse line breaks a limit on the intermediate grid and
+     whose exact cascade cannot finish in a monkeypatched small budget. With the ladder, the
+     cascade returns a weighted route that refines and validates.
 
 The budgets stay as they are: every fix runs inside the piece's existing time. A route found
 this way is never optimal.
