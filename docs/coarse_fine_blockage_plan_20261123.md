@@ -243,6 +243,37 @@ broken coarse line is kept (`KEPT_BREAKS`), and that is what fails the fine chec
 
 Candidate fixes. Build those that D0b supports, in this order:
 
+**Scope (decided from the D0 results, 2026-11-23): items 6, 5 and 7 are built; items 1–4 are not.**
+- Item 6 (cascade ladder): built. D0b's weight-3 cascade on 15km-slocan-valley found a route in 33 s where the
+  exact search found none in 600 s. Built as weights 10, 5, 3, then exact (`planner.CASCADE_LADDER`), with
+  three changes from the text below, all from runs on the 15km and hillside cascades:
+  - Weighted rungs restart without an incumbent. Seeded, weighted A* stops at once, because `w·h(start)` above
+    the incumbent proves it w-suboptimal (true, but useless with this weak heuristic: h(start) is 73 k on 15km),
+    or it searches like an exact search. A first build seeded every rung: rungs 5 and 3 expanded 0 states, and
+    rung 1.5 then ran 563 s (15km, no cascade route) and 593 s (hillside: the exact cascade route of DM, 29 057
+    in 228 s, was lost; the reported route went from 30 274 to 33 278).
+  - Only the exact rung is seeded, with the cheapest non-crossing route so far. Once a route exists, a
+    weighted rung gets at most `CASCADE_RUNG_SHARE` (0.5) of the time left. The weight-10 route on 15km crosses
+    itself (136 597; weight 5: 130 762; weight 3: 121 498, no crossing). When the best route still crosses
+    itself after loop repair, the cheapest non-crossing one is used (`uncrossed_fallback`).
+  - No 1.5 rung. Unseeded, it found nothing in half the time left on both cases (15km 263 s, hillside 290 s),
+    while the seeded exact rung after it reproduced DM's hillside cascade route (29 056.82, 219 s).
+- Item 5 (idle threads): built, as planned regardless of D0b.
+- Item 7 (new, below): built. D0b found 30km-north-west's re-solve beating attempt 0 although one of its stretches
+  was never compared with the LiDAR.
+- Outcome (600 s warm, `workers = auto`, `.trail-planner/benchmarks/d1-20261123/comparison.json`): 15km now gets a
+  cascade route (121 498, weighted), but 14 of its 17 refined pieces fail the composite check (side slope 1 point over
+  85%, item 4's kind), so the coarse route is refined instead: same route as DM, wall 1421 → 1988 s. hillside: same
+  route as DM, 693 → 714 s. 30km (item 7): attempt 0 is kept (106 697 instead of 108 374); fine-check violations 10 → 5
+  on routes 1, 3 and 4.
+- Item 1 (piece weight ladder): not built. Weak support: at weight 10 the seed found a route on 1 of 8 time-limited
+  pieces, at weight 5 on none.
+- Item 2 (wider corridors): not built. Both exhausted pieces stop after one expansion, which no corridor width
+  changes (see "Left out on purpose").
+- Item 3 (split long pieces): not built. The time-outs are not concentrated on long pieces (median 493 m, refined
+  pieces 504 m).
+- Item 4 (spliced-route failures): not built. Two cases with different causes, no local fix identified.
+
 1. **Weight ladder (anytime search).** When the coarse line breaks a limit, run weighted
    searches with falling weights (start at 10, then 5, 3, 1.5, then exact), each using the best
    route found so far as its incumbent, all within the piece's existing budget. When time runs
@@ -302,6 +333,17 @@ Candidate fixes. Build those that D0b supports, in this order:
      whose exact cascade cannot finish in a monkeypatched small budget. With the ladder, the
      cascade returns a weighted route that refines and validates.
 
+7. **Count a stretch kept coarse for "no transition point" as never checked** (`refine_with_retries`,
+   `refine_score`). Such a stretch (no vertex near its ends where the datasets agree within
+   `seam_tolerance_m` / `seam_slope_tolerance_pct`) is never compared with the fine data, yet it counted as
+   neither rejected nor unmeasured, so an attempt could win by rejecting nothing.
+   - Evidence (D0b): on 30km-north-west the re-solve scored 0 rejected and won (cost 108 374 vs 106 697),
+     but its first stretch (0–1.26 km) had no transition point, and the reported route fails the fine
+     check there (10 violations).
+   - Fix: the stretch record gets `no_transition: true`, and `refine_score`'s first term (stretches never
+     checked on the finer data) counts it like an `unmeasured` stretch.
+   - Test: two attempts, the re-solve's stretch with no transition point (forced); the measured attempt wins.
+
 The budgets stay as they are: every fix runs inside the piece's existing time. A route found
 this way is never optimal.
 
@@ -331,7 +373,11 @@ functions (`screen.blockage`, `planner.fine_gate`); D3 uses step 1's blocking st
 
 ---
 
-## D3. Loosen the limits only where the route is blocked (if D0a passes)
+## D3. Loosen the limits only where the route is blocked — not built (D0 results)
+
+Not built (2026-11-23). D3 passed the D0a rule only on steep_lidar_climb (blocking share 17% <= 0.2), and that
+case's traced line is an 11.8 km minimax line for a 1.4 km route with 70 blocking stretches: D3 would cut it into
+~140 pieces, and a shorter traced line would first need its own design. The section is kept for reference.
 
 Applies when D2 does not produce a route (no LiDAR at the blockage, or the fine data block it
 too) and the blocking stretches are short.
@@ -373,7 +419,11 @@ escalated screen-and-solve.
 
 ---
 
-## D4. Rank routes by the fine-data evidence first (minor; no extra run time)
+## D4. Rank routes by the fine-data evidence first — not built (D0 results)
+
+Not built (2026-11-23): no saved result has the case it handles (0 of 17), and D1 item 7 already keeps a
+refinement attempt that never compared a stretch with the fine data from winning. The section is kept for
+reference.
 
 No saved result has a best route that fails the fine check next to an alternative that passes
 it (0 of 17). This step is kept only because it costs nothing and prevents a clearly wrong
@@ -410,9 +460,8 @@ order when that does happen.
 2. Benchmarks: all six cases, warm runs, `--seconds 600`, `workers = auto`, one at a time,
    with the throughput check first. Report per case:
    - `KEPT_BREAKS` pieces and fine-check outcomes, against Part B acceptance (D1);
-   - profile attempts, `search.blockage`, and whether the requested profile now succeeds on
-     steep_lidar_climb and 7km-lidar-edge (D2, D3);
-   - route order and status (D4);
+   - profile attempts on steep_lidar_climb and 7km-lidar-edge (D2 and D3 are not built: unchanged);
+   - route order and status (D4 is not built: unchanged);
    - peak RSS and `memory_limit` stops / re-runs (DM);
    - wall time against Part B acceptance.
    Cases that D1–D4 do not touch must give the same routes as in Part B.
@@ -422,6 +471,12 @@ order when that does happen.
 ---
 
 ## Left out on purpose (small gain or large run time)
+
+- **Pieces exhausted at their first expansion** (D0b: 2 pieces on 15km-slocan-valley, `corridor_exhausted`
+  after 1 state in every search, ×1 and ×2 corridor, seed and exact, although the relaxed field joins
+  the ends): the pinned start heading and steep state leave no successor, so no corridor width or
+  search time helps. A fix would move the transition cut by a cell or two (local, like D1 item 4); left
+  out because it is two pieces in one case.
 
 - **Fine checks inside the coarse A\*** (try the fine data on every rejected coarse step):
   thousands of small searches along a steep face; run time grows with no bound.

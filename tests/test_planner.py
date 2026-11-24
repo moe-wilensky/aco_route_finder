@@ -2470,3 +2470,113 @@ def test_a_piece_left_no_time_by_the_pieces_before_it_is_not_searched(two_tier, 
     assert stretch['piece_workers'] == 2 and stretch['unmeasured'] and attempt['unmeasured'] == 1
     assert sorted(i for _, i in seen) == [0, 1]  # piece 2 was never searched, in a lane or the merge
     assert len(stretch['pieces']) == 2 and 'refinement time ran out before every piece was checked' in stretch['reason']
+
+
+def test_the_last_parallel_task_running_takes_the_idle_threads(numba_threads, monkeypatch):
+    # D1 item 5: a task builds edge tables on workers // min(W, tasks not yet finished) threads, set when it
+    # starts and read again before each tile build. Two tasks on 4 workers start on 2 threads each; once the
+    # first has finished, the second builds its remaining tiles on all 4, and the search is unchanged.
+    import threading
+    from aco_router import planner
+    _parallel_layer()
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    terrain, start, goal, c, w, kwargs = _table_cases()['obstacle']
+    fixed = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, **kwargs)
+    real, calls, names = search_module.set_threads, [], {}
+    def spy(n):
+        calls.append((threading.current_thread().name, n))
+        return real(n)
+    monkeypatch.setattr(search_module, 'set_threads', spy)
+    monkeypatch.setattr(planner, 'set_threads', spy)
+    second_started = threading.Event()
+    def solve(i, run):
+        names[i] = threading.current_thread().name
+        if i == 0:
+            assert second_started.wait(10)  # both tasks have started on their share
+            return None
+        second_started.set()
+        give_up = time.monotonic()+10
+        while run['memory']['threads']() != 4 and time.monotonic() < give_up:
+            time.sleep(.01)
+        return search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, threads=run['memory']['threads'], **kwargs)
+    entries, _ = planner.parallel_tasks([0, 1], solve, Settings(workers=4, memory_limit_mb=1000), 2, lambda: False, lambda info: None, None,
+                                        lambda done, running: '', 'lane')
+    first, last = [n for name, n in calls if name == names[0]], [n for name, n in calls if name == names[1]]
+    assert first == [2] and last[0] == 2 and len(last) > 1 and set(last[1:]) == {4}
+    assert entries[1].edge_tables['threads'] == 4
+    _same_search(fixed, entries[1])
+
+
+def test_cascade_ladder_finds_a_weighted_route_where_the_exact_search_runs_out(two_tier, monkeypatch):
+    # D1 item 6: the coarse line crosses the wall on the 10 m grid (no incumbent) and the exact cascade search
+    # cannot finish (its rung gets no time). The weighted rungs before it find a route, which is refined,
+    # validated and used; without the ladder the cascade found nothing.
+    import sys
+    from aco_router import planner
+    real = planner.solve_route
+    def exact_runs_out(terrain, start, goal, settings, deadline, *args, heuristic_weight=1., **kwargs):
+        if sys._getframe(1).f_code.co_name == 'cascade_route' and heuristic_weight == 1:
+            deadline = time.monotonic()
+        return real(terrain, start, goal, settings, deadline, *args, heuristic_weight=heuristic_weight, **kwargs)
+    monkeypatch.setattr(planner, 'solve_route', exact_runs_out)
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    ladder = cascade['ladder']
+    assert cascade['coarse_line'] != 'valid' and [r['weight'] for r in ladder] == list(planner.CASCADE_LADDER)
+    # Weighted rungs restart unseeded; the exact rung is seeded with the cheapest of their routes and keeps it.
+    assert all(r['status'] == 'valid' and r['cost'] and not r['seeded'] for r in ladder[:-1])
+    assert ladder[-1]['seeded'] and ladder[-1]['status'] == 'time_limit' and ladder[-1]['cost'] == min(r['cost'] for r in ladder[:-1])
+    assert cascade['status'] == 'time_limit' and cascade['weighted'] and cascade['used'] and cascade['cost'] == ladder[-1]['cost']
+    route = result['routes'][0]
+    assert route['validated'] and not route['optimal'] and route['fine_check']['passed'] is True
+    assert all(p['refined'] for p in route['pieces'])
+
+
+def test_cascade_ladder_falls_back_to_its_cheapest_route_that_does_not_cross_itself(two_tier, monkeypatch):
+    # The exact rung (out of time) reports a route that crosses itself and loop repair (off here) cannot fix it: the
+    # cheapest non-crossing route of the weighted rungs is used instead of giving up the cascade.
+    import sys
+    from aco_router import planner
+    real = planner.solve_route
+    def exact_crosses(terrain, start, goal, settings, deadline, *args, heuristic_weight=1., **kwargs):
+        if sys._getframe(1).f_code.co_name != 'cascade_route' or heuristic_weight != 1:
+            return real(terrain, start, goal, settings, deadline, *args, heuristic_weight=heuristic_weight, **kwargs)
+        found, tried = real(terrain, start, goal, settings, time.monotonic(), *args, heuristic_weight=1., **kwargs)
+        return replace(found, segments=list(found.segments), metrics=found.metrics | {'self_crossings': 1}), tried
+    monkeypatch.setattr(planner, 'solve_route', exact_crosses)
+    monkeypatch.setattr(planner, 'repair_loops', lambda terrain, start, goal, settings, found, *args, **kwargs: (found, 0))
+    result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    assert cascade['uncrossed_fallback'] and cascade['weighted'] and cascade['used']
+    assert cascade['cost'] == min(r['cost'] for r in cascade['ladder'][:-1])
+    assert result['routes'][0]['validated'] and not result['routes'][0]['metrics']['self_crossings']
+
+
+def test_cascade_with_a_holding_coarse_line_runs_one_exact_search(two_tier):
+    # The coarse line holds on the intermediate grid (no wall): it is the incumbent of a single exact search, as before the ladder.
+    result = find_routes(two_tier(corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    assert cascade['coarse_line'] == 'valid' and 'ladder' not in cascade and not cascade['weighted']
+
+
+def test_an_attempt_with_a_stretch_never_compared_for_want_of_a_transition_loses(two_tier, monkeypatch):
+    # D1 item 7: the re-solve after a rejected attempt finds no transition point where the datasets agree, so its
+    # stretch was never compared with the finer data. It rejects nothing but must not beat the measured attempt.
+    from aco_router import planner
+    real, real_agreement, count = planner.refine_route, planner._agreement, [0]
+    def no_transition_on_resolve(*args, **kwargs):
+        count[0] += 1
+        if count[0] > 1:
+            monkeypatch.setattr(planner, '_agreement', lambda *a: None)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            monkeypatch.setattr(planner, '_agreement', real_agreement)
+    monkeypatch.setattr(planner, 'refine_route', no_transition_on_resolve)
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=10))
+    attempts = result['search']['refinement']
+    assert len(attempts) == 2 and attempts[0]['unmeasured'] == 0 and attempts[0]['rejected']
+    assert attempts[1]['rejected'] == 0 and attempts[1]['unmeasured'] >= 1
+    assert all(s['no_transition'] and 'no transition point' in s['reason'] for s in attempts[1]['stretches'])
+    assert result['routes'][0]['cost'] == pytest.approx(attempts[0]['cost'])  # the measured attempt wins

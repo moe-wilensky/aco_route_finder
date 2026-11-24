@@ -57,15 +57,16 @@ def coarsen(terrain, factor):
 
 
 def solve_route(terrain,start,goal,settings,deadline,cancelled,progress,candidate=lambda segments,metrics:None,
-                stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None,memory=None):
+                stage=lambda label,points:None,live=None,forbid=None,corridor=None,h_field=None,incumbent=None,memory=None,heuristic_weight=1.):
     """One A* attempt until deadline: inside `corridor` (a screen band) guided by h_field, or over
     the whole area. Only a completed whole-area search with the analytic heuristic (no h_field)
     is optimal. memory (parallel corridors) overrides search's memory_limit_mb and adds rss_limit_mb,
-    memory_event and memory_pool. Returns (result, attempt records)."""
+    memory_event, memory_pool and threads. heuristic_weight > 1 (the cascade's ladder) is weighted A*.
+    Returns (result, attempt records)."""
     result = search(terrain,start,goal,settings.constraints,settings.weights,construction=settings.construction,
                     time_limit_s=max(0.,deadline-time.monotonic()),cancelled=cancelled,
                     progress=progress,candidate=candidate,live=live,forbid=forbid,corridor=corridor,h_field=h_field,incumbent=incumbent,
-                    **({"memory_limit_mb":settings.memory_limit_mb}|(memory or {})))
+                    heuristic_weight=heuristic_weight,**({"memory_limit_mb":settings.memory_limit_mb}|(memory or {})))
     phase = "corridor" if corridor is not None else "full domain"
     return result,[{"phase":phase,"status":result.status,"expanded":result.expanded}]
 
@@ -248,26 +249,37 @@ def parallel_tasks(items, solve, settings, workers, cancelled, progress, live, p
     """solve(item, run) for every item on `workers` threads (corridor_workers); returns (entries, memory_event):
     entries in item order, None for a task that never started.
 
-    Each task builds edge tables on its share (settings.worker_count() // workers) of the threads; their
-    searches share worker_memory's pool (a search grows while all running searches' own arrays fit the limit),
-    and an RSS trip sets memory_event, which stops every task with memory_limit.
+    Each task builds edge tables on its share of the threads, settings.worker_count() // min(workers, tasks
+    not yet finished), set when it starts and before each tile build (search's threads), so the last tasks
+    running take over the threads the finished ones leave idle; their searches share worker_memory's pool (a
+    search grows while all running searches' own arrays fit the limit), and an RSS trip sets memory_event,
+    which stops every task with memory_limit.
     run = {"cancelled": also true after the trip or another task's failure, "memory": search's memory
-    arguments, "progress": with any phase replaced by phase(done tasks, running focus keys), "live": called
+    arguments and threads, "progress": with any phase replaced by phase(done tasks, running focus keys), "live": called
     only while this task's focus is the lowest running one (None without live), "focus": focus(key) sets
     what the task works on (default its index)}. A task that raises stops the others; the exception
     propagates once every thread has stopped (threads named name-…)."""
-    threads = max(1,settings.worker_count()//workers)
     lock, abort, memory_event = threading.Lock(), threading.Event(), threading.Event()
-    state = {"running":{},"done":0}
+    state = {"running":{},"done":0,"left":len(items)}
+    def threads():
+        with lock:
+            left = state["left"]
+        return max(1,settings.worker_count()//max(1,min(workers,left)))
     pool, rss_mb = worker_memory(settings,workers)
-    memory = {"memory_limit_mb":pool.limit_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event,"memory_pool":pool}
+    memory = {"memory_limit_mb":pool.limit_mb,"rss_limit_mb":rss_mb,"memory_event":memory_event,"memory_pool":pool,"threads":threads}
     stopped = lambda: cancelled() or abort.is_set() or memory_event.is_set()
     def status():
         with lock:
             done, running = state["done"], sorted(state["running"].values())
         return phase(done,running)
     def task(i, item):
-        set_threads(threads)  # per Python thread in Numba
+        try:
+            return started(i,item)
+        finally:
+            with lock:
+                state["left"] -= 1
+    def started(i, item):
+        set_threads(threads())  # per Python thread in Numba
         if stopped():
             return None
         def focus(key):
@@ -837,6 +849,8 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
         record.update(transition_steps_m=[c[0] if c else None for c in (entry_check,exit_check)],
                       transition_slope_diff_pct=[c[1] if c else None for c in (entry_check,exit_check)])
         if entry is None or exit_ is None or exit_ <= entry:
+            # Never compared with the finer data either (refine_score counts it with the unmeasured stretches).
+            record["no_transition"] = True
             record["reason"] = f"no transition point within {settings.seam_tolerance_m:g} m / {settings.seam_slope_tolerance_pct:g}% agreement"
             warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
             continue
@@ -1657,6 +1671,13 @@ def grid_check_warning(check, route_settings, resolution_m):
 CASCADE_MIN_SHARE = .3
 # Smallest margin (m) of the cascade's window around the coarse route.
 CASCADE_MARGIN_M = 300
+# Heuristic weights of the cascade's anytime ladder, used when the coarse line does not hold on the
+# intermediate grid (no incumbent): weighted A* at falling weights, then exact seeded with the best route.
+# A single exact search there can spend its whole time_limit_s without finding a route. No 1.5 rung: on
+# 15km-slocan-valley and hillside-polygon it found nothing in half the time left (263 s, 290 s).
+CASCADE_LADDER = (10, 5, 3, 1)
+# Once the ladder has a route, a weighted rung may use at most this share of the cascade's time left.
+CASCADE_RUNG_SHARE = .5
 
 
 def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve, cancelled, progress, stage, live_for, winning=True):
@@ -1667,13 +1688,20 @@ def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve
     in a window around the route, so its cell centres include the coarse ones. The search runs in
     the corridor's band (upsampled) plus a buffer around the coarse route, guided by relaxed fields
     on the intermediate data, with the coarse line as incumbent when it holds there; no vertex,
-    heading or steep state is pinned. It is a band search and never claims optimality. Only the
+    heading or steep state is pinned. When the coarse line does not hold there, the search is the
+    CASCADE_LADDER: weighted A* at falling weights, each restarted without an incumbent (once a route
+    exists, for at most CASCADE_RUNG_SHARE of the time left), then exact with the cheapest route that
+    does not cross itself (else the cheapest) as its incumbent, for the rest of the time; a memory
+    limit, a cancel or a band without any route stops it. When the best route still crosses itself after
+    loop repair, the cheapest non-crossing route any rung found is used (uncrossed_fallback). weighted:
+    true when the reported route comes from a weighted rung that the exact rung did not complete on. It is a band search and never claims optimality. Only the
     winning route runs it (winning=False skips it: alternatives refine from their coarse route).
     Returns (record, coarse) where coarse is the dict refine_route takes (with "segments" and
     "h_field"), or None when the cascade is skipped or finds no usable route.
     """
     began = time.monotonic()
-    record = {"status":"skipped","resolution_m":None,"band_km2":None,"expanded":0,"runtime_s":0.,"cost":None,"reason":None,"used":False}
+    record = {"status":"skipped","resolution_m":None,"band_km2":None,"expanded":0,"runtime_s":0.,"cost":None,"reason":None,"used":False,
+              "weighted":False}
     def stop(reason, status="skipped"):
         record.update(status=status,reason=reason,runtime_s=time.monotonic()-began)
         return record, None
@@ -1740,11 +1768,47 @@ def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve
     progress({"phase":f"cascade: corridor at {mid_res:.3g} m"})
     # One time_limit_s for the whole cascade: preparing the grid and the relaxed fields count against it.
     deadline = began+settings.time_limit_s
-    found_m,attempts = solve_route(banded,start_m,goal_m,settings,deadline,cancelled,progress,candidate,mid_stage,live,
-                                   corridor=band,h_field=h,incumbent=incumbent)
+    ladder = CASCADE_LADDER if incumbent is None else (1,)
+    attempts, rungs, origin, uncrossed, best, exact_done = [], [], {}, {}, None, False
+    def seen(segments_, metrics, weight):
+        # Weighted routes often cross themselves: keep the cheapest one that does not (the exact rung's incumbent).
+        origin[id(segments_)] = weight
+        if not metrics["self_crossings"] and metrics["objective_cost"] < uncrossed.get("cost",math.inf):
+            uncrossed.update(cost=metrics["objective_cost"],segments=segments_,metrics=metrics)
+        candidate(segments_,metrics)
+    for weight in ladder:
+        now = time.monotonic()
+        if rungs and (cancelled() or now >= deadline):
+            break
+        if rungs:
+            progress({"phase":f"cascade: corridor at {mid_res:.3g} m, weight {weight:g}"})
+        # A weighted rung restarts without an incumbent: seeded, it would stop at once (w x h(start) above the
+        # incumbent proves it w-suboptimal) or search like an exact one. Once a route exists it gets at most
+        # CASCADE_RUNG_SHARE of the time left, so the exact rung, seeded with the best route, keeps the rest.
+        seed = incumbent if weight==1 and len(ladder)==1 else (uncrossed.get("segments",best.segments if best else None) if weight==1 else None)
+        until = deadline if weight==1 or best is None else now+(deadline-now)*CASCADE_RUNG_SHARE
+        found_w,tried = solve_route(banded,start_m,goal_m,settings,until,cancelled,progress,lambda s_,m,w=weight: seen(s_,m,w),mid_stage,live,
+                                    corridor=band,h_field=h,incumbent=seed,heuristic_weight=weight)
+        attempts += tried
+        rungs.append({"weight":weight,"seeded":seed is not None,"status":found_w.status,"expanded":found_w.expanded,"runtime_s":found_w.runtime_s,
+                      "cost":found_w.metrics["objective_cost"] if found_w.metrics else None})
+        if weight==1 or (found_w.metrics is not None and (best is None or found_w.metrics["objective_cost"] < best.metrics["objective_cost"])):
+            best = found_w  # the exact rung's result holds its incumbent when it found nothing cheaper
+        exact_done = weight==1 and found_w.status=="valid"
+        if found_w.status in ("memory_limit","cancelled") or (best is None and found_w.status in ("infeasible","corridor_exhausted")):
+            break  # a lower weight needs more memory; or the band holds no route at all
+    found_m = best if best is not None else found_w
     found_m,repairs = repair_loops(banded,start_m,goal_m,settings,found_m,attempts,deadline,cancelled,progress,candidate,mid_stage,live,
                                    corridor=band,h_field=h)
+    if len(ladder) > 1:
+        record["ladder"] = rungs
+        if not usable(found_m) and uncrossed:
+            # The best route crosses itself and no repair fixed it in time: the cheapest one that does not.
+            found_m, repairs, exact_done = replace(found_m,segments=uncrossed["segments"],metrics=uncrossed["metrics"]), 0, False
+            record["uncrossed_fallback"] = True
     found_m.optimal = False
+    # A route from a weighted rung is weighted unless the exact rung completed on it (or a loop repair replaced it).
+    record["weighted"] = origin.get(id(found_m.segments)) not in (None,1) and not exact_done and not repairs
     record.update(status=found_m.status,expanded=sum(a["expanded"] for a in attempts),loop_repairs=repairs,runtime_s=time.monotonic()-began)
     if not usable(found_m):
         record["reason"] = ("its only route crosses itself" if found_m.metrics is not None else
@@ -1772,7 +1836,8 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
     time_limit_s, and the better of the two by the score below is kept (the cascade never makes a
     result worse). Refining the coarse route: each re-solve blocks the coarse cells under the rejected pieces
     (search only) and gets a fresh time_limit_s; refinement shares one time_limit_s across all
-    attempts. The attempt with the fewest stretches never checked on the finer data, then the fewest
+    attempts. The attempt with the fewest stretches never checked on the finer data (time ran out, or no
+    transition point), then the fewest
     rejected stretches, then validated, then the lowest cost wins (refine_score). solve
     (corridor, h_field) keeps the cascade and the re-solves inside the route's corridor.
     Returns (pieces, refined).
@@ -1787,9 +1852,11 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
         return [r for r in records if r["status"]=="infeasible on finer data" or
                 (r["status"]=="partly refined" and any(map(rejects,r.get("pieces",[]))))]
     def refine_score(records, route):
-        """Lower is better: stretches never checked on the finer data (unknown, so an attempt cut short cannot
-        win by rejecting nothing), then rejected stretches, then not validated, then cost."""
-        return (sum(1 for r in records if r.get("unmeasured")),len(rejected_of(records)),not route["validated"],route["cost"])
+        """Lower is better: stretches never checked on the finer data (unknown: time ran out before them, or no
+        transition point where the datasets agree; so an attempt cannot win by rejecting nothing), then
+        rejected stretches, then not validated, then cost."""
+        return (sum(1 for r in records if r.get("unmeasured") or r.get("no_transition")),len(rejected_of(records)),
+                not route["validated"],route["cost"])
     record["cascade"],mid = cascade_route(terrain,metadata,start,goal,route_settings,found,layers,solve,cancelled,progress,stage,live_for,winning)
     refine_deadline = time.monotonic()+settings.time_limit_s
     attempts, cascaded = [], None

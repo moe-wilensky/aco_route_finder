@@ -240,8 +240,9 @@ class _EdgeTables:
 
     index holds each tile's pool slot (kernels.TILE_MISSING until built, kernels.TILE_DIRECT once
     the pool is full). The pool grows by doubling up to cap_mb and the grid's tile count; freeze() stops
-    it where it is (a growth that would cross a memory limit). Tiles are built on build_threads()
-    threads (kernels.build_tiles), serially on one; both give the same entries bit for bit.
+    it where it is (a growth that would cross a memory limit). Each tile is built on the calling thread's
+    build_threads() at that build (kernels.build_tiles), serially on one; both give the same entries bit
+    for bit. threads records the most any build used.
     """
     def __init__(self, shape, n_edges, tile, cap_mb):
         self.tile = tile
@@ -254,7 +255,6 @@ class _EdgeTables:
         self.used = self.direct = 0
         self.build_s = 0.
         self.threads = build_threads()
-        self.builder = kernels.build_tiles if self.threads > 1 else kernels.build_tiles_serial
 
     def _slots(self):
         """Pool slots after the next doubling: at least 8, at most the cap and the grid's tiles."""
@@ -283,8 +283,11 @@ class _EdgeTables:
             self.ok = np.concatenate([self.ok,np.empty(extra,np.uint8)])
             self.cost = np.concatenate([self.cost,np.empty(extra)])
             self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
+        threads = build_threads()
+        self.threads = max(self.threads,threads)
+        builder = kernels.build_tiles if threads > 1 else kernels.build_tiles_serial
         began = time.perf_counter()
-        self.builder(np.array([tile_id],np.int64),np.array([self.used],np.int64),self.tile,self.ok,self.cost,self.bits,*measure_args)
+        builder(np.array([tile_id],np.int64),np.array([self.used],np.int64),self.tile,self.ok,self.cost,self.bits,*measure_args)
         self.build_s += time.perf_counter()-began
         self.index.flat[tile_id] = self.used
         self.used += 1
@@ -350,7 +353,7 @@ def search(terrain, start, goal, limits, weights, *,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
            start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None,
-           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None):
+           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None, threads=None):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -375,7 +378,9 @@ def search(terrain, start, goal, limits, weights, *,
     by filling the table to TABLE_LOAD_FULL (result.table_load); the search stops with memory_limit only
     when that is reached too, or the heap cannot grow. Neither changes the expansions, only when the
     search stops. time_up() true also ends it with time_limit (a budget that changes while it runs,
-    e.g. a parallel refinement piece's).
+    e.g. a parallel refinement piece's). threads() (planner.parallel_tasks: the workers' share of the tasks
+    still running) sets the calling thread's edge-table build threads before each tile build; the tables,
+    and so the search, are the same on any count.
     """
     began = time.monotonic()
     process = psutil.Process()
@@ -499,6 +504,8 @@ def search(terrain, start, goal, limits, weights, *,
                 extra = tables.growth()/1024**2
                 if extra and not fits(own,extra):
                     tables.freeze()
+                if threads is not None:
+                    set_threads(threads())
                 # A chunk cut short by a missing tile says nothing about the chunk budget.
                 tables.build(pending[0],args)
             else:
