@@ -19,6 +19,9 @@ SEAM_TOLERANCE_M = 1e-3
 # centred on each sample, so single-pixel noise in fine data does not count as a breach.
 FINE_CHECK_WINDOW_M = 2.
 FINE_CHECK_WINDOW_CELLS = 2
+# Nearest cell of a fractional pixel coordinate: round half up, as the search does, with a tolerance for
+# the WGS84 round trip (a search point on a cell boundary comes back ~1e-10 cells short of it).
+CELL_EPS = 1e-6
 
 
 def _pixels(coordinates, metadata):
@@ -26,6 +29,11 @@ def _pixels(coordinates, metadata):
     x, y = Transformer.from_crs(4326, metadata["crs"], always_xy=True).transform(lon, lat)
     col, row = ~rasterio.Affine(*metadata["transform"]) * (np.asarray(x), np.asarray(y))
     return np.asarray(row) - .5, np.asarray(col) - .5  # cell centres at integers
+
+
+def _cell(v):
+    """Nearest cell index of fractional pixel coordinates (cell centres at integers)."""
+    return np.floor(np.asarray(v) + .5 + CELL_EPS).astype(int)
 
 
 def _densify(row, col, step=.25):
@@ -112,7 +120,7 @@ def fine_check(coordinates, elevation, metadata, limits, lidar=True):
     grade_limit = limits.max_grade_pct-margin
     violations = _runs(grade > grade_limit+GRADE_TOLERANCE_PCT, s, grade, "max_grade_pct", grade_limit)
     rows, cols = elevation.shape
-    near_r, near_c = np.floor(row+.5).astype(int), np.floor(col+.5).astype(int)
+    near_r, near_c = _cell(row), _cell(col)
     step_c, step_r = np.diff(col)*dx, np.diff(row)*dy
     heading = np.arctan2(np.r_[step_r, step_r[-1:]], np.r_[step_c, step_c[-1:]])
     side = np.zeros(len(row))
@@ -292,7 +300,7 @@ def check_route(pieces, settings, reported=None):
         if problem:
             return errors + [f"piece {number+1}: {problem}" if len(pieces) > 1 else problem]
         ends.append((z[0], z[-1]))
-        near_r, near_c = np.floor(row+.5).astype(int), np.floor(col+.5).astype(int)
+        near_r, near_c = _cell(row), _cell(col)
         for i in range(1, len(row)):
             if near_r[i] != near_r[i-1] and near_c[i] != near_c[i-1] and (blocked[near_r[i], near_c[i-1]] or blocked[near_r[i-1], near_c[i]]):
                 errors.append(f"sample {i} cuts diagonally between barrier cells")

@@ -408,7 +408,7 @@ def test_real_worker_lifecycle_and_exports(local_settings):
 from aco_router.settings import PROFILES
 from aco_router.planner import coarsen
 from aco_router.geodata import from_wgs84, MissingData
-from aco_router.validation import check_export
+from aco_router.validation import check_export, _pixels
 from pyproj import Geod
 
 
@@ -618,6 +618,36 @@ def test_independent_validator_rejects_bad_exports(local_settings):
     assert any('grade' in e for e in check_export(route['coordinates'], steep, terrain.blocked, metadata, local_settings))
     moved = [list(p) for p in route['coordinates']]; moved[-1] = [moved[-1][0]+.001, moved[-1][1]]
     assert any(e.startswith('end is') for e in check_export(moved, terrain.elevation, terrain.blocked, metadata, local_settings))
+
+
+def test_validator_cell_uses_the_search_tie_rule():
+    from aco_router.validation import _cell
+    t = Terrain(np.zeros((8, 8)), 10, 10)
+    for k in range(1, 6):
+        _, rr, cc = t.sample(np.array([[(k+.5)*10, (k+.5)*10]]))
+        # The WGS84 round trip brings a point on a cell boundary back ~1e-10 cells short of it.
+        assert _cell(np.array([k+.5-1e-10])).tolist() == rr.tolist() == cc.tolist() == [k+1]
+        assert _cell(np.array([k+.5+1e-10, k+.4, k+.6])).tolist() == [k+1, k, k+1]
+
+
+def test_route_through_cell_corners_takes_the_search_cell(local_settings):
+    dem, metadata, _, _ = prepare_dem(local_settings)
+    t = terrain_with_layers(dem, metadata, {})
+    z = np.zeros_like(t.elevation)
+    z[4], z[5], z[6:] = 10, 20, 10  # side slope 100% on row 4, 0% on row 5
+    # Vertices on the corners between rows 4 and 5: the search takes row 5 (round half up), where the route passes.
+    points = [[(m+.5)*t.dx, 4.5*t.dy] for m in range(2, 31)]
+    coordinates = to_wgs84(points, metadata)
+    row, _ = _pixels(coordinates, metadata)
+    assert np.any(np.floor(row+.5) == 4)  # the round trip puts some corners on the failing row's side
+    _, rr, _ = Terrain(z, t.dx, t.dy).sample(np.asarray(points))
+    assert set(rr.tolist()) == {5}
+    (slon, slat), (elon, elat) = coordinates[0], coordinates[-1]
+    settings = replace(local_settings, start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon,
+                       constraints=limits(max_side_slope_pct=50))
+    assert check_export(coordinates, z, t.blocked, metadata, settings) == []
+    steep = z.copy(); steep[6:] = 40  # now row 5 fails too
+    assert any('side slope' in e for e in check_export(coordinates, steep, t.blocked, metadata, settings))
 
 
 def test_api_cancel_job(obstacle_settings):
