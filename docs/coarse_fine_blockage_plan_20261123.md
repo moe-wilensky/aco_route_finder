@@ -468,6 +468,74 @@ order when that does happen.
 3. `AGENTS.md`: the D0 scripts in Commands, the conventions for every step that was built, the
    budget note and the test count.
 
+## Part D acceptance results (2026-11-24)
+
+Built: DM, D0 (measurement), D1 items 5, 6 and 7, and two follow-ups from the D1 diagnosis:
+- **Validation tie rule** (commit 2945042): `validation.py` now maps a coordinate to its nearest cell by the search's
+  round-half-up rule plus `CELL_EPS` = 1e-6 cells. A search point on a cell boundary came back from the WGS84 round trip
+  ~1e-10 cells short (15km: col 839.4999999998 for 839.5), so validation judged the neighbouring cell. This was the
+  "side slope 1 point over" failure of D1's refined 15km cascade route, and D0b's hillside `validation_failed` piece
+  (3 432–3 943 m, 110% + 8.4 points). The D0b 15km self-crossing piece (979–1 559 m) is a geometry failure and remains.
+- **Cascade guard** (commit 74924d0): a cascade route that fails `describe_route` unrefined is not refined
+  (`used: false`, reason names the errors). Since the tie fix, the 15km weighted cascade route validates unrefined,
+  so the guard did not fire on any case.
+
+D2, D3 and D4 are not built. The full suite has 189 tests, all passing.
+
+Benchmarks: 600 s warm, `workers = auto`, one case per process (scratchpad runner `rss_run.py`), each after a serial
+`_measure` check (1.29–1.30 M calls/s). Results and scripts are in `.trail-planner/benchmarks/part-d-acceptance-20261124/`
+(`comparison.json`, `comparison.txt`). They are compared with Part B acceptance (`part-b-acceptance-20261122/`, auto1 and
+auto2, all six cases in one `benchmark` process) and with the DM and D1 runs.
+
+| case | reported routes (cost, status, fine check / violations, `KEPT_BREAKS` in the chosen attempt) | profile attempts | cascade (status, weighted, used) | peak RSS | memory_limit stops / re-runs | wall s (Part B auto1 / auto2 → D) | vs Part B |
+|---|---|---|---|---|---|---|---|
+| 5km-slocan-valley | 8 587.27 valid, pass, 0; 9 345.00 valid, pass, 0 | reasonably_fit valid | valid, no, used | 3.8 GB | 0 / 0 | 205 / 170 → 175 | identical |
+| 15km-slocan-valley | 96 809.19 valid_coarse_only, fail 107 (90 grade + 16 side in kept-coarse pieces, 1 grade refined), 8 (5 time_limit, 2 corridor_exhausted, 1 validation_failed crossing) | reasonably_fit valid | memory_limit (exact rung), weighted 121 498, not used (refined 118 291, 2 rejected: coarse refinement scores the same and is cheaper) | 11.7 GB | cascade's exact rung 1 / 1 merge re-run (crossing piece 979 m, also in DM and D1) | 2 135 / 2 000 → 1 371 | identical |
+| 30km-north-west | 106 696.52 vco, fail 5, 1 (time_limit); 109 630.37 vco, fail 2, 0; 110 154.10 vco, fail 5, 1; 112 665.72 vco, fail 5, 1 | reasonably_fit valid | skipped (5% on finer data) | 4.6 GB | 0 / 0 | 1 872 / 1 867 → 1 244 | routes 1, 3, 4 differ (D1 item 7), = D1 |
+| hillside-polygon | 36 311.15 valid, pass, 0 | advanced valid | valid, no, not used (refined 30 273.66, 1 rejected) | 6.7 GB | 0 / 0 | 1 576 / 1 565 → 772 | differs (validation fix) |
+| 7km-lidar-edge | 34 099.79, 34 944.77, 36 798.99, all valid, no fine data under them, 0 | beginner infeasible, reasonably_fit valid | skipped (23 m grid) | 1.4 GB | 0 / 0 | 18 / 18 → 18 | identical |
+| steep_lidar_climb | 30 343.12 valid, pass, 0, `escalated_from: beginner` | beginner infeasible, reasonably_fit infeasible, advanced valid | valid, no, used | 11.8 GB | 0 / 0 | 1 266 / 1 275 → 1 259 | identical |
+
+(vco = `valid_coarse_only`.)
+
+Changes against Part B acceptance, by cause:
+- **DM (memory).** Part B's memory re-runs are gone: steep_lidar_climb re-solved corridors 0 and 4 alone, and
+  hillside-polygon re-ran 3 pieces after `memory_limit`; neither does now. Peak RSS: steep 14.6 → 11.8 GB, 15km 22.8 →
+  11.7 GB. The same routes. 15km's cascade still ends `memory_limit` on some runs (Part B auto2, the cascade-guard run,
+  this one) and `time_limit` on others (Part B auto1, DM, D1). With `memory_limit_mb` unset the limit is 0.6 × the
+  memory available when the search starts, so it is the run's free memory that decides, not the code.
+- **D1 item 7** (30km-north-west). Attempt 0 (106 696.52, one time-limited `KEPT_BREAKS` piece) now beats the re-solve
+  (108 374, 0 rejected but its first 1.26 km never compared with the LiDAR). Routes 3 and 4 change the same way (110 315.72
+  → 110 154.10, 112 827.34 → 112 665.72). Fine-check violations: 10, 2, 10, 10 → 5, 2, 5, 5. The best route has one
+  `KEPT_BREAKS` piece where Part B's had none, but Part B's route had a stretch the LiDAR never checked.
+- **D1 item 6** (15km cascade ladder). The cascade now has a route: weight 10 136 597 (it crosses itself), weight 5
+  130 762, weight 3 121 498. The exact rung was seeded with the weight-3 route. That route is refined and loses to the
+  refined coarse route on cost (same score otherwise), so the report is unchanged.
+- **Validation fix** (hillside-polygon). The piece at 3 432 m that failed composite validation in every earlier run
+  (`validation_failed`, merge re-run) is refined. Attempt 0 has 2 `KEPT_BREAKS` pieces instead of 3, so the re-solve
+  around them blocks fewer cells and finds a route (it ended `corridor_exhausted` in D0b and D1). That re-solve's
+  refinement rejects nothing and wins `refine_score`. The reported route goes from 30 206.06 (Part B; 30 273.66 in DM
+  and D1), `valid_coarse_only` with 10 (3) fine-check violations, to 36 311.15 `valid`, fine check passed. It is 20.2%
+  costlier than Part B. `refine_score` ranks rejected stretches before cost with no bound on the extra cost (see open
+  issues). The Step 1 replay (`validation-fix-20261124/`, workers = 1, cascade off) predicted it: attempt 1 with 0
+  rejected stretches, 37 363.7.
+- **D1 item 5** (threads to the last lanes). No visible route change: the D1 runs already match.
+- Wall time is at most Part B's on every case (5km 175 s against 170–205). No case's peak RSS exceeds 11.8 GB.
+
+Against D1's acceptance targets: `KEPT_BREAKS` in the best routes: 15km 8 → 8, 30km 0 → 1 (above), hillside 3 → 0.
+Reported routes failing the fine check: 1 → 0 on hillside, unchanged elsewhere (15km 1, 30km 4). Wall time is not
+above Part B on any case.
+
+Open issues:
+- Fine pieces where the coarse line breaks a limit still run out of time (15km: 5 `time_limit` pieces; 30km: 1 per
+  route). D0b measured the heuristic at a piece's start at only 0.49–0.83 of the real cost: a tighter heuristic for
+  fine pieces is the next lever.
+- `refine_score` prefers 0 rejected stretches at any extra cost (hillside +20%). A bound such as
+  `max_cost_increase_pct` would keep the cheaper route when the cleaner one costs much more, but that is a policy decision.
+- 15km's two pieces exhausted at their first expansion and its self-crossing spliced piece ("Left out on purpose",
+  D1 item 4) remain.
+- The 15km cascade spends ~400–600 s and is not used: its weighted route is 25% costlier than the coarse route.
+
 ---
 
 ## Left out on purpose (small gain or large run time)
