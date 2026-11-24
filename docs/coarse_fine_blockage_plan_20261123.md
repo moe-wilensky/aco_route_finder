@@ -186,6 +186,52 @@ also record what D1 item 6 needs. Re-run only the cascade search from the saved 
 
 These numbers decide which fixes in D1 are built.
 
+### D0 results (2026-11-23)
+
+Serial `_measure` before each run: 1.32 M calls/s. Results in `.trail-planner/benchmarks/d0-20261123/`.
+
+**D0a** (`blockage-check-20261123-220157.json`, 84 s): 24 escalated results, 4 distinct cases.
+
+| case (requested profile, screen grid) | line | blocking stretches | share of line | on fine data / joined | gate |
+|---|---|---|---|---|---|
+| 7km-lidar-edge (beginner, 23 m; 10 results) | relaxed | 69 | 28.2% | 0 / 0 | fails |
+| job 22cda0ce, 49.70/-117.57 (beginner, 23 m) | relaxed | 49 | 25.1% | 0 / 0 | fails |
+| steep_lidar_climb, fixed 23 m (reasonably_fit; 2 results) | relaxed | 1 (23 m) | 0.5% | 1 / 1 | passes (1.5 s), but D2 does not apply |
+| steep_lidar_climb (beginner, 10 m; 11 results) | minimax_grade | 70 | 17.0% | 70 / 51 | fails (47 s) |
+
+- D2: no-go (1 of 4; 0 of the 3 auto runs). D3: go by the rule (1 of the 3 failing cases, steep_lidar_climb, at 17% <= 0.2),
+  but its minimax line is 11.8 km for a 1.4 km route (MINIMAX ignores length) with 70 stretches, so D3 would cut it into
+  ~140 pieces. Decide before building D3; a shorter line (e.g. the requested-limits field where it joins) may be needed.
+- On 2 of the 3 "relaxed" lines the relaxed field under the requested limits (no `SCREEN_MARGIN_PCT`) joins the endpoints
+  too (`exact_joined`), e.g. job 22cda0ce: its 49 stretches come from the screen margin, and the lattice failure is a
+  lattice-only one (turns, steep rule).
+
+**D0b** (`refine-failures-20261123-220426.json`, 38 min): the three failing best routes, refinement replayed at
+`workers = 1` from captured coarse routes (coarse costs equal the saved ones). Every piece outcome, attempt count and final
+cost equals the Part B follow-up w1 run's. 12 pieces not refined:
+
+| outcome | 15km | 30km | hillside | notes |
+|---|---|---|---|---|
+| `time_limit`, no route found | 5 | 1 | 2 | budgets 29–105 s; weight-3 seed (0.3 of it) and exact both found nothing |
+| `corridor_exhausted` | 2 | – | – | 1 state expanded in every search (×1 and ×2, seed and exact); relaxed field joins in the corridor and the window |
+| `validation_failed` | 1 | – | 1 | 15km: spliced route crosses itself (4 segment pairs); hillside: side slope 110% (8.4 points over) |
+
+- Item 1 (weight ladder): the seed again at weight 10 for the same time found a route on 1 of 8 time-limited pieces (15km
+  20.4–21.5 km, in 22 s), at weight 5 on 0 of 8. Weak support. The heuristic at a piece's start is 0.49–0.83 of the cost
+  of the route later found (refined pieces).
+- Item 2 (wider corridor): not supported. Both exhausted pieces stop after one expansion: the pinned start heading and
+  steep state leave no successor, which no corridor width changes (a local transition fix, like item 4, would).
+- Item 3 (split long pieces): not supported. Time-limited pieces median 493 m (220–1103 m), refined pieces 504 m.
+- Item 4 (spliced-route failures): 2 cases, causes above; locations not recorded. No local fix identified yet.
+- Item 6 (cascade ladder): supported. 15km-slocan-valley, same 60.2 km² band, no incumbent: weight 3 found a route
+  (status valid, cost 121 498 on the 5.75 m grid; it left the coarse corridor) after 10.2 M expansions, 22 s of search,
+  33 s in all; the exact search ran 600 s and 148.7 M expansions with none.
+- Retries: 15km and hillside ran one re-solve each, which ended `corridor_exhausted` (28 s, 31 s), so one attempt only.
+  30km's re-solve found a route whose attempt rejects nothing and wins `refine_score` (108 374 vs 106 697), but its first
+  stretch (0–1.26 km) was kept coarse with "no transition point within 0.5 m / 2% agreement", which counts as neither
+  rejected nor unmeasured; the reported route then fails the fine check there (10 violations). Not in D1's list: a
+  `refine_score` fix (count such stretches) would have kept attempt 0.
+
 ---
 
 ## D1. Fine searches that run out of time where the coarse line breaks a limit (main change)
@@ -274,74 +320,14 @@ hillside-polygon:
 
 ---
 
-## D2. Check the blockage on the fine data before escalating the profile (if D0a passes)
+## D2. Check the blockage on the fine data before escalating the profile (dropped by D0a)
 
-**When.** In `find_routes`' profile loop, after `screen_and_solve` returns no usable route
-under the requested profile and before `harder_profile` is tried, only when
-`refine_requested`, `cascade_resolution_m != 0` and `refinable_tiers(metadata, ...)` is
-non-empty. Only the requested profile (the first attempt) is checked; later escalations work as today.
-
-**Steps.**
-
-1. **Locate the blockage on the coarse grid** (`screen.py`, new `blockage(...)` next to
-   `diagnose`).
-   - **Relaxed fields could not join the endpoints:** take the route of the field that drops
-     the violated limit, and trace it (`screen.trace`). That is `diagnose`'s MINIMAX grade
-     field (the gentlest-max-grade route) when `min_max_grade_pct` is finite. Otherwise it is
-     the field without the side-slope limit, when `reachable_without_side_slope_limit`.
-   - **Relaxed fields joined but the lattice found nothing** (`infeasible` /
-     `corridor_exhausted`): take the best relaxed route (`f.forward_parent` traced from the goal).
-   - The **blocking stretches** are the runs of that route's steps that break the requested
-     limits (grade or side slope, as `_measure` judges a straight step, without the
-     `SCREEN_MARGIN_PCT` loosening).
-   - A lattice-only failure may have no blocking stretch; then the whole route is the
-     candidate line.
-2. **Cheap fine-data gate.**
-   - Keep the stretches that lie on refinable tiers (`route_tiers` logic on the stretch cells).
-   - For each, compute a relaxed field (`screen.field`, requested limits) on the fine data in a
-     window around the stretch, from its entry cell to its exit cell. Size the window with
-     `fine_window` and margin `corridor_width_m`, as refinement does.
-   - The gate passes when every blocking stretch is on fine data and joined there.
-   - It costs seconds (relaxed fields only). If it fails (a stretch is off LiDAR, or the fine
-     data block it too), record that and escalate exactly as today. No lattice search runs.
-3. **Search under the requested profile on the intermediate grid.**
-   - If the gate passes, run `cascade_route` under the requested profile, with its own
-     `time_limit_s`. The traced route is the coarse line (no lattice incumbent). Its band is the
-     route buffer, ×4 as in the cascade's "relaxed fields cannot join" case.
-   - If it returns a usable route, that route becomes the best route. It is refined
-     (`refine_with_retries`), fine-checked and reported with:
-     - `profile` = the requested profile;
-     - `optimal = false`;
-     - the warning "The coarse data show no route under {profile}; the {res} m data do."
-   - No escalation runs, and there are no alternatives (only one corridor was searched).
-4. Otherwise escalate as today. The attempt is kept in the record either way.
-
-**Record.**
-- `search.blockage = {status, line, stretches, gate_s, cascade, used}`, where `line` is
-  `"minimax_grade"`, `"no_side_slope"` or `"relaxed"` and each stretch is
-  `{from_m, to_m, limit, on_fine_data, joined}`.
-- `search.profile_attempts[0]` gets `blockage_status`.
-
-**Budget.** At most one extra `time_limit_s` (the cascade search), and only after the gate
-passes. When it succeeds it replaces the escalated searches, which cost far more: the advanced
-coarse phase alone took 952 s on steep_lidar_climb at 600 s per corridor. Update `AGENTS.md`'s
-`time_limit_s` budget note.
-
-**Limit.**
-- The search runs on the intermediate grid (5 m by default), so a passage narrower than about 2
-  intermediate cells can pass the fine gate and still be missed.
-- The fine gate makes this a cheap miss (one cascade budget), not a wrong route.
-- Refinement then moves the route onto the fine data as usual.
-
-**Tests.**
-- A `two_tier` fixture where the coarse grid shows a steep band that blocks the requested
-  profile and the fine tier has a gentle bench across it. The route is found under the
-  requested profile without escalation, `search.blockage.used` is true, and the route validates
-  and passes the fine check.
-- Same terrain with the bench removed from the fine tier: the gate fails, escalation runs as
-  today, and `search.blockage.status` says why.
-- A blocking stretch off the fine tier: no gate field is computed, and escalation runs as today.
-- `cascade_resolution_m = 0`: no blockage check (today's behaviour exactly).
+D0a (`benchmarks/blockage_check.py`, `.trail-planner/benchmarks/d0-20261123/blockage-check-20261123-220157.json`): the gate
+passed on 1 of 4 distinct escalated cases (below the one-in-three rule), and that one (reasonably_fit at a fixed 23 m) is a
+run D2 would not touch (no refinement without `resolution_m = auto`). On the 3 cases D2 applies to it passed on none:
+the blockages of 7km-lidar-edge and the 49.70/-117.57 job lie off the LiDAR (0 of 118 stretches on fine data), and
+steep_lidar_climb's lies on it but the fine data join 51 of its 70 stretches, not all. Steps 1 and 2 exist as library
+functions (`screen.blockage`, `planner.fine_gate`); D3 uses step 1's blocking stretches.
 
 ---
 

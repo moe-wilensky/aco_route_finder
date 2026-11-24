@@ -1062,6 +1062,49 @@ def test_refinement_rejects_a_wall_the_coarse_grid_smooths_over(two_tier):
     assert geojson(result)['features'][0]['properties']['status'] == 'valid_coarse_only'  # still exportable
 
 
+def test_blockage_traces_the_line_and_its_blocking_stretch():
+    from aco_router import screen
+    c = limits()
+    # A 12 m step between two columns blocks every crossing under 15%; the gentlest crossing needs about 54%.
+    z = np.zeros((20, 30)); z[:, 15:] = 12.
+    start, goal = (10, 2), (10, 27)
+    blocked = screen.blockage(Terrain(z, 10, 10), start, goal, c, Weights())
+    assert blocked['line'] == 'minimax_grade' and len(blocked['stretches']) == 1
+    s = blocked['stretches'][0]
+    assert 'max_grade' in s['limit'] and blocked['cells'][s['first']][1] <= 14 and blocked['cells'][s['last']+1][1] >= 15
+    assert blocked['blocking_m'] == pytest.approx(s['to_m']-s['from_m']) and 0 < blocked['share'] < .5
+    # Joined relaxed fields: the best relaxed route, with no blocking stretch on flat ground.
+    flat_ = screen.blockage(flat((20, 30)), start, goal, c, Weights())
+    assert flat_['line'] == 'relaxed' and flat_['stretches'] == [] and flat_['cells'][0] == start and flat_['cells'][-1] == goal
+    # A step into a barrier; nothing joins the endpoints across a wall of barriers.
+    walled = flat((20, 30)).with_blocked(np.zeros((20, 30), bool) | (np.arange(30) == 15)[None, :])
+    assert screen.step_limits(walled, [(10, 14), (10, 15)], c, Weights()) == ['barrier']
+    assert screen.step_limits(walled, [(10, 13), (10, 14)], c, Weights()) == [None]
+    assert screen.blockage(walled, start, goal, c, Weights())['line'] is None
+
+
+def test_fine_gate_checks_blocking_stretches_on_the_finer_data(two_tier):
+    from aco_router import planner
+    def gates(lidar):
+        settings = replace(two_tier(lidar=lidar, corridor_width_m=60), resolution_m=20)
+        dem, metadata, (start, goal), source = prepare_dem(settings)
+        terrain = terrain_with_layers(dem, metadata, {}, source)
+        row = start[0]
+        on = np.flatnonzero(terrain.datasets[row] == 1)
+        def line(cols):
+            cells = [(row, int(col)) for col in cols]
+            return {'cells': cells, 'stretches': [{'from_m': 0., 'to_m': 20.*(len(cells)-1), 'first': 0, 'last': len(cells)-2, 'limit': 'max_grade'}]}
+        return [planner.fine_gate(terrain, metadata, settings, {}, line(cols)) for cols in (range(on[0]+2, on[-1]-1), range(start[1], on[0]-2))]
+    joined, off = gates(lambda x, y: plane(x, y)+8)
+    assert joined['passed'] and joined['gate_s'] >= 0
+    assert joined['stretches'][0] | {'field_s': 0} == {'from_m': 0., 'to_m': joined['stretches'][0]['to_m'], 'limit': 'max_grade',
+                                                       'on_fine_data': True, 'joined': True, 'resolution_m': 4, 'field_s': 0}
+    assert not off['passed'] and off['stretches'][0]['on_fine_data'] is False and off['stretches'][0]['joined'] is None
+    # A 4 m wall across the whole LiDAR patch: the finer data block the stretch too.
+    walled, _ = gates(lambda x, y: plane(x, y)+np.where(np.abs(x-450800) <= 3, 4., 0.))
+    assert not walled['passed'] and walled['stretches'][0]['on_fine_data'] and walled['stretches'][0]['joined'] is False
+
+
 def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
     # The wall makes the coarse line invalid on the fine data, so each piece runs the weighted seed and
     # the exact search; both time out, and a wider corridor would not help.

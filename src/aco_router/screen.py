@@ -230,3 +230,78 @@ def diagnose(terrain, start, goal, limits, weights):
     # MINIMAX ignores the grade limit, so a finite value means only the grade limit separates the endpoints.
     return {"min_max_grade_pct": float(needed*100) if np.isfinite(needed) else None,
             "reachable_without_side_slope_limit": bool(np.isfinite(no_side[goal]))}
+
+
+# Requested limits, not loosened: what a lattice route under the profile must meet.
+EXACT_MARGINS = (0., 0.)
+_DIRECTION = {(int(dr), int(dc)): d for d, (dr, dc) in enumerate(kernels.DIRS16)}
+
+
+def step_limits(terrain, cells, limits, weights):
+    """For each straight step between consecutive cells of a field's line (DIRS16 neighbours): None when
+    _measure accepts it under the requested limits (no SCREEN_MARGIN_PCT loosening), else what it breaks:
+    "max_grade", "max_side_slope", both joined by "+", or "barrier" (blocked or unknown ground)."""
+    arrays = _arrays(terrain, limits, weights, EXACT_MARGINS)
+    (elevation, blocked, streams, gx, gy, lidar, dx, dy, limit_array, _, e_start, e_len, px, py, psin, pcos, pk) = arrays
+    n = int(e_len.max())
+    z, dist, wet = np.empty(n), np.empty(n), np.zeros(n, bool)
+    nr_, nc_ = np.empty(n, np.int64), np.empty(n, np.int64)
+    corridor = np.ones((1, 1), bool)
+    loose = {"max_grade": kernels.MAX_GRADE, "max_side_slope": kernels.MAX_SIDE}
+    def ok(r, c, d, relax=()):
+        array = limit_array.copy()
+        for key in relax:
+            array[loose[key]] = 1e9
+        return kernels._measure(r, c, d, elevation, blocked, streams, gx, gy, dx, dy, corridor, False,
+                                e_start, e_len, px, py, psin, pcos, pk, array, z, dist, wet, nr_, nc_, lidar)[0]
+    out = []
+    for (r, c), (r2, c2) in zip(cells[:-1], cells[1:]):
+        d = _DIRECTION[(r2-r, c2-c)]
+        if ok(r, c, d):
+            out.append(None)
+        else:
+            out.append(next(("+".join(relax) for relax in (("max_grade",), ("max_side_slope",), ("max_grade", "max_side_slope"))
+                             if ok(r, c, d, relax)), "barrier"))
+    return out
+
+
+def blockage(terrain, start, goal, limits, weights, forward=None):
+    """Where the requested limits block the coarse grid: a candidate line and its blocking stretches.
+
+    The line is the best relaxed route (forward field traced from the goal, kind "relaxed") when the
+    relaxed fields join the endpoints (forward = that field's (dist, parent), else it is computed), else
+    the line of the field that drops the violated limit, as in diagnose: the gentlest-maximum-grade
+    route ("minimax_grade") or the route without the side-slope limit ("no_side_slope"); None when
+    neither joins them. Blocking stretches are runs of the line's steps that break the requested limits
+    (step_limits), each {"from_m", "to_m", "first", "last" (step indices), "limit"}. A lattice-only
+    failure can have none; then the whole line is the candidate."""
+    dist, parent = forward if forward is not None else field(terrain, start, limits, weights)
+    kind = "relaxed"
+    if not np.isfinite(dist[goal]):
+        kind = None
+        for name, relaxed, mode in (("minimax_grade", replace(limits, max_grade_pct=1e9), kernels.MINIMAX),
+                                    ("no_side_slope", replace(limits, max_side_slope_pct=1e9), kernels.SUM)):
+            dist, parent = field(terrain, start, relaxed, weights, mode=mode)
+            if np.isfinite(dist[goal]):
+                kind = name
+                break
+    if kind is None:
+        return {"line": None, "cells": [], "along_m": [], "length_m": 0., "stretches": [], "blocking_m": 0., "share": 0.}
+    cells = trace(parent, goal)[::-1]
+    points = to_points(cells, terrain)
+    along = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    broken = step_limits(terrain, cells, limits, weights)
+    stretches, i = [], 0
+    while i < len(broken):
+        if broken[i] is None:
+            i += 1
+            continue
+        j, kinds = i, set()
+        while j < len(broken) and broken[j] is not None:
+            kinds.update(broken[j].split("+"))
+            j += 1
+        stretches.append({"from_m": float(along[i]), "to_m": float(along[j]), "first": i, "last": j-1, "limit": "+".join(sorted(kinds))})
+        i = j
+    blocking = sum(s["to_m"]-s["from_m"] for s in stretches)
+    return {"line": kind, "cells": cells, "along_m": along.tolist(), "length_m": float(along[-1]), "stretches": stretches,
+            "blocking_m": float(blocking), "share": float(blocking/along[-1]) if along[-1] > 0 else 0.}

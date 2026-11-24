@@ -909,6 +909,52 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
     return compose(accepted,cursor),records,warnings_
 
 
+def fine_gate(terrain, metadata, settings, layers, blocked, cancelled=lambda:False):
+    """Do the finer data join each blocking stretch of a coarse line (screen.blockage) under the requested limits?
+
+    A stretch is on fine data when every cell from its entry to its exit came from one refinable tier
+    (refinable_tiers). For those, a relaxed field (screen.field, requested limits, no margin loosening)
+    runs on that tier alone, in a window around the stretch sized as refinement sizes it (fine_window,
+    margin the widest piece corridor), from the stretch's entry cell; the stretch is joined when it
+    reaches the exit cell. The gate passes when there is at least one stretch and every one is on fine
+    data and joined. Returns {"passed", "stretches": [{from_m, to_m, limit, on_fine_data, joined,
+    resolution_m, field_s, reason}], "gate_s"}."""
+    began = time.monotonic()
+    tiers = refinable_tiers(metadata,settings)
+    limits, weights = settings.constraints, settings.weights
+    margin = max(REFINE_CORRIDOR_MULTIPLIERS)*settings.corridor_width_m*metadata.get("grid_scale_factor",1.)
+    records = []
+    for stretch in blocked["stretches"]:
+        cells = blocked["cells"][stretch["first"]:stretch["last"]+2]
+        tier_at = {int(terrain.datasets[c]) if terrain.datasets is not None else -1 for c in cells}
+        record = {k:stretch[k] for k in ("from_m","to_m","limit")}|{"on_fine_data":len(tier_at)==1 and tier_at <= set(tiers),"joined":None}
+        records.append(record)
+        if not record["on_fine_data"]:
+            record["reason"] = "not on one finer dataset"
+            continue
+        tier = tier_at.pop()
+        points = screen.to_points(cells,terrain)
+        clock = time.monotonic()
+        try:
+            bounds,fine_res = fine_window(_to_proj(points,metadata),metadata,tiers[tier],margin)
+            window = {"bounds":bounds,"resolution_m":fine_res,"grid_scale_factor":metadata["grid_scale_factor"]}
+            dem,meta_f,_,src = prepare_dem(settings,cancelled,window=window,tiers=[metadata["tiers"][tier]["key"]])
+        except MemoryError:
+            record.update(reason="the fine grid does not fit the memory budget",field_s=time.monotonic()-clock)
+            continue
+        fine = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon)
+        offset = frame_offset(metadata,meta_f)
+        a, b = fine.cell(points[0]+offset), fine.cell(points[-1]+offset)
+        record["resolution_m"] = fine_res
+        if not (fine.valid_cell(*a) and fine.valid_cell(*b)):
+            record.update(joined=False,reason="an entry or exit cell has no fine data or is blocked",field_s=time.monotonic()-clock)
+            continue
+        dist,_ = screen.field(fine,a,limits,weights,margins=screen.EXACT_MARGINS)
+        record.update(joined=bool(np.isfinite(dist[b])),field_s=time.monotonic()-clock)
+    passed = bool(records) and all(r["on_fine_data"] and r["joined"] for r in records)
+    return {"passed":passed,"stretches":records,"gate_s":time.monotonic()-began}
+
+
 def upsample_field(field, coarse, fine, offset):
     """A coarse-grid field bilinearly sampled at each fine cell centre (fine local = coarse local + offset);
     0 wherever any surrounding coarse value is 0 (unreached), so it never raises a heuristic there."""
@@ -1170,6 +1216,15 @@ def _serialised(callback):
     return call
 
 
+def screen_resolution(settings):
+    """Spacing (m) of the whole-area screen and corridor searches under resolution_m = auto: the resolved
+    resolution, at least SCREEN_MIN_M, coarsened until the grid has at most SCREEN_MAX_CELLS cells."""
+    screen_m = max(settings.resolution_m,screen.SCREEN_MIN_M)
+    while grid_estimate(replace(settings,resolution_m=screen_m))["cells"] > screen.SCREEN_MAX_CELLS:
+        screen_m = nice_resolution(screen_m*1.25)
+    return screen_m
+
+
 def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, publish=lambda x:None, session=None,
                 min_resolution_m=None, escalate=ESCALATE):
     """One validated route minimising the weighted cost; it escalates to a harder profile when none is found.
@@ -1217,9 +1272,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if refine_requested:
             # The whole-area screen and corridor searches run on a grid of at least SCREEN_MIN_M and at most
             # SCREEN_MAX_CELLS cells; finer data are averaged into it and re-searched per stretch.
-            screen_m = max(settings.resolution_m,screen.SCREEN_MIN_M)
-            while grid_estimate(replace(settings,resolution_m=screen_m))["cells"] > screen.SCREEN_MAX_CELLS:
-                screen_m = nice_resolution(screen_m*1.25)
+            screen_m = screen_resolution(settings)
             if screen_m != settings.resolution_m:
                 acquisition["auto"]["screen_from_m"] = settings.resolution_m
                 settings = replace(settings,resolution_m=float(screen_m))
