@@ -230,15 +230,24 @@ def replay(captured, probe_weights):
 
 
 def cascade_measure(captured, weight, share):
-    """The cascade alone from the captured coarse route, its search at `weight` for share x time_limit_s."""
+    """The cascade alone from the captured coarse route, its search at `weight` for share x time_limit_s.
+
+    The ladder (planner.CASCADE_LADDER, D1) is replaced by one unseeded rung at `weight` for the measurement, so it
+    is one weighted search, as D0b measured it before the ladder existed (a coarse line that holds on the
+    intermediate grid still seeds it, and a seeded weighted search stops at once).
+    """
     settings = captured["route_settings"]
     search_module.set_threads(settings.worker_count())
     log = Log()
     log.mode, log.cascade_weight, log.cascade_time = "cascade", weight, share*settings.time_limit_s
     began = time.monotonic()
-    with log:
-        record, mid = planner.cascade_route(captured["terrain"], captured["metadata"], captured["start"], captured["goal"], settings, captured["found"],
-                                            captured["layers"], captured["solve"], lambda: False, quiet, quiet, lambda terrain, metadata: None)
+    ladder, planner.CASCADE_LADDER = planner.CASCADE_LADDER, (weight,)
+    try:
+        with log:
+            record, mid = planner.cascade_route(captured["terrain"], captured["metadata"], captured["start"], captured["goal"], settings, captured["found"],
+                                                captured["layers"], captured["solve"], lambda: False, quiet, quiet, lambda terrain, metadata: None)
+    finally:
+        planner.CASCADE_LADDER = ladder
     return {"weight": weight, "time_s": share*settings.time_limit_s, "threads": settings.worker_count(), "record": record,
             "found_route": mid is not None, "searches": log.cascade_searches, "wall_s": time.monotonic()-began}
 

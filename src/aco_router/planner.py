@@ -1800,15 +1800,17 @@ def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve
     found_m = best if best is not None else found_w
     found_m,repairs = repair_loops(banded,start_m,goal_m,settings,found_m,attempts,deadline,cancelled,progress,candidate,mid_stage,live,
                                    corridor=band,h_field=h)
+    fallback = False
     if len(ladder) > 1:
         record["ladder"] = rungs
         if not usable(found_m) and uncrossed:
             # The best route crosses itself and no repair fixed it in time: the cheapest one that does not.
-            found_m, repairs, exact_done = replace(found_m,segments=uncrossed["segments"],metrics=uncrossed["metrics"]), 0, False
+            found_m, exact_done, fallback = replace(found_m,segments=uncrossed["segments"],metrics=uncrossed["metrics"]), False, True
             record["uncrossed_fallback"] = True
     found_m.optimal = False
-    # A route from a weighted rung is weighted unless the exact rung completed on it (or a loop repair replaced it).
-    record["weighted"] = origin.get(id(found_m.segments)) not in (None,1) and not exact_done and not repairs
+    # A route from a weighted rung is weighted unless the exact rung completed on it (or a loop repair replaced it;
+    # loop_repairs still counts the repairs tried when the fallback then discards their route).
+    record["weighted"] = origin.get(id(found_m.segments)) not in (None,1) and not exact_done and (fallback or not repairs)
     record.update(status=found_m.status,expanded=sum(a["expanded"] for a in attempts),loop_repairs=repairs,runtime_s=time.monotonic()-began)
     if not usable(found_m):
         record["reason"] = ("its only route crosses itself" if found_m.metrics is not None else

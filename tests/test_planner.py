@@ -2598,10 +2598,11 @@ def test_cascade_ladder_falls_back_to_its_cheapest_route_that_does_not_cross_its
         found, tried = real(terrain, start, goal, settings, time.monotonic(), *args, heuristic_weight=1., **kwargs)
         return replace(found, segments=list(found.segments), metrics=found.metrics | {'self_crossings': 1}), tried
     monkeypatch.setattr(planner, 'solve_route', exact_crosses)
-    monkeypatch.setattr(planner, 'repair_loops', lambda terrain, start, goal, settings, found, *args, **kwargs: (found, 0))
+    # Loop repair tries two re-solves and fixes nothing: the record still counts them.
+    monkeypatch.setattr(planner, 'repair_loops', lambda terrain, start, goal, settings, found, *args, **kwargs: (found, 2))
     result = find_routes(two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60, cascade_resolution_m=10))
     cascade = result['search']['cascade']
-    assert cascade['uncrossed_fallback'] and cascade['weighted'] and cascade['used']
+    assert cascade['uncrossed_fallback'] and cascade['weighted'] and cascade['used'] and cascade['loop_repairs'] == 2
     assert cascade['cost'] == min(r['cost'] for r in cascade['ladder'][:-1])
     assert result['routes'][0]['validated'] and not result['routes'][0]['metrics']['self_crossings']
 
