@@ -1830,8 +1830,9 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
 
     First, for the winning route only, the cascade (cascade_route, its own time_limit_s) re-solves it on an intermediate
     grid; when it finds one, that route is refined instead and reported if the refined route
-    validates and the finer data reject none of it. Otherwise (skipped, no route, or a refined
-    route that fails validation) the coarse route is refined as before; when the refined cascade
+    validates and the finer data reject none of it. Otherwise (skipped, no route, an intermediate route that fails
+    validation before refinement and so is not refined, or a refined route that fails validation) the coarse
+    route is refined as before; when the refined cascade
     route validates but has rejected stretches, the coarse route is refined too, with its own
     time_limit_s, and the better of the two by the score below is kept (the cascade never makes a
     result worse). Refining the coarse route: each re-solve blocks the coarse cells under the rejected pieces
@@ -1862,9 +1863,18 @@ def refine_with_retries(terrain, metadata, start, goal, route_settings, found, l
     attempts, cascaded = [], None
     if mid is not None:
         cascade = record["cascade"]
-        checkpoint([Piece(mid["terrain"],mid["metadata"],mid["start"],mid["goal"],mid["segments"],native_m=mid["native_m"],
-                          dataset=tier_summary(mid["terrain"],mid["metadata"],[s.points[0] for s in mid["segments"]]+[mid["segments"][-1].points[-1]]),
-                          resolution_m=mid["metadata"]["resolution_m"],refined=True,grid="intermediate")])
+        unrefined = describe_route([Piece(mid["terrain"],mid["metadata"],mid["start"],mid["goal"],mid["segments"],native_m=mid["native_m"],
+                                          dataset=tier_summary(mid["terrain"],mid["metadata"],[s.points[0] for s in mid["segments"]]+[mid["segments"][-1].points[-1]]),
+                                          resolution_m=mid["metadata"]["resolution_m"],refined=True,grid="intermediate")],route_settings,metadata)
+        if not unrefined["validated"] or unrefined["metrics"]["self_crossings"]:
+            # Refining cannot repair the stretches left on the intermediate grid: refine the coarse route instead.
+            cascade["used"] = False
+            cascade["reason"] = ("the intermediate route failed validation before refinement ("
+                                 + "; ".join(unrefined.get("validation_errors") or ["it crosses itself"]) + "); the coarse route was refined instead")
+            mid = None
+        else:
+            publish(result | {"routes":[unrefined | {"optimal":False,"status":"refining"}]})
+    if mid is not None:
         progress({"phase":"refining the cascade route on finer data"})
         clock = time.monotonic()
         pieces,records,warnings_ = refine_route(mid,route_settings,mid["segments"],layers,refine_deadline,cancelled,progress,stage,live_for,

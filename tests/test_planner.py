@@ -1612,6 +1612,30 @@ def test_cascade_off_or_failing_reproduces_the_coarse_refinement(two_tier, monke
     assert [a['attempt'] for a in failed['search']['refinement']] == [0]
 
 
+def test_a_cascade_route_failing_validation_is_not_refined(two_tier, monkeypatch):
+    import sys
+    from aco_router import planner
+    settings = two_tier(lidar=GAPPED_WALL, corridor_width_m=60, time_limit_s=60)
+    off = find_routes(settings)
+    real = planner.describe_route
+    def failing(pieces, *args, **kwargs):
+        route = real(pieces, *args, **kwargs)
+        # Only the unrefined cascade route (one intermediate piece, checked in refine_with_retries) fails.
+        if sys._getframe(1).f_code.co_name == 'refine_with_retries' and len(pieces) == 1 and pieces[0].grid == 'intermediate':
+            route = route | {'validated': False, 'validation_errors': ['side slope exceeds the limit by 1.0 percentage points']}
+        return route
+    monkeypatch.setattr(planner, 'describe_route', failing)
+    refined = []
+    real_refine = planner.refine_route
+    monkeypatch.setattr(planner, 'refine_route', lambda coarse, *a, **k: refined.append(coarse['metadata']['resolution_m']) or real_refine(coarse, *a, **k))
+    result = find_routes(replace(settings, cascade_resolution_m=10))
+    cascade = result['search']['cascade']
+    assert cascade['status'] == 'valid' and cascade['cost'] > 0 and not cascade['used']
+    assert cascade['reason'].startswith('the intermediate route failed validation before refinement (side slope exceeds')
+    assert refined == [20] and [a['attempt'] for a in result['search']['refinement']] == [0]
+    assert result['routes'][0]['coordinates'] == off['routes'][0]['coordinates'] and result['routes'][0]['cost'] == off['routes'][0]['cost']
+
+
 def test_a_rejected_cascade_route_competes_with_the_refined_coarse_route(two_tier):
     # Walls across the whole patch: the 10 m route detours, and the LiDAR still rejects part of it, so the
     # coarse route is refined too and the cheaper result (the same coarse line) is kept.
