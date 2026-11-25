@@ -1,0 +1,324 @@
+# Plan: fine searches that finish (Part E)
+
+Date: 2026-11-25. Run after Part D of `docs/coarse_fine_blockage_plan_20261123.md` (done through
+commit aaa0f45). Part C (GPU) comes after Part E.
+
+**Scope:** `src/aco_router/kernels.py`, `search.py`, `planner.py`, `benchmarks/`, tests,
+`AGENTS.md`.
+
+Every step keeps the `AGENTS.md` conventions:
+- search cost = `validate_route` cost, and `validation.py` stays independent;
+- settings only in `config.ini`/settings JSON, with the template identical;
+- never claim optimality for band, refined, fallback or fine-data routes;
+- update `AGENTS.md` and the test count.
+
+**Selection rule (as in Part D):** only changes that make a large difference to the reported
+route, without large extra run time. E1 and E2 are built only if E0 shows they pay.
+
+**Order:** EA (auto search area scaled to the route; its runs are Part E's baseline) → E0
+(measure; builds the new field as a library function) → E1 (lattice field for fine pieces)
+and/or E2 (steep-state dominance), each only if E0 passes → E3 (the same for the cascade; only
+if E0 passes) → Part E acceptance → review.
+
+EA comes first because it changes the search area of every auto run. Doing it last would
+invalidate the baselines that E1–E3 are measured against.
+
+---
+
+## Why
+
+After Part D, the 15km-slocan-valley best route and all four 30km-north-west routes still fail
+the LiDAR check (`valid_coarse_only`). The cause is pieces kept coarse: a fine search, where the
+coarse line breaks a limit, runs out of time without finding a route:
+- 15km: 5 `time_limit` pieces;
+- 30km: 1 per route;
+- hillside-polygon before the validation fix: 2.
+
+The 15km cascade's exact rung also never finishes on its 60 km² band at 5.75 m.
+
+D0b found two reasons, plus a third that follows from the code:
+
+1. **The heuristic is loose.** A fine piece's heuristic is `max(lower_bound, h_field)`, where
+   `h_field` is the larger of the upsampled screen field and `planner.piece_field`.
+   `piece_field` is `SCREEN_SAFETY` (0.9) × a relaxed cell Dijkstra (`screen.field`):
+   - 16 straight steps;
+   - no turn radius and no curvature cost;
+   - no steep rule;
+   - limits loosened by `SCREEN_MARGIN_PCT` (5, 2).
+
+   At the start of the refined pieces it is only 0.49–0.83 of the cost of the route found.
+   Where the coarse line breaks a grade limit, the real route needs switchbacks. Their turns
+   (curvature weight 20, `min_turn_radius_m`) and extra length are what the relaxed field
+   leaves out.
+2. **The steep-run state multiplies the state space.**
+   - A state is `(cell, heading, steep, recovery)`, with `n_steep = floor(max_steep_m) + 2` and
+     `n_rec = floor(recovery_m) + 2` (1 m resolution; 42 × 22 at the default profile).
+   - On terrain steeper than `sustained_grade_pct`, almost every step changes the steep state.
+     So one `(cell, heading)` can be reached in many steep states.
+   - The kernel prunes a steep-run state only when the same cell and heading outside a steep
+     run (state 0, 0) is no dearer. It doesn't prune when another *steep* state of the same
+     cell and heading has less steep distance, more recovery and lower `g`.
+3. **A larger budget isn't the answer.** It would cost run time directly. Both fixes below
+   work inside the existing budgets.
+
+---
+
+## EA. Auto search area scaled to the route (first)
+
+**Today.** With `buffer_m = auto` and no drawn area or bounds, `geodata.resolve_auto` tries
+margins from `auto_buffer_max_m` (5 000 m) down to `auto_buffer_min_m` (500 m). It keeps the
+widest that the data cover to `auto_coverage_min_pct`. The national MRDEM covers everywhere, so
+the margin is always 5 000 m, whatever the route's length; the only exception is the
+`max_download_gb` fallback.
+
+Part D acceptance shows the cost:
+
+| Case | Straight line | Area | Farthest a reported route goes outside the endpoint box |
+|---|---|---|---|
+| steep_lidar_climb | 1.4 km | 118 km² | 0.8 km |
+| 7km-lidar-edge | 2.5 km | 138 km² | 2.2 km (third alternative) |
+| 5km-slocan-valley | 5 km | 177 km² | 0 km |
+| 15km-slocan-valley | 15 km | 385 km² | 0.5 km |
+| 30km-north-west | 30 km | 476 km² | 3.0 km |
+
+The area costs:
+- LiDAR downloads: every tile in it, up to `max_download_gb`;
+- mosaic time and memory;
+- on steep ground, the whole-area incumbent and proof searches (steep_lidar_climb: 262 s and
+  245 s of 1 259 s).
+
+The 5 km margin is not proven necessary either. `area_sufficient` (any route leaving the area
+must cost more) holds only on 5km-slocan-valley.
+
+**Change.**
+- **New setting `auto_buffer_factor`** (default 1.0). The auto margin's upper limit becomes
+  `clamp(auto_buffer_factor × straight-line endpoint distance, auto_buffer_min_m,
+  auto_buffer_max_m)`. 0 keeps today's behaviour (the limit is `auto_buffer_max_m`).
+  - One helper, e.g. `geodata.auto_buffer_cap(settings)`, replaces every place that uses
+    `auto_buffer_max_m` as the auto area: `search_bounds` (discovery and acquisition),
+    `resolve_auto`'s margin steps, and its manual-resolution fallback. So discovery, downloads
+    and the mosaic all follow the smaller area.
+  - Drawn areas, `bounds` and numeric `buffer_m` are unchanged.
+  - Add the setting to `Settings`, its validation (≥ 0), `config.ini` and
+    `config.ini.template` (identical), and the result's `auto` record (`buffer_cap_m`).
+- **With factor 1.0 on the cases above:**
+  - every reported route stays inside: 7km-lidar-edge's third alternative, at 2.2 km out on a
+    2.5 km margin, has the least room;
+  - steep_lidar_climb drops to roughly 15 km², and 7km-lidar-edge shrinks too;
+  - 5km, 15km and 30km keep 5 000 m.
+- **Warning.** The existing `area_sufficient` warning already says when the area may be
+  limiting the route. Make sure it names `auto_buffer_factor` / `buffer_m` as the way to widen
+  it when the margin came from the cap.
+
+**Tests.**
+- `resolve_auto` with factor 1.0 on a short pair gives a margin of the straight-line distance,
+  clamped to the minimum and the maximum.
+- Factor 0 gives today's margin.
+- `search_bounds` for an auto buffer uses the cap.
+- A drawn polygon or a numeric `buffer_m` is unaffected.
+- `config.ini` and the template stay identical (existing test).
+
+**Benchmarks: these are Part E's baseline.** All six cases, 600 s, `workers = auto`, one at a
+time with the throughput check first. Use a copy of `config.ini` with
+`memory_limit_mb = 12000` (this replaces E0d's separate baseline runs), passed with `--config`.
+`config.ini` itself is not changed.
+- The smaller areas need new mosaics: run each case once as a warm-up and report the second
+  (warm) run.
+- Report per case: area (km²), margin, downloads, routes (cost, status, fine check and
+  violations), `area_sufficient` and edge distance, wall time with phase times (incumbent,
+  corridors, proof, cascade, refinement), and peak RSS.
+- Compare against Part D acceptance. Explain every changed route:
+  - a smaller area can remove alternatives or corridors that lay outside it;
+  - a best route that changes to a costlier one is a stop condition, unless the old best route
+    lay outside the new area.
+- Keep these results as the baseline for E0–E3 and Part E acceptance.
+
+---
+
+## E0. Measure (no change to `find_routes`)
+
+Script `benchmarks/heuristic_check.py`. Use the D0b captures
+(`.trail-planner/benchmarks/d0-20261123/refine-failures/*.pkl`), so nothing before refinement
+runs. Use `workers = 1`.
+
+### E0a. A no-steep lattice field (library function, used by E1 if built)
+
+`kernels.lattice_field`: a backward Dijkstra from the piece's goal over `(cell, heading)` on the
+search's own primitive library (`search.packed_library`).
+- It uses the same `_measure` costs and limits (exact limits, no margins), the turn radius and
+  the curvature cost. It ignores only the steep rule.
+- Start it from the goal cell in the goal heading (all headings when the goal heading is free).
+- Limit it to the piece's widest corridor (as `piece_field`). Reuse the edge tables'
+  `_measure` outcomes where available.
+- Return two fields:
+  - `field_cell`: per cell, the minimum over headings, which the kernel's `hfield` can take
+    today;
+  - `field_state`: per `(cell, heading)`.
+
+Why it is admissible and consistent: it is the exact cost-to-go in the lattice with one
+constraint removed (the steep rule), so it never exceeds the true cost. The minimum over
+headings per cell keeps that.
+
+**Tests.**
+- On the existing small fixtures, `field_cell[start]` ≤ the finished exact search's cost, and
+  equals it where the steep rule doesn't bind.
+- Consistency: for every edge `(c, h) → (c', h')`, the field at `(c, h)` is at most the edge
+  cost plus the field at `(c', h')`.
+
+### E0b. How tight, how fast
+
+For every piece of the three D0b cases (15km, 30km, hillside), record:
+- **The cost of the route found:** the refined pieces' final cost. For the `time_limit` pieces,
+  the best route from a long offline run: the exact search with `field_cell` as `h_field`, up
+  to 600 s per piece. Record "none" if still none.
+- **h at the start divided by that cost**, for each candidate:
+  - today's heuristic;
+  - `piece_field` without `SCREEN_SAFETY` and without margins;
+  - `field_cell`;
+  - `field_state`, recorded only.
+- **The field's build time** (`field_s`) against the piece's budget.
+- **A replay of each time-limited piece:**
+  - with today's budget and `field_cell` as `h_field` (the larger of it and today's);
+  - status, expansions, runtime, and whether a route is found;
+  - for refined pieces, the cost against today's (it must match within 1e-6: an admissible
+    heuristic doesn't change the exact result).
+
+### E0c. Steep-state multiplicity
+
+For each time-limited piece, run today's search for its budget. Then go through its store
+(`_Store.keys`):
+- states per `(cell, heading)`;
+- the share of steep states (`steep > 0`);
+- the share of stored states **dominated** by another stored state of the same
+  `(cell, heading)`, i.e. one with `g ≤`, `steep ≤` and `recovery ≥`. This is the order
+  `goal_state` already uses for "no worse for any continuation".
+
+That share is an upper bound on what E2 could save.
+
+### E0d. Fixed-memory baseline (done in EA)
+
+`memory_limit_mb` is unset, so the limit depends on the memory free at the start. In Part D that
+made the 15km cascade end `memory_limit` on some runs and `time_limit` on others. So every
+Part E benchmark uses the config copy with `memory_limit_mb = 12000`, and EA's six runs with it
+are the baseline. E0 needs no runs of its own here.
+
+E0a–E0c replay the D0b captures. Their coarse routes come from the old 5 km areas, which
+doesn't matter for piece-level measurements: a piece's window is local.
+
+### Go / no-go (record the numbers in a "E0 results" section here)
+
+- **E1 (lattice field for pieces):** build if all three hold:
+  - median `field_cell` / cost ≥ 0.9 on refined pieces;
+  - median `field_s` ≤ 10% of the piece budget;
+  - the replay finds a route on at least 3 of the time-limited pieces (15km has 5, 30km 1).
+- **E2 (dominance pruning):** build if, on the time-limited pieces, the median dominated share
+  of stored states is ≥ 30%.
+- **E3 (cascade):** build if E1 is built and, on the 15km cascade band, `field_cell` builds in
+  ≤ 10% of `time_limit_s`. Its value at the start against the weighted route's cost (121 498)
+  goes in the record.
+
+---
+
+## E1. Lattice field as the fine pieces' heuristic (if E0 passes)
+
+In `_search_piece`, the piece heuristic becomes the larger of today's `piece_h` and
+`field_cell`, built once per piece within its corridor.
+- **Time:** it counts against the piece's budget (`field_s`). It replaces `piece_field` when
+  E0 shows `field_cell` ≥ `piece_field` everywhere it reaches; otherwise both are kept.
+- **Seed:** the weighted seed (`REFINE_SEED_WEIGHT`) uses the same heuristic.
+- **Exact pieces** keep their result: the heuristic is admissible and consistent, so an exact
+  piece that finished before finishes with the same cost (tested).
+- **Per-state field:** `field_state` would need the kernel to look up `hfield` by
+  `(cell, heading)`. Only build it if E0 shows it is much tighter than `field_cell` (median
+  ratio ≥ 0.05 higher) at a small cost.
+
+**Tests.**
+- A `two_tier` fixture where the coarse line breaks a grade limit on the fine data and
+  today's search can't finish in a monkeypatched small budget: with the lattice field it
+  finds a route that validates and passes the fine check.
+- Exact pieces that finished before give identical routes and costs (existing refinement
+  tests unchanged).
+
+## E2. Steep-state dominance pruning (if E0 passes)
+
+In `kernels.astar_chunk`, before pushing a state `(cell, heading, steep, rec)` with cost `g`:
+skip it when a stored state of the same `(cell, heading)` has `g' ≤ g`, `steep' ≤ steep` and
+`rec' ≥ rec`. The order is the one `goal_state` uses; today's (0, 0) rule is the special case.
+- **Exact:** a dominated state can't reach the goal more cheaply under any continuation, so the
+  optimal cost is unchanged. Expansions drop.
+- **Cost of the check:** it must stay small. Keep, per `(cell, heading)`, a small bounded list
+  of the non-dominated `(steep, rec, g)` entries:
+  - a separate hash keyed on `cell × n_heading + heading`, with up to `K` entries (e.g. 4);
+  - past `K`, fall back to today's behaviour.
+
+  It is charged to the store's memory accounting (`_Store.nbytes`, the DM pool).
+- **Parity:** tables and direct measuring must give identical segments, cost and `expanded`,
+  and so must the serial and parallel builders.
+- **Results:** routes may differ only in ties, at an equal cost. The proof step's optimality
+  claim is unchanged, because pruning by dominance keeps every optimal route class.
+
+**Tests.**
+- On the steep hillside fixture (`tests/fixtures/steep_hillside_23m.npz`) and the existing
+  steep tests, the cost is identical with and without pruning, and `expanded` is lower or
+  equal.
+- A crafted case where a steep state is dominated by another steep state (not by (0, 0)):
+  pruned.
+
+## E3. The same field for the cascade (if E0 passes)
+
+`cascade_route` guides its band search with `screen.fields`, a relaxed field. When the coarse
+line fails on the intermediate grid (no incumbent: the D1 ladder runs), use `field_cell` over
+the band instead (the larger of the two).
+- It is built once and used by every rung, within the cascade's `time_limit_s`.
+- Goal on 15km: the exact rung finishes, or proves the weighted route within the budget,
+  instead of ending `memory_limit`/`time_limit`.
+- Test: the D1 ladder fixture finishes its exact rung with the new field where it didn't
+  before.
+
+---
+
+## Part E acceptance
+
+1. Full suite green.
+2. **Benchmarks:** all six cases, 600 s warm, `workers = auto`, with the config copy
+   (`memory_limit_mb = 12000`, `auto_buffer_factor` as shipped by EA), one at a time, with the
+   throughput check first. Report per case:
+   - time-limited and `KEPT_BREAKS` pieces;
+   - the fine-check outcome and violations of each reported route;
+   - cost and status;
+   - cascade status/weighted/used;
+   - `field_s` in total;
+   - peak RSS;
+   - wall time.
+
+   Compare all six against EA's baseline runs. Explain every changed route by its cause. Also
+   give the overall change against Part D acceptance (EA plus E1–E3 together).
+3. **Targets:**
+   - fewer time-limited pieces and fewer reported routes failing the fine check on 15km and
+     30km;
+   - wall time at most ~10% above the baseline on every case;
+   - no case newly failing the fine check;
+   - no exact piece costlier than before.
+4. `AGENTS.md`: the new script in Commands, the heuristic and dominance conventions, and the
+   test count.
+5. `/code-review high` over the Part E commits; apply confirmed correctness fixes.
+
+---
+
+## Left out on purpose
+
+- **A larger refinement budget:** direct run-time cost.
+- **An adaptive area** (start small, widen and re-run when the best route comes near the edge):
+  it fits the area best, but every widening costs a re-run. EA's length-scaled limit covers the
+  cases measured, and the `area_sufficient` warning already flags a route that may be limited.
+- **Inadmissible "tight" heuristics** (for example a coarser exact search as the estimate):
+  they would make exact pieces costlier and are hard to bound.
+- **Coarser steep-state resolution** (e.g. 2 m instead of 1 m): it changes what the search
+  accepts, so search cost = validate cost would need new rounding rules.
+- **Bidirectional search or learned heuristics:** a large design change for an uncertain gain.
+- **Using the lattice field in the proof step** (whole-area, optimality claims): out of scope;
+  the proof's analytic heuristic stays.
+- **Bounding `refine_score`'s extra cost** (hillside +20% in Part D): a policy decision,
+  separate from this plan.
+- **GPU (Part C):** after Part E. It mostly speeds up table builds, which are no longer the
+  bottleneck.
