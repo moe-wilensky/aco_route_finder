@@ -2169,7 +2169,8 @@ def test_search_stops_before_a_growth_step_would_cross_a_memory_limit(monkeypatc
     t = Terrain(np.full((300, 300), 100.), 10, 10)
     c, args = Constraints(min_turn_radius_m=0), ((1, 1), (298, 298))
     run = lambda **kw: search(t, *args, c, DISTANCE, construction=False, heuristic=False, **({'use_tables': False} | kw))
-    assert search_module._Store().nbytes == 65536*(26+32)
+    from aco_router import kernels
+    assert search_module._Store().nbytes == 65536*(26+32)+search_module.FRONT_SLOTS*(8+8*kernels.FRONT_K)
     assert run(memory_limit_mb=6, rss_limit_mb=1e9).status == 'memory_limit'
     assert run(memory_limit_mb=7, rss_limit_mb=1e9).status == 'valid'
     # The first edge-table pool (eight 0.53 MiB tiles under a 4.5 MiB limit) would not fit beside the store: never
@@ -2809,3 +2810,72 @@ def test_lattice_field_corridor_matches_the_corridor_search():
     exact = search(t, start, goal, FREE, Weights(), corridor=corridor, time_limit_s=30)
     assert exact.metrics is not None and f.cell[start] == pytest.approx(exact.metrics['objective_cost'], rel=1e-9)
     assert np.all(f.cell[corridor] >= whole.cell[corridor]-1e-9) and np.all(np.isinf(f.cell[~corridor]))
+
+
+# --- Part E, E2: steep-state dominance (kernels.astar_chunk's front) -------------------------------
+
+def _dominance_cases():
+    cases = dict(_table_cases())
+    for seed in range(4):
+        cases[f'relief_steep_{seed}'] = (relief(seed), (1, 1), (9, 9), STEEP, Weights(), {})
+    return cases
+
+
+@pytest.mark.parametrize('case', list(_dominance_cases()))
+def test_dominance_keeps_the_optimal_cost_and_expands_no_more(case):
+    """A state dominated by another of its cell and heading (no more steep distance, at least as much recovery,
+    no dearer) reaches the goal no cheaper: the exact cost is the same with and without pruning, never more expansions."""
+    terrain, start, goal, c, w, kwargs = _dominance_cases()[case]
+    plain = search(terrain, start, goal, c, w, time_limit_s=120, dominance=False, **kwargs)
+    pruned = search(terrain, start, goal, c, w, time_limit_s=120, **kwargs)
+    assert plain.status == pruned.status == 'valid' and plain.optimal == pruned.optimal
+    assert pruned.metrics['objective_cost'] == pytest.approx(plain.metrics['objective_cost'], rel=1e-12)
+    assert pruned.expanded <= plain.expanded and plain.pruned == 0
+    if case in ('steep_hillside', 'tired_start', 'narrow_switchbacks'):
+        assert pruned.pruned > 0 and pruned.expanded < plain.expanded/2
+
+
+def test_dominance_front_prunes_a_steep_state_dominated_by_another_steep_state():
+    from aco_router import kernels
+    keys, sr, g = search_module._Store._front(8)
+    n_rec, group = 7, 12345
+    assert kernels._front_insert(keys, sr, g, group, 5, 3, 10., n_rec) == 1
+    dominates = lambda steep, rec, cost, own=-1: kernels._front_dominates(keys, sr, g, group, steep, rec, cost, n_rec, own)
+    assert dominates(7, 2, 10.) and dominates(5, 3, 10.5)         # more steep distance, less recovery, not cheaper
+    assert not dominates(4, 3, 10.) and not dominates(7, 4, 10.)  # less steep distance, or more recovery
+    assert not dominates(7, 2, 9.99)                               # cheaper
+    assert not dominates(5, 3, 10., own=5*n_rec+3)                 # never by its own entry
+    # A no-dearer state with no more steep distance and at least as much recovery replaces the entries it dominates.
+    assert kernels._front_insert(keys, sr, g, group, 4, 3, 9., n_rec) == 0
+    assert sorted(v for v in sr[kernels.find(keys, group)] if v >= 0) == [4*n_rec+3]
+    # g is kept as float32 rounded up: a recorded cost never prunes a cheaper state.
+    kernels._front_insert(keys, sr, g, 7, 2, 0, 0.1+1e-12, n_rec)
+    assert not kernels._front_dominates(keys, sr, g, 7, 3, 0, 0.1+1e-12, n_rec, -1)
+    assert kernels._front_dominates(keys, sr, g, 7, 3, 0, float(np.float32(0.1+1e-12))+1e-9, n_rec, -1)
+    # Past FRONT_K entries a state is left out (exact either way).
+    for steep in range(1, kernels.FRONT_K+2):
+        kernels._front_insert(keys, sr, g, 99, steep, steep, 100.-steep, n_rec)
+    assert (sr[kernels.find(keys, 99)] >= 0).sum() == kernels.FRONT_K
+
+
+def test_dominance_front_grows_and_is_charged_to_the_store():
+    """The front doubles like the hash table (rehashed, same entries) and its bytes count in _Store.nbytes."""
+    from aco_router import kernels
+    store = search_module._Store(capacity=1 << 10, front=1 << 4)
+    for group in range(6):
+        kernels._front_insert(store.fkeys, store.fsr, store.fg, group, 3, 1, float(group), 5)
+    before = store.nbytes
+    assert store.front_full(6, 4) and store.growth(6, 0, 4, 6) == 2*(store.fkeys.nbytes+store.fsr.nbytes+store.fg.nbytes)
+    store.grow(6, 0, 4, 6)
+    assert len(store.fkeys) == 32 and store.nbytes == before+16*(8+8*kernels.FRONT_K)
+    assert all(kernels._front_dominates(store.fkeys, store.fsr, store.fg, group, 4, 0, float(group), 5, -1) for group in range(6))
+    # A search whose front outgrows its first slots still finds the same cost.
+    terrain, start, goal, c, w, _ = _table_cases()['steep_hillside']
+    small = search_module.FRONT_SLOTS
+    try:
+        search_module.FRONT_SLOTS = 1 << 4
+        found = search(terrain, start, goal, c, w, time_limit_s=120)
+    finally:
+        search_module.FRONT_SLOTS = small
+    assert found.metrics['objective_cost'] == pytest.approx(search(terrain, start, goal, c, w, time_limit_s=120).metrics['objective_cost'], rel=1e-12)
+

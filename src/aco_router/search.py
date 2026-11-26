@@ -28,6 +28,8 @@ EDGE_ENTRY_BYTES = 17
 # limit, the table fills to TABLE_LOAD_FULL instead (slower probing) before the search stops.
 TABLE_LOAD = .5
 TABLE_LOAD_FULL = .75
+# Initial slots of the steep-state dominance front (one per (cell, heading) holding a steep-run state).
+FRONT_SLOTS = 1<<10
 # _Store.edge is int16 with the EMPTY (-1) sentinel: a library has fewer edges than this.
 EDGE_INDEX_LIMIT = np.iinfo(np.int16).max
 
@@ -92,6 +94,7 @@ class SearchResult:
     lower_bound: float | None = None
     edge_tables: dict | None = None
     table_load: float = TABLE_LOAD
+    pruned: int = 0
 
 
 @lru_cache(maxsize=64)
@@ -194,33 +197,48 @@ def pack(library):
 
 
 class _Store:
-    """Kernel-owned hash table (26 bytes a slot: key, g, parent key, int16 edge) and heap, grown by doubling
-    when the table's load would pass self.load (TABLE_LOAD, or TABLE_LOAD_FULL once raised)."""
-    def __init__(self, capacity=1<<16):
+    """Kernel-owned hash table (26 bytes a slot: key, g, parent key, int16 edge), heap and steep-state
+    dominance front (kernels.astar_chunk; 8 + FRONT_K × 8 bytes a slot: (cell, heading) key, then per entry
+    int32 steep × n_rec + rec and float32 g), each grown by doubling when its load would pass self.load
+    (TABLE_LOAD, or TABLE_LOAD_FULL once raised)."""
+    def __init__(self, capacity=1<<16, front=None):
         self.keys = np.full(capacity,kernels.EMPTY,np.int64)
         self.g = np.full(capacity,np.inf)
         self.parent = np.full(capacity,kernels.EMPTY,np.int64)
         self.edge = np.full(capacity,kernels.EMPTY,np.int16)
         self.hf, self.hg = np.empty(capacity), np.empty(capacity)
         self.hk, self.hs = np.empty(capacity,np.int64), np.empty(capacity,np.int64)
+        self.fkeys, self.fsr, self.fg = self._front(front or FRONT_SLOTS)
         self.load = TABLE_LOAD
+
+    @staticmethod
+    def _front(size):
+        return np.full(size,kernels.EMPTY,np.int64),np.full((size,kernels.FRONT_K),-1,np.int32),np.zeros((size,kernels.FRONT_K),np.float32)
 
     def table_full(self, count, max_edges):
         """True when one more expansion could pass the table's load (as astar_chunk tests it)."""
         return count+max_edges > len(self.keys)*self.load
 
-    def growth(self, count, heap_n, max_edges):
+    def front_full(self, front_count, max_edges):
+        return front_count+max_edges > len(self.fkeys)*self.load
+
+    def growth(self, count, heap_n, max_edges, front_count=0):
         """Bytes grow() would allocate now (the old arrays stay alive while they are copied)."""
         heap = heap_n+max_edges > len(self.hf)
         return 2*sum(a.nbytes for a in ((self.keys,self.g,self.parent,self.edge) if self.table_full(count,max_edges) else ())+
-                     ((self.hf,self.hg,self.hk,self.hs) if heap else ()))
+                     ((self.hf,self.hg,self.hk,self.hs) if heap else ())+
+                     ((self.fkeys,self.fsr,self.fg) if self.front_full(front_count,max_edges) else ()))
 
-    def grow(self, count, heap_n, max_edges):
+    def grow(self, count, heap_n, max_edges, front_count=0):
         if self.table_full(count,max_edges):
             size = len(self.keys)*2
             new = (np.full(size,kernels.EMPTY,np.int64),np.full(size,np.inf),np.full(size,kernels.EMPTY,np.int64),np.full(size,kernels.EMPTY,np.int16))
             kernels.rehash(self.keys,self.g,self.parent,self.edge,*new)
             self.keys,self.g,self.parent,self.edge = new
+        if self.front_full(front_count,max_edges):
+            new = self._front(len(self.fkeys)*2)
+            kernels.rehash_front(self.fkeys,self.fsr,self.fg,*new)
+            self.fkeys,self.fsr,self.fg = new
         if heap_n+max_edges > len(self.hf):
             extra = len(self.hf)
             self.hf,self.hg = np.r_[self.hf,np.empty(extra)],np.r_[self.hg,np.empty(extra)]
@@ -232,7 +250,7 @@ class _Store:
 
     @property
     def nbytes(self):
-        return sum(a.nbytes for a in (self.keys,self.g,self.parent,self.edge,self.hf,self.hg,self.hk,self.hs))
+        return sum(a.nbytes for a in (self.keys,self.g,self.parent,self.edge,self.hf,self.hg,self.hk,self.hs,self.fkeys,self.fsr,self.fg))
 
 
 class _EdgeTables:
@@ -353,7 +371,7 @@ def search(terrain, start, goal, limits, weights, *,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
            start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None,
-           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None, threads=None):
+           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None, threads=None, dominance=True):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -381,6 +399,10 @@ def search(terrain, start, goal, limits, weights, *,
     e.g. a parallel refinement piece's). threads() (planner.parallel_tasks: the workers' share of the tasks
     still running) sets the calling thread's edge-table build threads before each tile build; the tables,
     and so the search, are the same on any count.
+    The kernel skips a steep-run state that another stored state of its cell and heading dominates (no
+    more steep distance, at least as much recovery, no dearer: kernels.astar_chunk's front); the optimal
+    cost is unchanged and result.pruned counts the states skipped. dominance (private, for tests) False
+    keeps only the (0, 0) rule, as before the front.
     """
     began = time.monotonic()
     process = psutil.Process()
@@ -407,7 +429,7 @@ def search(terrain, start, goal, limits, weights, *,
         rest = key//(dims[2]*dims[3])//dims[1]
         return int(rest//cols), int(rest%cols)
     store = _Store()
-    scalars = np.zeros(7)
+    scalars = np.zeros(9)
     scalars[kernels.BEST] = result.metrics["objective_cost"] if result.metrics else math.inf
     scalars[kernels.BEST_KEY] = -1
     z_goal = float(terrain.elevation[goal])
@@ -499,8 +521,10 @@ def search(terrain, start, goal, limits, weights, *,
                                          int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None,
                                          tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
                                          tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
-                                         tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending)
+                                         tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending,
+                                         store.fkeys,store.fsr,store.fg,bool(dominance))
             result.expanded = int(scalars[kernels.EXPANDED])
+            result.pruned = int(scalars[kernels.PRUNED])
             result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
             # Growing allocates the new arrays while the old ones are alive: if that would cross a limit, measure the
             # remaining tiles directly instead of growing the pool, and fill the hash table further instead of doubling it.
@@ -518,14 +542,15 @@ def search(terrain, start, goal, limits, weights, *,
                 budget = int(min(max(budget*(2 if elapsed<.05 else .5 if elapsed>.2 else 1),256),1<<22))
             if status == kernels.GROW:
                 count, heap_n = int(scalars[kernels.COUNT]), int(scalars[kernels.HEAP_N])
-                extra = store.growth(count,heap_n,max_edges)/1024**2
+                front_count = int(scalars[kernels.FRONT_COUNT])
+                extra = store.growth(count,heap_n,max_edges,front_count)/1024**2
                 if extra and not fits(own,extra):
-                    if store.load < TABLE_LOAD_FULL and store.table_full(count,max_edges):
+                    if store.load < TABLE_LOAD_FULL and (store.table_full(count,max_edges) or store.front_full(front_count,max_edges)):
                         store.load = TABLE_LOAD_FULL
-                        extra = store.growth(count,heap_n,max_edges)/1024**2
+                        extra = store.growth(count,heap_n,max_edges,front_count)/1024**2
                     if extra and not fits(own,extra):
                         result.status = "memory_limit"; break
-                store.grow(count,heap_n,max_edges)
+                store.grow(count,heap_n,max_edges,front_count)
             elif status == kernels.IMPROVED:
                 path = path_to(scalars[kernels.BEST_KEY])
                 # Validation reruns on geometry, never trusting accumulated search scores.

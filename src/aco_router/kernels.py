@@ -29,7 +29,9 @@ MAX_GRADE, SUSTAINED, MAX_STEEP, RECOVERY, MIN_RADIUS, MAX_SIDE, MARGIN = range(
 # Indices into the float64 `weights` array.
 W_GRADE, W_ASCENT, W_DESCENT, W_SIDE, W_CURVE, W_CROSS = range(6)
 # Indices into the float64 `scalars` array shared with the driver.
-BEST, LOWER, EXPANDED, SERIAL, COUNT, HEAP_N, BEST_KEY = range(7)
+BEST, LOWER, EXPANDED, SERIAL, COUNT, HEAP_N, BEST_KEY, FRONT_COUNT, PRUNED = range(9)
+# Steep-state dominance front (astar_chunk): entries kept per (cell, heading).
+FRONT_K = 4
 
 
 @njit(cache=True, inline="always")
@@ -57,6 +59,72 @@ def rehash(keys, gvals, pkeys, pedges, new_keys, new_g, new_p, new_e):
             new_g[slot] = gvals[i]
             new_p[slot] = pkeys[i]
             new_e[slot] = pedges[i]
+
+
+@njit(cache=True, nogil=True)
+def rehash_front(fkeys, fsr, fg, new_keys, new_sr, new_g):
+    for i in range(len(fkeys)):
+        if fkeys[i] != EMPTY:
+            slot = find(new_keys, fkeys[i])
+            new_keys[slot] = fkeys[i]
+            new_sr[slot] = fsr[i]
+            new_g[slot] = fg[i]
+
+
+@njit(cache=True, inline="always")
+def _front_dominates(fkeys, fsr, fg, group, steep, rec, g, n_rec, own):
+    """True when group's front holds a state other than `own` (packed steep * n_rec + rec; -1: none) with no
+    more steep distance, at least as much recovery and a recorded g no greater than g."""
+    slot = find(fkeys, group)
+    if fkeys[slot] == EMPTY:
+        return False
+    for j in range(fsr.shape[1]):
+        sr = fsr[slot, j]
+        if sr >= 0 and sr != own and sr // n_rec <= steep and sr % n_rec >= rec and fg[slot, j] <= g:
+            return True
+    return False
+
+
+@njit(cache=True, inline="always")
+def _front_insert(fkeys, fsr, fg, group, steep, rec, g, n_rec):
+    """Record the stored state (steep, rec) with cost g in group's front, dropping the entries it dominates;
+    returns 1 when the group is new. A full front leaves it out. g is kept as float32 rounded up, so a
+    recorded g is never below the state's: entries only ever prune states they dominate."""
+    slot = find(fkeys, group)
+    new = 0
+    if fkeys[slot] == EMPTY:
+        fkeys[slot] = group
+        new = 1
+    g32 = np.float32(g)
+    if g32 < g:
+        g32 = np.nextafter(g32, np.float32(np.inf))
+    free = -1
+    for j in range(fsr.shape[1]):
+        sr = fsr[slot, j]
+        if sr >= 0 and steep <= sr // n_rec and rec >= sr % n_rec and g <= fg[slot, j]:
+            fsr[slot, j] = -1
+            sr = -1
+        if sr < 0 and free < 0:
+            free = j
+    if free >= 0:
+        fsr[slot, free] = steep * n_rec + rec
+        fg[slot, free] = g32
+    return new
+
+
+@njit(cache=True, inline="always")
+def _pruned(key, g, keys, gvals, fkeys, fsr, fg, n_steep, n_rec):
+    """A stored steep-run state (key, its g) that another stored state of its cell and heading now dominates:
+    (0, 0) no dearer, or a front entry with no more steep distance, at least as much recovery, no dearer."""
+    rec = key % n_rec
+    steep = (key // n_rec) % n_steep
+    if steep == 0:
+        return False
+    group = key // (n_rec * n_steep)
+    free = find(keys, group * n_steep * n_rec)
+    if keys[free] != EMPTY and gvals[free] <= g:
+        return True
+    return _front_dominates(fkeys, fsr, fg, group, steep, rec, g, n_rec, steep * n_rec + rec)
 
 
 @njit(cache=True, nogil=True)
@@ -362,7 +430,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
                 limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges, max_load,
                 goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield,
-                use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending):
+                use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending, fkeys, fsr, fg, use_front):
     """Expand up to `budget` states. Returns a status code; scalars hold the running state.
 
     goal_h >= 0 accepts only goal arrivals with that heading; goal_steep >= 0 accepts only arrivals
@@ -378,7 +446,15 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     tile id in pending[0] and returns NEED_TILES without popping (a stale heap top is discarded first,
     as it would be after the pop, so no tile is built for it). TILE_DIRECT tiles are measured.
     GROW is returned before the hash table's load (states / slots) could pass max_load (search.TABLE_LOAD,
-    or TABLE_LOAD_FULL once a doubling would not fit the memory limit) or the heap could fill.
+    or TABLE_LOAD_FULL once a doubling would not fit the memory limit), the heap could fill or (use_front)
+    the front table's load could pass max_load.
+    Steep-state dominance: a steep-run state is skipped when another stored state of the same cell and
+    heading allows every continuation it allows and is no dearer: the state (0, 0), always; with use_front
+    also a state with no more steep distance and at least as much recovery (the order goal_state uses),
+    looked up in a front of up to FRONT_K such states per (cell, heading) (fkeys, fsr: steep * n_rec + rec
+    or -1, fg: its g as float32 rounded up), checked before pushing and again when popped. The steep-run
+    update is monotone in that order, so a dominated state reaches the goal no cheaper by any route and
+    the optimal cost is unchanged. scalars[PRUNED] counts the states use_front skipped.
     """
     rows, cols = elevation.shape
     z_goal = elevation[goal_r, goal_c]
@@ -398,17 +474,25 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     count = int(scalars[COUNT])
     serial = int(scalars[SERIAL])
     expanded = int(scalars[EXPANDED])
+    front_count = int(scalars[FRONT_COUNT])
+    pruned = int(scalars[PRUNED])
+    front_capacity = len(fkeys)
     status = RUNNING
     done = 0
     while done < budget:
         if heap_n == 0:
             status = EXHAUSTED
             break
-        if count + max_edges > capacity * max_load or heap_n + max_edges > len(hf):
+        if count + max_edges > capacity * max_load or heap_n + max_edges > len(hf) or (
+                use_front and front_count + max_edges > front_capacity * max_load):
             status = GROW
             break
         if use_tables and hf[0] < best:
-            if gvals[find(keys, hk[0])] != hg[0]:
+            stale = gvals[find(keys, hk[0])] != hg[0]
+            if not stale and use_front and _pruned(hk[0], hg[0], keys, gvals, fkeys, fsr, fg, n_steep, n_rec):
+                stale = True
+                pruned += 1
+            if stale:
                 _pop(hf, hg, hk, hs, heap_n)
                 heap_n -= 1
                 continue
@@ -421,6 +505,9 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
         f, g, key = _pop(hf, hg, hk, hs, heap_n)
         heap_n -= 1
         if gvals[find(keys, key)] != g:
+            continue
+        if use_front and _pruned(key, g, keys, gvals, fkeys, fsr, fg, n_steep, n_rec):
+            pruned += 1
             continue
         if hweight == 1.:
             scalars[LOWER] = f
@@ -497,6 +584,10 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 free = find(keys, base * n_rec)
                 if keys[free] != EMPTY and gvals[free] <= ng:
                     continue
+                if use_front and _front_dominates(fkeys, fsr, fg, base // n_steep, rounded, new_rec, ng, n_rec,
+                                                  rounded * n_rec + new_rec):
+                    pruned += 1
+                    continue
             slot = find(keys, succ)
             if keys[slot] != EMPTY and ng >= gvals[slot]:
                 continue
@@ -515,6 +606,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             gvals[slot] = ng
             pkeys[slot] = key
             pedges[slot] = e
+            if use_front and rounded > 0:
+                front_count += _front_insert(fkeys, fsr, fg, base // n_steep, rounded, new_rec, ng, n_rec)
             if nr == goal_r and nc == goal_c and (goal_h < 0 or e_nh[e] == goal_h) and (
                     goal_steep < 0 or rounded == 0 or (rounded <= goal_steep and new_rec >= goal_rec)):
                 best = ng
@@ -532,6 +625,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     scalars[COUNT] = count
     scalars[SERIAL] = serial
     scalars[EXPANDED] = expanded
+    scalars[FRONT_COUNT] = front_count
+    scalars[PRUNED] = pruned
     return status
 
 
