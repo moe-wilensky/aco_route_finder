@@ -109,6 +109,21 @@ must cost more) holds only on 5km-slocan-valley.
 - **Warning.** The existing `area_sufficient` warning already says when the area may be
   limiting the route. Make sure it names `auto_buffer_factor` / `buffer_m` as the way to widen
   it when the margin came from the cap.
+- **Grid alignment (added after the first EA run).** The whole-area grid's origin is the
+  endpoint box's corner minus the margin, so a margin that is not a whole number of cells
+  shorter than 5 000 m moves every cell. On 5km-slocan-valley (cap 4 953 m) that moved the 10 m
+  grid by about 3.3 m and the proven coarse optimum by +1.2% (8 394.32 → 8 496.33), with the old
+  route wholly inside the new area. A 4 990 m margin on the old alignment gave 8 392.61. So:
+  - an auto margin set by the cap is widened to the next value that keeps the whole-area grid on
+    the lattice the `auto_buffer_max_m` margin gives at the same spacing, i.e.
+    `auto_buffer_max_m − R × floor((auto_buffer_max_m − cap) / R)` with `R` the spacing of the
+    grid actually prepared (the screen spacing under `resolution_m = auto`). It is at most one
+    cell wider than the cap; at cap = `auto_buffer_max_m` nothing changes;
+  - apply it where the whole-area grid's bounds are set, once `R` is known; windows (cascade,
+    refinement pieces) already take explicit bounds in that frame and need no change;
+  - record the margin used (`auto.buffer_m`) next to `buffer_cap_m`.
+  This makes EA a change of area only. Moving an endpoint still moves the grid; that ±1–2%
+  discretisation effect is inherent and not EA's to fix (see "Left out").
 
 **Tests.**
 - `resolve_auto` with factor 1.0 on a short pair gives a margin of the straight-line distance,
@@ -116,6 +131,9 @@ must cost more) holds only on 5km-slocan-valley.
 - Factor 0 gives today's margin.
 - `search_bounds` for an auto buffer uses the cap.
 - A drawn polygon or a numeric `buffer_m` is unaffected.
+- Alignment: with a cap below `auto_buffer_max_m`, the prepared grid's cell centres are a
+  subset of the factor-0 grid's at the same spacing (non-integer spacings such as 23 m
+  included); at the maximum the grids are identical.
 - `config.ini` and the template stay identical (existing test).
 
 **Benchmarks: these are Part E's baseline.** All six cases, 600 s, `workers = auto`, one at a
@@ -132,6 +150,13 @@ time with the throughput check first. Use a copy of `config.ini` with
   - a best route that changes to a costlier one is a stop condition, unless the old best route
     lay outside the new area.
 - Keep these results as the baseline for E0–E3 and Part E acceptance.
+- After the alignment fix, only the cases whose cap is below 5 000 m change (5km-slocan-valley,
+  7km-lidar-edge, steep_lidar_climb): re-run those three (warm-up plus 600 s). The first EA run's
+  15km, 30km and hillside results stand. 5km-slocan-valley's margin becomes 4 960 m on the old
+  lattice, so it should land within about 0.1% of Part D (the 4 990 m diagnostic gave a proven
+  coarse optimum of 8 392.61 against 8 394.32); steep and 7km change by area alone, so the
+  costlier-route stop rule applies to them as written. A fine-check failure in EA is recorded,
+  not a stop: it is E1's target.
 
 ---
 
@@ -320,5 +345,9 @@ the band instead (the larger of the two).
   the proof's analytic heuristic stays.
 - **Bounding `refine_score`'s extra cost** (hillside +20% in Part D): a policy decision,
   separate from this plan.
+- **A grid anchored in space** (origin snapped to a fixed lattice, so endpoint moves no longer
+  shift the cells): it would remove the ±1–2% discretisation effect seen in EA, but it moves
+  every case's grid once and re-baselines everything. Worth its own step after Part E if
+  run-to-run comparability across endpoint edits matters.
 - **GPU (Part C):** after Part E. It mostly speeds up table builds, which are no longer the
   bottleneck.
