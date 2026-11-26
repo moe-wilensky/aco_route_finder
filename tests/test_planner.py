@@ -248,7 +248,7 @@ def test_configuration_strictness(tmp_path):
     assert Settings.from_dict({'profile':'reasonably_fit'}).constraints.max_grade_pct==25
     assert Settings(profile='reasonably_fit').constraints.max_grade_pct==25
     for data in ({'alpha':1},{'resolution_m':0},{'time_limit_s':float('nan')},{'weights':{'grade':-1}},{'constraints':{'max_grade_pct':2,'sustained_grade_pct':8}},
-                 {'resolution_m':'fine'},{'buffer_m':-5},{'auto_buffer_min_m':6000},{'calibration_runs':0},{'max_download_gb':0}):
+                 {'resolution_m':'fine'},{'buffer_m':-5},{'auto_buffer_min_m':6000},{'auto_buffer_factor':-1},{'calibration_runs':0},{'max_download_gb':0}):
         with pytest.raises(ValueError): Settings.from_dict(data)
     path=tmp_path/'old.ini';path.write_text('[ACO]\nnum_ants=20\n')
     with pytest.raises(ValueError,match='Obsolete'): Settings.from_ini(path)
@@ -763,7 +763,7 @@ def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
     write_tif(data/'fine.tif', np.full((240, 240), 100.), x0=449400, y0=5500600, res=5)     # 1.2 km square
     slon, slat = lonlat(449900, 5500000); elon, elat = lonlat(450100, 5500000)
     base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
-                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500))
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500, auto_buffer_factor=0))
     settings, auto = resolve_auto(base, mrdem=False)
     assert settings.resolution_m == 5 and settings.buffer_m == 1500 and 300 <= auto['class_buffer_m'] <= 600 and auto['native_m'] == 5
     # The fine tile cannot hold the minimum buffer: fall back to the coarser data and its wider cover.
@@ -784,6 +784,86 @@ def test_auto_resolution_and_buffer_follow_finest_coverage(tmp_path):
         resolve_auto(replace(base, start_lat=slat+1, end_lat=elat+1), mrdem=False)
 
 
+def test_auto_buffer_factor_scales_the_margin_to_the_route(tmp_path):
+    """auto_buffer_cap = clamp(auto_buffer_factor × endpoint distance, auto_buffer_min_m, auto_buffer_max_m) bounds the
+    auto margin in resolve_auto and search_bounds; factor 0 gives auto_buffer_max_m; numeric buffers and drawn areas ignore it."""
+    from aco_router.geodata import auto_buffer_cap, search_bounds
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'coarse.tif', np.full((300, 300), 100.), x0=447000, y0=5503000, res=20)  # 6 km square
+    slon, slat = lonlat(449700, 5500000); elon, elat = lonlat(450300, 5500000)              # 600 m apart
+    base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500))
+    assert base.auto_buffer_factor == 1
+    assert auto_buffer_cap(base) == pytest.approx(600, abs=.5)
+    settings, auto = resolve_auto(base, mrdem=False)
+    assert settings.buffer_m == auto['buffer_m'] == auto['buffer_cap_m'] == auto_buffer_cap(base)
+    # Clamped to the minimum and the maximum.
+    assert auto_buffer_cap(replace(base, auto_buffer_min_m=900)) == 900
+    assert resolve_auto(replace(base, auto_buffer_min_m=900), mrdem=False)[0].buffer_m == 900
+    assert auto_buffer_cap(replace(base, auto_buffer_factor=4)) == 1500
+    # Factor 0 keeps today's margin: the widest the data cover, up to auto_buffer_max_m.
+    settings, auto = resolve_auto(replace(base, auto_buffer_factor=0), mrdem=False)
+    assert settings.buffer_m == auto['buffer_cap_m'] == 1500
+    # search_bounds of an auto buffer (discovery and acquisition) uses the cap; a numeric buffer is unaffected.
+    _, box, _ = search_bounds(base)
+    assert box[2]-box[0] == pytest.approx(600+2*auto_buffer_cap(base), abs=1e-6)
+    _, box, _ = search_bounds(replace(base, buffer_m=900))
+    assert box[2]-box[0] == pytest.approx(600+2*900, abs=1e-6)
+    settings, auto = resolve_auto(replace(base, buffer_m=900), mrdem=False)
+    assert settings.buffer_m == 900 and 'buffer_cap_m' not in auto
+    # A drawn polygon sets the bounds, whatever the factor.
+    ring = [list(lonlat(x, y)) for x, y in ((449000, 5499000), (451000, 5499000), (451000, 5501000), (449000, 5501000))]
+    drawn = replace(base, search_polygon=ring, bounds=None)
+    drawn = Settings.from_dict(drawn.to_dict())
+    assert search_bounds(drawn)[2] == search_bounds(replace(drawn, auto_buffer_factor=0))[2]
+    assert search_bounds(drawn)[1][2]-search_bounds(drawn)[1][0] == pytest.approx(2000, abs=50)  # the polygon box, not 600 + 2 × 600
+
+
+def test_auto_margin_set_by_the_cap_keeps_the_grid_alignment(tmp_path):
+    """A margin set by the cap is widened (by less than a cell) to auto_buffer_max_m − R × floor((max − cap) / R), so the
+    prepared grid's cell centres are a subset of the factor-0 grid's at the same spacing; at the maximum the grids are equal."""
+    from aco_router.geodata import aligned_buffer, auto_buffer_cap, prepare_dem
+    data = tmp_path/'dem'; data.mkdir()
+    write_tif(data/'coarse.tif', np.full((300, 300), 100.), x0=447000, y0=5503000, res=20)  # 6 km square
+    slon, slat = lonlat(449700, 5500000); elon, elat = lonlat(450300, 5500050)              # about 602 m apart
+    base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=100, auto_buffer_max_m=1500,
+                                   time_limit_s=20, construction=False, alternatives=False, constraints={'min_turn_radius_m': 0},
+                                   weights=asdict(DISTANCE)))
+    cap = auto_buffer_cap(base)
+    for spacing in (10., 23., 7.3):
+        margin = aligned_buffer(replace(base, buffer_m=cap), spacing)
+        assert cap <= margin < cap+spacing and ((1500-margin)/spacing) == pytest.approx(round((1500-margin)/spacing), abs=1e-9)
+        assert aligned_buffer(replace(base, buffer_m=1500.), spacing) == 1500
+        grids = [prepare_dem(replace(base, resolution_m=spacing, buffer_m=b))[1] for b in (margin, 1500.)]
+        (a, _, ax, _, _, ay), (b, _, bx, _, _, by) = (g['transform'] for g in grids)
+        assert a == b == spacing
+        for offset in ((ax-bx)/spacing, (by-ay)/spacing):
+            assert offset == pytest.approx(round(offset), abs=1e-6) and round(offset) >= 0
+        assert all(m <= f for m, f in zip(grids[0]['shape'], grids[1]['shape']))
+    # find_routes applies it to the grid it prepares and records the margin used next to the cap.
+    result = find_routes(replace(base, resolution_m=23))
+    assert result['auto']['buffer_cap_m'] == pytest.approx(cap) and result['auto']['buffer_m'] == aligned_buffer(replace(base, buffer_m=cap), 23)
+    full = prepare_dem(replace(base, resolution_m=23, buffer_m=1500.))[1]['transform']
+    assert ((result['metadata']['transform'][2]-full[2])/23) == pytest.approx(round((result['metadata']['transform'][2]-full[2])/23), abs=1e-6)
+    # A numeric buffer is kept as given.
+    assert find_routes(replace(base, resolution_m=23, buffer_m=600))['metadata']['transform'][2] == \
+        prepare_dem(replace(base, resolution_m=23, buffer_m=600))[1]['transform'][2]
+
+
+def test_area_warning_names_the_auto_cap():
+    from aco_router.planner import area_warning
+    requested = Settings()
+    resolved = replace(requested, buffer_m=1400.)
+    capped = area_warning(resolved, requested, {'buffer_cap_m': 1400.}, 120, 350)
+    assert 'auto_buffer_factor = 1' in capped and 'buffer_m ≈ 1800' in capped
+    assert 'auto_buffer_max_m = 5000' in area_warning(replace(requested, buffer_m=5000.), requested, {'buffer_cap_m': 5000.}, 120, 350)
+    # The data, not the cap, set a narrower margin; a numeric buffer or a drawn area never names the cap.
+    assert 'capped' not in area_warning(replace(requested, buffer_m=900.), requested, {'buffer_cap_m': 1400.}, 120, 350)
+    assert 'capped' not in area_warning(replace(requested, buffer_m=1400.), replace(requested, buffer_m=1400.), {}, 120, 350)
+    assert 'drawn search area' in area_warning(replace(resolved, bounds=[-117.5, 49.7, -117.4, 49.8]), requested, {}, 120, 350)
+
+
 def test_auto_accepts_near_complete_endpoint_coverage(tmp_path):
     """A fine tile missing a 2% strip of the minimum endpoint box is still chosen when both endpoints lie on it;
     uncovered() keeps requiring full coverage, and a tile that misses an endpoint cell is rejected."""
@@ -793,7 +873,7 @@ def test_auto_accepts_near_complete_endpoint_coverage(tmp_path):
     write_tif(data/'fine.tif', np.full((440, 500), 100.), x0=448950, y0=5501050, res=5)     # x 448950..451450
     slon, slat = lonlat(449900, 5500000); elon, elat = lonlat(450100, 5500000)
     base = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
-                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=1000, auto_buffer_max_m=1500))
+                                   work_dir=str(tmp_path/'work'), auto_buffer_min_m=1000, auto_buffer_max_m=1500, auto_buffer_factor=0))
     settings, auto = resolve_auto(base, mrdem=False)
     assert settings.resolution_m == 5 and auto['class_buffer_m'] == 1000 and settings.buffer_m == 1500
     only_fine = tmp_path/'fine_only'; only_fine.mkdir()
@@ -2635,3 +2715,97 @@ def test_an_attempt_with_a_stretch_never_compared_for_want_of_a_transition_loses
     assert attempts[1]['rejected'] == 0 and attempts[1]['unmeasured'] >= 1
     assert all(s['no_transition'] and 'no transition point' in s['reason'] for s in attempts[1]['stretches'])
     assert result['routes'][0]['cost'] == pytest.approx(attempts[0]['cost'])  # the measured attempt wins
+
+
+# --- Part E: lattice field (search.lattice_field / kernels.lattice_field) ---------------------------
+
+def relief(seed, n=11):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:n, :n]
+    z = xx*rng.uniform(.5, 2.5)+np.sin(yy/2+seed)*rng.uniform(0, 4)+rng.uniform(0, .5, (n, n))
+    t = Terrain(z, 5, 5, blocked=rng.random((n, n)) < .06)
+    t.blocked[1, 1] = t.blocked[n-2, n-2] = False
+    return t
+
+
+# Limits under which the steep rule never binds (sustained = maximum grade), and the same with it binding.
+FREE = limits(max_grade_pct=60, sustained_grade_pct=60, max_steep_m=40, recovery_m=5, max_side_slope_pct=200, min_turn_radius_m=2)
+STEEP = replace(FREE, sustained_grade_pct=15, max_steep_m=10, recovery_m=5)
+
+
+@pytest.mark.parametrize('seed', range(4))
+def test_lattice_field_is_the_lattice_cost_without_the_steep_rule(seed):
+    """field_cell at a start equals the exact search's cost where the steep rule does not bind and never exceeds it
+    where it does; it ignores only that rule, so the field is the same under both limits."""
+    t, goal = relief(seed), (9, 9)
+    for goal_heading in (None, 4):
+        f = search_module.lattice_field(t, goal, FREE, Weights(), goal_heading=goal_heading)
+        assert f.status == 'complete' and f.bound == math.inf
+        assert np.array_equal(f.state, search_module.lattice_field(t, goal, STEEP, Weights(), goal_heading=goal_heading).state)
+        for start in ((1, 1), (1, 8), (6, 2)):
+            exact = search(t, start, goal, FREE, Weights(), goal_heading=goal_heading, time_limit_s=30)
+            assert exact.status in ('valid', 'infeasible')
+            if exact.metrics is None:
+                assert f.cell[start] == math.inf
+            else:
+                assert f.cell[start] == pytest.approx(exact.metrics['objective_cost'], rel=1e-9)
+            steep = search(t, start, goal, STEEP, Weights(), goal_heading=goal_heading, time_limit_s=30)
+            if steep.metrics is not None:
+                assert f.cell[start] <= steep.metrics['objective_cost']*(1+1e-12)
+
+
+def _edge_costs(t, c, w, construction=True, corridor=None):
+    """(r, c, heading, edge, target cell, target heading, cost) of every edge _measure accepts, as astar_chunk measures it."""
+    from aco_router import kernels
+    arrays, _, n_heading, _ = search_module.packed_library(t.dx, t.dy, c.min_turn_radius_m, construction)
+    args = search_module.measure_args(t, arrays, c, w, corridor)
+    elevation, blocked, streams, gx, gy, dx, dy, mask, use_mask = args[:9]
+    limit_array, weight_array, lidar = args[-3:]
+    buf = int(arrays['e_len'].max())
+    scratch = (np.empty(buf), np.empty(buf), np.zeros(buf, bool), np.empty(buf, np.int64), np.empty(buf, np.int64))
+    rows, cols = t.elevation.shape
+    out = []
+    for r in range(rows):
+        for col in range(cols):
+            for h in range(n_heading):
+                for e in range(arrays['h_start'][h], arrays['h_start'][h]+arrays['h_count'][h]):
+                    nr, nc = r+arrays['e_dr'][e], col+arrays['e_dc'][e]
+                    if not (0 <= nr < rows and 0 <= nc < cols) or blocked[nr, nc]:
+                        continue
+                    ok, *terms, _ = kernels._measure(r, col, e, elevation, blocked, streams, gx, gy, dx, dy, mask, use_mask, arrays['e_start'], arrays['e_len'],
+                                                     arrays['px'], arrays['py'], arrays['psin'], arrays['pcos'], arrays['pk'], limit_array, *scratch, lidar)
+                    if ok:
+                        out.append((r, col, h, e, nr, nc, int(arrays['e_nh'][e]), kernels._step_cost(*terms, weight_array)))
+    return out, n_heading
+
+
+@pytest.mark.parametrize('construction', [True, False])
+def test_lattice_field_is_consistent_and_truncation_keeps_it_admissible(construction):
+    """Per state, field(c, h) <= edge cost + field(c', h') for every edge (Bellman equality on the complete field);
+    a field cut off at max_cost gives the unpopped states the heap top's value: still consistent, never above the complete field."""
+    t, goal = relief(1), (9, 9)
+    c = FREE if construction else replace(FREE, min_turn_radius_m=0)
+    edges, n_heading = _edge_costs(t, c, Weights(), construction)
+    full = search_module.lattice_field(t, goal, c, Weights(), construction=construction)
+    cut = search_module.lattice_field(t, goal, c, Weights(), construction=construction, max_cost=.5*full.cell[1, 1])
+    assert cut.status == 'bounded' and .5*full.cell[1, 1] < cut.bound < full.cell[1, 1] and cut.popped < full.popped
+    assert np.all(cut.state <= full.state) and cut.cell[1, 1] == cut.bound
+    for f in (full, cut):
+        best = np.full(f.state.shape, np.inf)
+        for r, col, h, e, nr, nc, nh, cost in edges:
+            assert f.state[r, col, h] <= cost+f.state[nr, nc, nh]+1e-9*max(1., cost)
+            best[r, col, h] = min(best[r, col, h], cost+f.state[nr, nc, nh])
+        if f is full:
+            best[goal] = 0.  # goal states (any heading: goal_heading free)
+            finite = np.isfinite(f.state)
+            assert np.allclose(f.state[finite], best[finite], rtol=1e-12) and np.array_equal(finite, np.isfinite(best))
+
+
+def test_lattice_field_corridor_matches_the_corridor_search():
+    t, start, goal = relief(2), (1, 1), (9, 9)
+    corridor = corridor_mask([[5, 5], [45, 45]], t.elevation.shape, t.dx, t.dy, 12)
+    f = search_module.lattice_field(t, goal, FREE, Weights(), corridor=corridor)
+    whole = search_module.lattice_field(t, goal, FREE, Weights())
+    exact = search(t, start, goal, FREE, Weights(), corridor=corridor, time_limit_s=30)
+    assert exact.metrics is not None and f.cell[start] == pytest.approx(exact.metrics['objective_cost'], rel=1e-9)
+    assert np.all(f.cell[corridor] >= whole.cell[corridor]-1e-9) and np.all(np.isinf(f.cell[~corridor]))

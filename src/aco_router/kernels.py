@@ -649,3 +649,80 @@ def relaxed_field(elevation, blocked, streams, gx, gy, lidar, dx, dy, limits, we
                     pos[v] = size
                     size += 1
                 _heap_up(heap, pos, key, pos[v])
+
+
+# --- Lattice field: exact cost-to-go without the steep rule (search.lattice_field) -----------
+# lattice_field scalars: heap size, states popped, the last popped value.
+LF_SIZE, LF_POPPED, LF_LAST = range(3)
+# pos values besides a heap index.
+LF_OUT, LF_DONE = -1, -2
+
+
+@njit(cache=True, nogil=True)
+def lattice_field(budget, max_cost, dist, heap, pos, scalars,
+                  elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                  p_start, p_count, p_edge, e_src, e_dr, e_dc, e_start, e_len, px, py, psin, pcos, pk,
+                  limits, weights, lidar, n_heading):
+    """Pop up to `budget` states of a backward Dijkstra over (cell, heading) states (index cell * n_heading
+    + heading) on the search's primitive library: dist[s] becomes the cheapest cost from state s to the
+    sources (seeded by the caller with dist 0 and pushed). Each edge e into state (c', h') (p_edge of
+    heading h' = e_nh[e]) leaves the state (c' - offset, e_src[e]) and is measured by _measure at that cell
+    exactly as astar_chunk measures it (limits, turn radius, corridor), costed by _step_cost; only the
+    steep-run rule is left out. Returns RUNNING (budget used), EXHAUSTED (heap empty) or PROVED (the next
+    state costs more than max_cost). Every state not yet popped costs at least the heap top's dist.
+    """
+    rows, cols = elevation.shape
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    step_d = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    size = int(scalars[LF_SIZE])
+    popped = int(scalars[LF_POPPED])
+    status = RUNNING
+    done = 0
+    while done < budget:
+        if size == 0:
+            status = EXHAUSTED
+            break
+        u = heap[0]
+        if dist[u] > max_cost:
+            status = PROVED
+            break
+        size -= 1
+        if size:
+            heap[0] = heap[size]
+            pos[heap[0]] = 0
+            _heap_down(heap, pos, dist, 0, size)
+        pos[u] = LF_DONE
+        popped += 1
+        done += 1
+        scalars[LF_LAST] = dist[u]
+        cell = u // n_heading
+        h = u % n_heading
+        ur, uc = cell // cols, cell % cols
+        for k in range(p_start[h], p_start[h] + p_count[h]):
+            e = p_edge[k]
+            r, c = ur - e_dr[e], uc - e_dc[e]
+            if r < 0 or r >= rows or c < 0 or c >= cols or blocked[r, c]:
+                continue
+            v = (r * cols + c) * n_heading + e_src[e]
+            if pos[v] == LF_DONE:
+                continue
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, m = _measure(
+                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, step_d, wet, nr_, nc_, lidar)
+            if not ok:
+                continue
+            new = dist[u] + _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
+            if new < dist[v]:
+                dist[v] = new
+                if pos[v] == LF_OUT:
+                    heap[size] = v
+                    pos[v] = size
+                    size += 1
+                _heap_up(heap, pos, dist, pos[v])
+    scalars[LF_SIZE] = size
+    scalars[LF_POPPED] = popped
+    return status

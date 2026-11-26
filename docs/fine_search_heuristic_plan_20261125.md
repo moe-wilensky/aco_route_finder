@@ -158,6 +158,43 @@ time with the throughput check first. Use a copy of `config.ini` with
   costlier-route stop rule applies to them as written. A fine-check failure in EA is recorded,
   not a stop: it is E1's target.
 
+### EA results (2026-11-26)
+
+Runs in `.trail-planner/benchmarks/ea-20261125/` (15km, 30km, hillside: first run; 5km, 7km,
+steep: `aligned/`, after the alignment fix); `comparison.json`/`.txt` there is Part E's baseline.
+600 s warm, `workers = auto`, `memory_limit_mb = 12000`, throughput 1.27–1.30 M calls/s before
+each measured run.
+
+| Case | Margin m | Area km² | Wall s | Peak RSS GB | Best route (status, fine check) |
+|---|---|---|---|---|---|
+| 5km-slocan-valley | 5000 → 4960 | 176.8 → 174.6 | 175 → 187 | 3.8 → 4.1 | 8 587.27 → 8 583.46 (−0.04%), valid, passed |
+| 15km-slocan-valley | 5000 | 384.7 | 1 371 → 1 374 | 11.7 → 11.1 | identical, 96 809.19 `valid_coarse_only` (107 violations) |
+| 30km-north-west | 5000 | 475.9 | 1 244 → 1 255 | 4.6 | identical (all four routes) |
+| hillside-polygon | drawn | 4.0 | 772 → 789 | 6.7 → 6.4 | identical, 36 311.15, valid, passed |
+| 7km-lidar-edge | 5000 → 2493 | 137.8 → 45.2 | 18 → 28 | 1.4 → 1.8 | 34 099.79 → 34 587.72 (+1.4%), valid, not checked |
+| steep_lidar_climb | 5000 → 1450 | 118.4 → 14.1 | 1 259 → 680 | 11.8 → 11.9 | 30 343.12 → 30 342.85, valid, passed |
+
+- **Alignment fix.** Without it 5km's cap (4 953 m) shifted the 10 m grid ~3.3 m: proven coarse
+  optimum 8 394.32 → 8 496.33, best route 8 587.27 → 8 797.66, and steep newly failed the fine
+  check. With the margin widened to the `auto_buffer_max_m` lattice (4 960 m), 5km's proof is
+  8 392.55 and its best route within 0.1% of Part D; steep's costs return to Part D's and its
+  incumbent, corridors and proof take 307 s instead of 918 s.
+- **Alternatives.** 5km's second route 9 345.0 → 9 552.72 (valid, fine check passed): a slightly
+  different viable region (72 440 → 72 410 cells) gave a different corridor split and corridor 4's
+  band search found 8 929.94 instead of 8 854.32. 7km keeps three routes (34 944.77 → 35 053.68;
+  36 798.99 → 37 110.03); none of the old ones lay outside the new area (farthest 2 214 m beyond
+  the endpoint box, margin 2 493 m).
+- **7km's +1.4%: CDED resampling, accepted as noise.** On the same cells and tiers, the cached
+  elevations differ between the 5 000 m and 2 493 m grids on 99% of cells (mean 0.18 m, max
+  5.5 m); on 5km the CDED cells differ by up to 0.42 m and the LiDAR cells are identical. A single
+  CDED sheet warped onto two nested extents of one lattice differs by up to 1.26 m (mean 0.13 m)
+  at the default 0.125 px tolerance, 0.29 m at 0.01 px and 0.12 m at 1e-6 px
+  (`aligned/diag/elevation-extent-check.json`). So `_read_layer`'s `WarpedVRT` (GDAL's
+  approximate transformer) makes CDED values depend on the grid's extent; EA's area does not cause
+  it, and the first (unaligned) EA run was 0.2% cheaper on 7km. Left for "An extent-independent
+  terrain model" below. In Part E acceptance the extents are fixed, so its stop conditions apply
+  as written; a CDED case that moves is first checked for a changed extent or mosaic.
+
 ---
 
 ## E0. Measure (no change to `find_routes`)
@@ -345,9 +382,17 @@ the band instead (the larger of the two).
   the proof's analytic heuristic stays.
 - **Bounding `refine_score`'s extra cost** (hillside +20% in Part D): a policy decision,
   separate from this plan.
-- **A grid anchored in space** (origin snapped to a fixed lattice, so endpoint moves no longer
-  shift the cells): it would remove the ±1–2% discretisation effect seen in EA, but it moves
-  every case's grid once and re-baselines everything. Worth its own step after Part E if
-  run-to-run comparability across endpoint edits matters.
+- **An extent-independent terrain model** (one step after Part E, if comparability across
+  endpoint or area edits matters). Two causes, found in EA:
+  - the grid origin follows the endpoint box, so moving an endpoint shifts every cell (fixed
+    for the auto margin only, by EA's alignment rule);
+  - `geodata._read_layer` warps CDED (lat/lon) through a `WarpedVRT` with GDAL's approximate
+    transformer (0.125 px tolerance), whose values depend on the output extent: on the same
+    cells, 7km-lidar-edge's elevations differ by up to 5.5 m (mean 0.18 m) between the 5 000 m
+    and 2 493 m margins, and its best route by +1.4%. 0.01 px still left 0.29 m; 1e-6 px 0.12 m.
+  The fix would snap the grid origin to a lattice fixed in space and make CDED sampling a
+  function of the cell's position alone (for example exact per-cell coordinates via pyproj and
+  the same resampling), with a `MOSAIC_VERSION` bump. It moves every case once and
+  re-baselines everything, so it is not part of Part E, whose comparisons all use EA's extents.
 - **GPU (Part C):** after Part E. It mostly speeds up table builds, which are no longer the
   bottleneck.

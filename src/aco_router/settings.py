@@ -116,6 +116,8 @@ class Settings:
     buffer_m: float | str = AUTO
     auto_buffer_min_m: float = 500
     auto_buffer_max_m: float = 5000
+    # The auto margin is at most this × the straight-line endpoint distance (within auto_buffer_min_m..max_m); 0 = auto_buffer_max_m.
+    auto_buffer_factor: float = 1.0
     # With a drawn or fixed area, the finest data covering at least this share of it is used; gaps take coarser data.
     auto_coverage_min_pct: float = 95
     bounds: list[float] | None = None  # west, south, east, north, WGS84
@@ -184,7 +186,7 @@ class Settings:
                     "calibration_time_s", "calibration_resolution_m", "refine_resolution_min_m", "alternative_separation_m"):
             if getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be positive")
-        for key in ("seam_tolerance_m", "seam_slope_tolerance_pct", "seam_correction_m"):
+        for key in ("seam_tolerance_m", "seam_slope_tolerance_pct", "seam_correction_m", "auto_buffer_factor"):
             if getattr(self, key) < 0:
                 raise ValueError(f"{key} must not be negative")
         if self.workers != AUTO and (isinstance(self.workers,bool) or not isinstance(self.workers,int) or self.workers < 1):

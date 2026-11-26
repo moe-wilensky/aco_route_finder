@@ -11,7 +11,7 @@ import psutil
 from scipy.ndimage import distance_transform_edt
 from rasterio.features import rasterize
 from rasterio.transform import Affine
-from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
+from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, aligned_buffer, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
 from .search import MemoryPool, SearchResult, search, heading_index, decimate, primitive_keys, set_threads
 from .settings import AUTO, PROFILES, Constraints, harder_profile
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
@@ -1239,6 +1239,24 @@ def screen_resolution(settings):
     return screen_m
 
 
+def area_warning(settings, requested, auto, edge, margin):
+    """The warning for a route whose search area is not proven large enough (settings resolved, requested as asked);
+    when the auto margin is the cap (geodata.auto_buffer_cap), it names the setting that widens it."""
+    if settings.search_polygon or settings.bounds:
+        return (f"The drawn search area may be limiting the route: it comes within {edge:.0f} m of the area's edge, and a "
+                "completed search could not rule out a better route outside it.")
+    text = (f"Search area not proven large enough; the route comes within {edge:.0f} m of its edge. Growing the area by about "
+            f"{math.ceil(margin/100)*100:.0f} m on every side (buffer_m ≈ {math.ceil((settings.buffer_m+margin)/100)*100:.0f}) would let a completed search rule out a better route outside it.")
+    cap = auto.get("buffer_cap_m")
+    if requested.buffer_m==AUTO and cap is not None and settings.buffer_m >= cap-1e-6:
+        if cap < settings.auto_buffer_max_m-1e-6:
+            text += (f" The automatic margin was capped at {cap:.0f} m by auto_buffer_factor = {settings.auto_buffer_factor:g} × the endpoint distance; "
+                     "raise auto_buffer_factor or set buffer_m to widen it.")
+        else:
+            text += f" The automatic margin was capped at auto_buffer_max_m = {settings.auto_buffer_max_m:g} m; raise it or set buffer_m to widen it."
+    return text
+
+
 def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, publish=lambda x:None, session=None,
                 min_resolution_m=None, escalate=ESCALATE):
     """One validated route minimising the weighted cost; it escalates to a harder profile when none is found.
@@ -1291,6 +1309,11 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
                 acquisition["auto"]["screen_from_m"] = settings.resolution_m
                 settings = replace(settings,resolution_m=float(screen_m))
                 acquisition["auto"]["resolution_m"] = settings.resolution_m
+        cap = acquisition["auto"].get("buffer_cap_m")
+        if requested.buffer_m==AUTO and cap is not None and abs(settings.buffer_m-cap) < 1e-6:
+            # A margin set by the cap keeps the whole-area grid on the auto_buffer_max_m margin's cells (aligned_buffer).
+            settings = replace(settings,buffer_m=aligned_buffer(settings,settings.resolution_m))
+            acquisition["auto"]["buffer_m"] = settings.buffer_m
         result.update(auto=acquisition["auto"],acquisition={k:v for k,v in acquisition.items() if k not in ("auto","warnings")})
         result["warnings"] += acquisition["warnings"]
         result["acquisition_s"] = time.monotonic()-began
@@ -1522,12 +1545,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if not best["area_sufficient"]:
             margin = proving_margin(terrain,start,goal,settings.weights,found.metrics["objective_cost"])
             record["proving_margin_m"] = margin
-            if settings.search_polygon or settings.bounds:
-                result["warnings"].append(f"The drawn search area may be limiting the route: it comes within {edge:.0f} m of the area's edge, and a "
-                                          "completed search could not rule out a better route outside it.")
-            else:
-                result["warnings"].append(f"Search area not proven large enough; the route comes within {edge:.0f} m of its edge. Growing the area by about "
-                                          f"{math.ceil(margin/100)*100:.0f} m on every side (buffer_m ≈ {math.ceil((settings.buffer_m+margin)/100)*100:.0f}) would let a completed search rule out a better route outside it.")
+            result["warnings"].append(area_warning(settings,requested,result.get("auto",{}),edge,margin))
     elif len(tried) > 1:
         result["warnings"].append(f"No route under any profile from {settings.profile} to {route_settings.profile} ("+", ".join(f"{t['profile']}: {t['status']}" for t in tried)+").")
     if found.status in ("time_limit","memory_limit") and not found.optimal:

@@ -419,10 +419,14 @@ def search(terrain, start, goal, limits, weights, *,
     s0, r0 = (int(v) for v in start_state)
     if not (0 <= s0 < dims[2] and 0 <= r0 < dims[3]):
         raise ValueError("start_state outside the steep-state range")
+    h0 = h(*start)
+    # An infinite heuristic (a complete lattice field, lattice_field) means the goal cannot be reached from the
+    # start: no seed is pushed, so the search ends exhausted instead of popping f = inf as a proof.
+    seeds = [] if h0 == math.inf else list(seeds)
     for i,heading in enumerate(seeds):
         key = (((start[0]*cols+start[1])*n_heading+heading)*dims[2]+s0)*dims[3]+r0
         store.insert(key,0.)
-        store.hf[i],store.hg[i],store.hk[i],store.hs[i] = h(*start),0.,key,i
+        store.hf[i],store.hg[i],store.hk[i],store.hs[i] = h0,0.,key,i
     scalars[kernels.HEAP_N] = scalars[kernels.COUNT] = scalars[kernels.SERIAL] = len(seeds)
     goal_h = goal_heading if construction and goal_heading is not None and goal_heading >= 0 else -1
     forbid = np.unique(np.asarray(list(forbid) if forbid is not None else [],np.int64))
@@ -550,3 +554,108 @@ def search(terrain, start, goal, limits, weights, *,
     result.runtime_s = time.monotonic()-began
     result.peak_memory_mb = max(peak,process.memory_info().rss/1024**2)
     return result
+
+
+@dataclass
+class LatticeField:
+    """search.lattice_field's outcome: cell (the grid's shape) is the minimum over headings, state
+    ((rows, cols, headings) of the cropped window at origin) the per-(cell, heading) cost-to-go."""
+    cell: np.ndarray
+    state: np.ndarray
+    origin: tuple
+    status: str
+    popped: int = 0
+    bound: float = math.inf
+    runtime_s: float = 0.
+
+
+# Popped states per lattice_field chunk (a chunk returns for the time and cancellation checks).
+LATTICE_FIELD_CHUNK = 1<<16
+
+
+def lattice_field(terrain, goal, limits, weights, *, construction=True, corridor=None, goal_heading=None,
+                  max_cost=math.inf, time_limit_s=math.inf, cancelled=lambda:False, start=None, start_heading=None, slack=None):
+    """The cost from every (cell, heading) to goal on this search's own lattice (packed_library, the same
+    _measure costs and limits, turn radius and curvature cost, within corridor), without the steep-run
+    rule: kernels.lattice_field, a backward Dijkstra seeded at the goal cell in goal_heading (every heading
+    when it is None, as search's goal test). Its only relaxation is that one rule, so it never exceeds
+    the cost any search on the same terrain, corridor (or a narrower one) and limits finds from that state,
+    and per state it is consistent (at most edge cost plus its value at the edge's end state).
+
+    It stops when the next state costs more than max_cost, after time_limit_s or when cancelled; every
+    state not popped then gets the heap top's value (a lower bound on its cost: still admissible and
+    consistent), so `bound` is that value (inf when the graph is exhausted: unreached states cost inf).
+    With start and slack, max_cost becomes slack × the start's value (in start_heading, else the cheapest
+    heading) once the start is popped (checked between chunks of LATTICE_FIELD_CHUNK states).
+    With a corridor the work is cropped to the corridor's bounding box plus two cells (so _measure reads the
+    same cells as on the whole grid); cells outside it are inf in `cell`.
+    """
+    began = time.monotonic()
+    arrays, _, n_heading, _ = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
+    rows, cols = terrain.elevation.shape
+    r0, c0, r1, c1 = 0, 0, rows, cols
+    if corridor is not None:
+        rr, cc = np.nonzero(corridor)
+        if not len(rr):
+            return LatticeField(np.full((rows,cols),np.inf),np.full((0,0,n_heading),np.inf),(0,0),"infeasible",runtime_s=time.monotonic()-began)
+        r0, c0 = max(int(rr.min())-2,0), max(int(cc.min())-2,0)
+        r1, c1 = min(int(rr.max())+3,rows), min(int(cc.max())+3,cols)
+    crop = (slice(r0,r1),slice(c0,c1))
+    shape = (r1-r0,c1-c0)
+    n = shape[0]*shape[1]*n_heading
+    if n >= np.iinfo(np.int32).max:
+        raise ValueError("lattice_field: too many states for an int32 heap")
+    args = measure_args(terrain,arrays,limits,weights,corridor)
+    elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask = args[:9]
+    limit_array, weight_array, lidar = args[-3:]
+    sub = lambda a: np.ascontiguousarray(a[crop])
+    elevation, blocked, streams, gx, gy, lidar = map(sub,(elevation,blocked,streams,gx,gy,lidar))
+    mask = sub(mask) if use_mask else mask
+    # Edges into each heading (by end heading), and each edge's start heading.
+    e_nh, h_start, h_count = arrays["e_nh"], arrays["h_start"], arrays["h_count"]
+    e_src = np.repeat(np.arange(len(h_count)),h_count).astype(np.int64)
+    p_edge = np.argsort(e_nh,kind="stable").astype(np.int64)
+    p_count = np.bincount(e_nh,minlength=n_heading).astype(np.int64)
+    p_start = np.r_[0,np.cumsum(p_count)[:-1]].astype(np.int64)
+    dist = np.full(n,np.inf)
+    heap = np.empty(n,np.int32)
+    pos = np.full(n,kernels.LF_OUT,np.int32)
+    scalars = np.zeros(3)
+    gr, gc = goal[0]-r0, goal[1]-c0
+    status = "infeasible"
+    if 0 <= gr < shape[0] and 0 <= gc < shape[1] and terrain.valid_cell(*goal):
+        heads = [goal_heading] if construction and goal_heading is not None and goal_heading >= 0 else range(n_heading)
+        for i,h in enumerate(heads):
+            s = (gr*shape[1]+gc)*n_heading+h
+            dist[s], heap[i], pos[s] = 0., s, i
+        scalars[kernels.LF_SIZE] = len(heads)
+        watch = None
+        if start is not None and slack is not None and 0 <= start[0]-r0 < shape[0] and 0 <= start[1]-c0 < shape[1]:
+            base = ((start[0]-r0)*shape[1]+start[1]-c0)*n_heading
+            watch = [base+start_heading] if construction and start_heading is not None and start_heading >= 0 else list(range(base,base+n_heading))
+        while True:
+            done = [s for s in watch] if watch is not None else []
+            done = [s for s in done if pos[s] == kernels.LF_DONE]
+            if done:
+                # The first start state popped is the cheapest (Dijkstra order).
+                max_cost, watch = min(max_cost,slack*float(min(dist[s] for s in done))), None
+            if cancelled():
+                status = "cancelled"; break
+            if time.monotonic()-began >= time_limit_s:
+                status = "time_limit"; break
+            code = kernels.lattice_field(LATTICE_FIELD_CHUNK,float(max_cost),dist,heap,pos,scalars,elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask,
+                                         p_start,p_count,p_edge,e_src,arrays["e_dr"],arrays["e_dc"],arrays["e_start"],arrays["e_len"],
+                                         arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,lidar,n_heading)
+            if code == kernels.EXHAUSTED:
+                status = "complete"; break
+            if code == kernels.PROVED:
+                status = "bounded"; break
+    size = int(scalars[kernels.LF_SIZE])
+    bound = float(dist[heap[0]]) if size and status != "infeasible" else math.inf
+    if size:
+        # Not popped: at least the heap top's cost.
+        dist[pos != kernels.LF_DONE] = bound
+    state = dist.reshape(shape[0],shape[1],n_heading)
+    cell = np.full((rows,cols),np.inf)
+    cell[crop] = state.min(axis=2)
+    return LatticeField(cell,state,(r0,c0),status,int(scalars[kernels.LF_POPPED]),bound,time.monotonic()-began)

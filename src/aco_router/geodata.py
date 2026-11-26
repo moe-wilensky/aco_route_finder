@@ -87,20 +87,46 @@ def cache_key(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()[:24]
 
 
-def search_bounds(settings, buffer=None):
-    """Projected CRS, metric bounds and WGS84 bounds. An "auto" buffer uses auto_buffer_max_m."""
+def _metric_crs(settings):
     lon = (settings.start_lon+settings.end_lon)/2
     lat = (settings.start_lat+settings.end_lat)/2
     crs = CRS.from_user_input(settings.target_crs or f"EPSG:{(32600 if lat>=0 else 32700)+min(60,max(1,int((lon+180)//6)+1))}")
     if not crs.is_projected or any(abs(a.unit_conversion_factor-1)>1e-9 for a in crs.axis_info):
         raise ValueError("target_crs must be projected in metres")
+    return crs
+
+
+def _endpoint_xy(settings, crs):
+    return Transformer.from_crs(4326,crs,always_xy=True).transform([settings.start_lon,settings.end_lon],[settings.start_lat,settings.end_lat])
+
+
+def auto_buffer_cap(settings):
+    """The widest margin (m) an "auto" buffer may take: auto_buffer_factor × the straight-line endpoint
+    distance in the search CRS, clamped to auto_buffer_min_m..auto_buffer_max_m; factor 0 gives auto_buffer_max_m."""
+    if not settings.auto_buffer_factor:
+        return float(settings.auto_buffer_max_m)
+    x,y = _endpoint_xy(settings,_metric_crs(settings))
+    distance = math.hypot(x[1]-x[0],y[1]-y[0])
+    return float(min(max(settings.auto_buffer_factor*distance,settings.auto_buffer_min_m),settings.auto_buffer_max_m))
+
+
+def aligned_buffer(settings, resolution):
+    """A margin set by auto_buffer_cap, widened (by less than one cell) so the whole-area grid at this spacing keeps
+    the cells the auto_buffer_max_m margin gives: auto_buffer_max_m − R × floor((auto_buffer_max_m − margin) / R).
+    The grid's origin is the endpoint box's corner minus the margin, so any other margin moves every cell."""
+    top = float(settings.auto_buffer_max_m)
+    return top-resolution*math.floor((top-settings.buffer_m)/resolution+1e-9)
+
+
+def search_bounds(settings, buffer=None):
+    """Projected CRS, metric bounds and WGS84 bounds. An "auto" buffer uses auto_buffer_cap."""
+    crs = _metric_crs(settings)
     if settings.bounds:
         bounds = transform_bounds("EPSG:4326",crs,*settings.bounds,densify_pts=21)
     else:
-        convert = Transformer.from_crs(4326,crs,always_xy=True)
-        x,y = convert.transform([settings.start_lon,settings.end_lon],[settings.start_lat,settings.end_lat])
+        x,y = _endpoint_xy(settings,crs)
         b = settings.buffer_m if buffer is None else buffer
-        b = settings.auto_buffer_max_m if b==AUTO else b
+        b = auto_buffer_cap(settings) if b==AUTO else b
         bounds = min(x)-b,min(y)-b,max(x)+b,max(y)+b
     wgs = transform_bounds(crs,4326,*bounds,densify_pts=21)
     return crs,bounds,wgs
@@ -445,7 +471,8 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
     (footprints) and (optionally) the national 30 m DEM, grouped into resolution classes. The
     finest class whose data cover both endpoint cells and at least auto_coverage_min_pct of the
     endpoint box grown by auto_buffer_min_m wins; its widest such margin (100 m steps, up to
-    auto_buffer_max_m) is recorded as "class_buffer_m". When resolution_m is also auto the buffer is
+    auto_buffer_cap: auto_buffer_factor × the endpoint distance within auto_buffer_min_m..max_m,
+    recorded as "buffer_cap_m") is recorded as "class_buffer_m". When resolution_m is also auto the buffer is
     the widest margin that all cached data together with the chosen class (every class, and the
     national DEM when allowed) cover to auto_coverage_min_pct, so a wide area is screened at the
     finest spacing; if that wider area's downloads exceed max_download_gb the class's own margin is
@@ -457,7 +484,7 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
     sizes = sizes or {}
     auto_res, auto_buf = settings.resolution_m==AUTO, settings.buffer_m==AUTO and not settings.bounds
     if not auto_res and not auto_buf:
-        return replace(settings,buffer_m=settings.auto_buffer_max_m if settings.buffer_m==AUTO else settings.buffer_m), \
+        return replace(settings,buffer_m=auto_buffer_cap(settings) if settings.buffer_m==AUTO else settings.buffer_m), \
             {"dataset":"manual","resolution_m":settings.resolution_m,"buffer_m":settings.buffer_m}
     candidates = local_candidates(settings)
     candidates += [{"pixel":tile_pixel_m(t),"footprint":t["footprint"],"label":t.get("product","LiDAR"),"tile":t,"lidar":True}
@@ -471,7 +498,8 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
     # A fixed area (drawn polygon, bounds or a numeric buffer): the cells whose coverage counts.
     area = None if auto_buf else (polygon_mask(settings.search_polygon,{"crs":str(grid[0]),"transform":list(grid[1])[:6]},grid[2])
                                   if settings.search_polygon else np.ones(grid[2],bool))
-    steps = np.arange(settings.auto_buffer_max_m,settings.auto_buffer_min_m-1e-9,-100.)
+    cap = auto_buffer_cap(settings)
+    steps = np.arange(cap,settings.auto_buffer_min_m-1e-9,-100.)
     if not len(steps) or steps[-1] > settings.auto_buffer_min_m:
         steps = np.r_[steps,settings.auto_buffer_min_m]
     min_share = settings.auto_coverage_min_pct/100
@@ -487,7 +515,7 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
                 continue
             buffer = next((float(b) for b in steps if _fits(covered,grid,settings,b,min_share)),None)
         else:
-            buffer = settings.auto_buffer_max_m if settings.buffer_m==AUTO else settings.buffer_m
+            buffer = cap if settings.buffer_m==AUTO else settings.buffer_m
             share = float(covered[area].mean()) if area.any() else 0.
             if share*100 < settings.auto_coverage_min_pct-1e-9:
                 reasons.append(f"{pixel:g} m data covers {share*100:.0f}% of the search area (auto_coverage_min_pct = {settings.auto_coverage_min_pct:g})")
@@ -516,7 +544,7 @@ def resolve_auto(settings, tiles=(), sizes=None, mrdem=True):
         chosen = replace(settings,resolution_m=resolution,buffer_m=buffer)
         refine = [{"native_m":float(c),"label":", ".join(sorted({m["label"] for m in candidates if m["class"]==i}))}
                   for i,c in enumerate(classes[:index]) if auto_res and c <= resolution/2]
-        extra = {"class_buffer_m":class_buffer} if auto_buf else {}
+        extra = {"class_buffer_m":class_buffer,"buffer_cap_m":cap} if auto_buf else {}
         return chosen,{"dataset":", ".join(labels),"native_m":pixel,"resolution_m":resolution,"buffer_m":chosen.buffer_m,**extra,
                        "download_bytes":need,"reason":"; ".join(reasons) or "finest available data","refine":refine}
     raise MissingData("No elevation data covers the endpoints: "+"; ".join(reasons))
