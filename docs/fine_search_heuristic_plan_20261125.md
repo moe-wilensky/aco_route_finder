@@ -279,6 +279,63 @@ doesn't matter for piece-level measurements: a piece's window is local.
   ≤ 10% of `time_limit_s`. Its value at the start against the weighted route's cost (121 498)
   goes in the record.
 
+### E0 results (2026-11-26)
+
+`benchmarks/heuristic_check.py` on the D0b captures, `workers = 1`, cascade off,
+`memory_limit_mb = 12000`; 2 h 08 min, peak RSS 11.9 GB
+(`.trail-planner/benchmarks/e0-20261126/heuristic-check-20261126-132843.json`). 37 pieces
+(15km 15, 30km 4, hillside 18, over both attempts): 25 refined, 9 time-limited (15km 5, 30km 1,
+hillside 3), the rest `validation_failed` or `corridor_exhausted`. Every field completed.
+
+**E0b, tightness** (median h at the start ÷ the refined piece's cost, 25 pieces):
+
+| Heuristic | Median | Quartiles |
+|---|---|---|
+| today (max of lower bound, upsampled pass 1, `piece_field`) | 0.727 | 0.549 / 0.778 |
+| `piece_field` alone | 0.708 | |
+| relaxed field without `SCREEN_SAFETY` and margins | 0.787 | |
+| `field_cell` | **0.981** | 0.728 / 0.991 |
+| `field_state` | 0.981 | (no gain over `field_cell`: not worth a per-state `hfield`) |
+
+On the time-limited pieces, `field_cell` ÷ the best known cost is 0.937 (median). `field_cell`
+is below `piece_field` somewhere in the corridor on 3 pieces, so E1 would have had to keep both.
+No field value exceeds a route's cost except one `field_state` (15km, 21 501 m: 850.21 against
+849.77), where the exact search finished on its incumbent, the coarse line re-measured on the
+fine data, which is not a lattice route; the exact search proved no lattice route cheaper, as the
+field says.
+
+**E0b, speed.** `field_s` median 39.7 s; **median `field_s` ÷ piece budget 0.90** (37 pieces,
+range 0.0–2.89; above 1 on 18). Together 1 567 s against 2 159 s of budget. The field bounded at
+1.5 × the start's value: median 0.31 of the budget. A complete field pops ~5.4 M states (median)
+of ~17 M in the corridor's box.
+
+**E0b, replays** (today's budget, the field's time counted in it): **0 of 9 time-limited
+pieces** found a route. On 4 the field used the whole budget, 2 ended `corridor_exhausted` at once
+(field inf at the start), and 3 searched 27–48 s without a route; 11 of the 25 refined pieces
+became `time_limit` because the field left no time. Where both exact searches finished (10 pieces) the costs are equal (0 mismatches).
+Where the replay's exact search finished and today's did not (3 pieces), it is 19–30% cheaper
+(2 659.56 against 3 613.39, 3 365.82 against 4 817.10, 4 688.94 against 5 761.25): today kept the
+weighted seed. Long runs (exact, `field_cell`, 600 s) on the 9 time-limited pieces: 2 found a
+route (15km 20 397 m: 3 178.55 in 285 s; hillside 1 462 m: 2 307.06 in 5 s), 2 were
+`corridor_exhausted` at once (the field is inf at the start: no lattice route in the corridor even
+without the steep rule, while today's search spent its budget), and 5 still ended `time_limit`
+despite h ≈ 0.94 of the cost.
+
+**E0c, steep-state multiplicity** (today's exact search for its budget, 9 time-limited pieces):
+steep states 89–99.5% of the store, 6–56 states per (cell, heading) (mean per piece); **median
+dominated share 0.874** (range 0.706–0.940), of which dominated by a steep state 0.856. So the
+5 long runs above stall on steep-state copies, not on the heuristic.
+
+**E3 record.** 15km cascade band (5.75 m, 60.2 km², 1.82 M cells): `field_cell` built in 59.1 s
+(10% of `time_limit_s` = 60 s; complete, 10.6 M states popped); at the start 97 104 against the
+weighted route's 121 498 (0.80) and the screen field's 73 446 (0.60); analytic bound 31 950.
+
+**Decisions** (rules as written):
+- **E1: no-go.** Tightness passes (0.981 ≥ 0.9) but build time fails (0.90 > 0.1) and the replay
+  found 0 of 9 (< 3).
+- **E2: go** (0.874 ≥ 0.3).
+- **E3: no-go**: it requires E1 (its build time alone, 59.1 s, would pass).
+
 ---
 
 ## E1. Lattice field as the fine pieces' heuristic (if E0 passes)
