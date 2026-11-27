@@ -715,14 +715,14 @@ class Reach:
 
 
 def reachable(terrain, start, goal, limits, weights, *, construction=True, corridor=None, start_heading=None, goal_heading=None,
-              time_limit_s=math.inf, cancelled=lambda:False):
+              time_limit_s=math.inf, cancelled=lambda:False, time_up=None):
     """Whether any route on this search's own lattice (packed_library, within corridor) joins start in start_heading
     (every heading when None) to goal in goal_heading (any when None), ignoring costs and the steep-run rule:
     kernels.reach_flood, a flood over (cell, heading) following every edge astar_chunk would measure as ok,
     nearest the goal first. Leaving out the steep rule and the arrival state only relaxes the search's graph, so
     False proves that search (same terrain, corridor, limits and end headings) ends infeasible or
-    corridor_exhausted. Cropped to the corridor's box as lattice_field is; checked for time and cancellation
-    between chunks of LATTICE_FIELD_CHUNK states."""
+    corridor_exhausted. Cropped to the corridor's box as lattice_field is; checked for time (time_limit_s, or
+    time_up() true, as search) and cancellation between chunks of LATTICE_FIELD_CHUNK states."""
     began = time.monotonic()
     if not terrain.valid_cell(*start) or not terrain.valid_cell(*goal):
         return Reach(False,"unreachable",runtime_s=time.monotonic()-began)
@@ -746,7 +746,7 @@ def reachable(terrain, start, goal, limits, weights, *, construction=True, corri
     while True:
         if cancelled():
             status = "cancelled"; break
-        if time.monotonic()-began >= time_limit_s:
+        if time.monotonic()-began >= time_limit_s or (time_up is not None and time_up()):
             status = "time_limit"; break
         code = kernels.reach_flood(LATTICE_FIELD_CHUNK,seen,hk,hs,scalars,elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask,
                                    arrays["h_start"],arrays["h_count"],arrays["e_dr"],arrays["e_dc"],arrays["e_nh"],arrays["e_start"],

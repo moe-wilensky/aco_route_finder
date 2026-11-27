@@ -12,7 +12,7 @@ from scipy.ndimage import distance_transform_edt
 from rasterio.features import rasterize
 from rasterio.transform import Affine
 from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, aligned_buffer, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
-from .search import MemoryPool, SearchResult, search, heading_index, decimate, primitive_keys, set_threads
+from .search import MemoryPool, SearchResult, search, heading_index, decimate, primitive_keys, reachable, set_threads
 from .settings import AUTO, PROFILES, Constraints, harder_profile
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
 from . import kernels, screen, validation
@@ -640,6 +640,9 @@ REFINE_SEED_SHARE = .3
 REFINE_SEED_WEIGHT = 3
 # Search outcomes after which a wider corridor cannot help.
 REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
+# A piece without a route to start from first checks that any lattice route joins its ends in the corridor
+# (search.reachable: no costs, no steep rule); when none does, that corridor is exhausted at once (E4b).
+REFINE_REACH_CHECK = True
 # Status of a piece left at the coarse spacing although the fine data show its coarse line breaking a limit.
 KEPT_BREAKS = "kept coarse (breaks limit on finer data)"
 # coarse_line_on_fine_data of a coarse line that holds on the fine data but ends where no continuation is safe; not a limit break.
@@ -1091,7 +1094,11 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     and piece_field (the relaxed field on the fine data itself) is the heuristic. run (a parallel lane,
     parallel_tasks) replaces cancelled, progress and live and adds the memory split. budget is the piece's
     time in seconds, or (parallel_pieces) a callable giving the monotonic time it must stop by, which may move
-    earlier while the piece runs: the searches then stop with time_limit once it has passed."""
+    earlier while the piece runs: the searches then stop with time_limit once it has passed. Without an incumbent
+    (the coarse line breaks a limit on the fine data, and no seed route in a narrower corridor), each corridor is
+    first checked by search.reachable (REFINE_REACH_CHECK; its time is reach_s, its outcome per corridor reach):
+    when no lattice route joins the ends there, even without the steep rule, the corridor is corridor_exhausted
+    without a search and the next one gets the time left."""
     run = run or {}
     cancelled, progress = run.get("cancelled",cancelled), run.get("progress",progress)
     live = run["live"] if "live" in run else live_for(fine_terrain,meta_f)
@@ -1170,6 +1177,18 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
             return outcome
         corridor = corridor_mask(stretch.tolist(),shape,dx,dy,settings.corridor_width_m*multiplier)
         progress({"phase":f"refining {info['label']} {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m"+(f" (×{multiplier} corridor)" if multiplier>1 else "")})
+        if REFINE_REACH_CHECK and incumbent is None and (seed is None or seed.metrics is None):
+            # No route known in this corridor: a search could spend all its time exhausting one that holds none.
+            reach = reachable(restricted,start_f,goal_f,limits,weights,construction=settings.construction,corridor=corridor,start_heading=h_start,
+                              goal_heading=h_goal,time_limit_s=remaining,cancelled=cancelled,time_up=time_up)
+            outcome["reach_s"] = outcome.get("reach_s",0.)+reach.runtime_s
+            outcome.setdefault("reach",[]).append(reach.status)
+            if reach.reachable is False:
+                outcome.update(status="corridor_exhausted",corridor_multiplier=multiplier)
+                outcome.setdefault("expanded",0)
+                outcome.setdefault("runtime_s",0.)
+                continue
+            remaining = max(0.,deadline()-time.monotonic())
         args = dict(construction=settings.construction,cancelled=cancelled,progress=progress,
                     corridor=corridor,start_heading=h_start,goal_heading=h_goal,start_state=start_state,goal_state=goal_state,
                     live=live,h_field=piece_h,time_up=time_up,**({"memory_limit_mb":settings.memory_limit_mb}|(run.get("memory") or {})))

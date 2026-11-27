@@ -1232,6 +1232,8 @@ def test_piece_search_does_not_widen_after_a_time_out(two_tier, monkeypatch):
         calls.append((frame.f_locals['u'], frame.f_locals['multiplier'], kwargs.get('heuristic_weight', 1.)))
         return SearchResult('time_limit', runtime_s=.01)
     monkeypatch.setattr(planner, 'search', fake)
+    # The walls leave no lattice route at all: the reach check would rule the pieces out before any search.
+    monkeypatch.setattr(planner, 'REFINE_REACH_CHECK', False)
     wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
     result = find_routes(two_tier(lidar=wall, corridor_width_m=60))
     pieces = [p for a in result['search']['refinement'] for s in a['stretches'] for p in s.get('pieces', [])]
@@ -2439,6 +2441,8 @@ def test_a_parallel_piece_whose_live_budget_runs_out_ends_time_limit(two_tier, n
             time.sleep(.002)
         return SearchResult('time_limit', runtime_s=time.monotonic()-began)
     monkeypatch.setattr(planner, 'search', fake)
+    # The walls leave no lattice route at all: the reach check would rule the pieces out before any search.
+    monkeypatch.setattr(planner, 'REFINE_REACH_CHECK', False)
     wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
     result = find_routes(two_tier(lidar=wall, corridor_width_m=60, time_limit_s=3, workers=4))
     stretch = _stretch(result)
@@ -2951,4 +2955,60 @@ def test_unreachable_corridor_is_what_the_search_exhausts():
     terrain, s, g, cs, w, _ = _table_cases()['steep_hillside']
     assert search_module.reachable(terrain, s, g, cs, w).reachable is True
     assert search_module.reachable(terrain, s, g, cs, w, time_limit_s=0).reachable is None
+    assert search_module.reachable(terrain, s, g, cs, w, time_up=lambda: True).status == 'time_limit'
 
+
+# --- E4b: unreachable piece corridors fail fast (planner._search_piece, REFINE_REACH_CHECK) ----------
+
+def _refined_pieces(result):
+    return [p for a in result['search']['refinement'] for s in a['stretches'] for p in s.get('pieces', [])]
+
+
+def test_the_reach_check_leaves_a_reachable_piece_search_unchanged(two_tier, monkeypatch):
+    """A piece whose coarse line breaks a limit on the LiDAR (no incumbent) checks its corridor first; where a lattice
+    route exists there, its searches, outcome and the reported route are the same as with the check off."""
+    from aco_router import planner
+    # Walls across the LiDAR patch, each with a 16 m gap 60 m beside the coarse line (y ≈ 5501010).
+    wall = lambda x, y: plane(x, y)+np.where(((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3)) & (np.abs(y-5501070) > 8), 4., 0.)
+    settings = two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60)
+    on = find_routes(settings)
+    monkeypatch.setattr(planner, 'REFINE_REACH_CHECK', False)
+    off = find_routes(settings)
+    checked = [p for p in _refined_pieces(on) if 'reach' in p]
+    assert checked and all(p['reach'][0] == 'reached' and p['reach_s'] >= 0 for p in checked)
+    assert not any('reach' in p for p in _refined_pieces(off))
+    timing = ('reach', 'reach_s', 'runtime_s', 'field_s')
+    strip = lambda pieces: [{k: v for k, v in p.items() if k not in timing} for p in pieces]
+    assert all(p['status'] in ('refined', planner.KEPT_BREAKS) for p in _refined_pieces(on))
+    assert strip(_refined_pieces(on)) == strip(_refined_pieces(off))
+    assert on['routes'][0]['cost'] == off['routes'][0]['cost'] and on['routes'][0]['pieces'] == off['routes'][0]['pieces']
+
+
+def test_an_unreachable_piece_corridor_is_exhausted_without_a_search(two_tier, monkeypatch):
+    """Walls across the whole LiDAR patch leave no lattice route in a piece's corridors: the flood says so in each,
+    the piece ends corridor_exhausted without a search, as its searches end with the check off."""
+    import sys
+    from aco_router import planner
+    wall = lambda x, y: plane(x, y)+np.where((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3), 4., 0.)
+    settings = two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60)
+    real, searched = planner.search, []
+    def spy(*args, **kwargs):
+        frame = sys._getframe(1)
+        if frame.f_code.co_name == '_search_piece':
+            searched.append(round(float(frame.f_locals['along'][frame.f_locals['u']]), 6))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(planner, 'search', spy)
+    on = find_routes(settings)
+    first = on['search']['refinement'][0]['stretches'][0]['pieces']
+    unreachable = ['unreachable']*len(planner.REFINE_CORRIDOR_MULTIPLIERS)
+    assert first and all(p['reach'] == unreachable and p['search_status'] == 'corridor_exhausted' and p['expanded'] == 0
+                         and p['corridor_multiplier'] == max(planner.REFINE_CORRIDOR_MULTIPLIERS) for p in first)
+    assert all(p['status'] == planner.KEPT_BREAKS and 'the finer data show no route' in p['reason'] for p in first)
+    # No search ran for a piece the flood ruled out in every corridor.
+    assert not {round(p['from_m'], 6) for p in _refined_pieces(on) if p.get('reach') == unreachable} & set(searched)
+    assert on['search']['refinement'][0]['stretches'][0]['status'] == 'infeasible on finer data'
+    monkeypatch.setattr(planner, 'REFINE_REACH_CHECK', False)
+    off = find_routes(settings)
+    first_off = off['search']['refinement'][0]['stretches'][0]['pieces']
+    assert [(p['from_m'], p['search_status']) for p in first_off] == [(p['from_m'], p['search_status']) for p in first]
+    assert all(p['expanded'] > 0 for p in first_off)

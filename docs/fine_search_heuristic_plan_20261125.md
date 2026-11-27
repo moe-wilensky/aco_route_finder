@@ -605,6 +605,22 @@ hillside 32 min (8.6 GB).
 - **Not in E4 (finding).** What would end all ten early is a check that keeps the steep rule but drops costs: a
   costless search over (cell, heading, steep, recovery) that prunes by the (steep, recovery) order alone.
 
+**E4b built** (`planner.REFINE_REACH_CHECK`). The check runs before each corridor's seed and exact search, for
+pieces without an incumbent and without a seed route from a narrower corridor. A ruled-out corridor is
+`corridor_exhausted` at once; `reach` (status per corridor) and `reach_s` are recorded in the piece record. Suite
+219 passed.
+
+Evidence: 15km's refinement replayed at `workers = 1` from the E4a capture with the check on
+(`e4-20261126/e4b-replay-15km.json`, script `scripts/e4b_replay.py`), compared search by search with E4a's
+"today":
+- every search that finished in E4a finishes identically (status, expanded, cost), on all 32 pieces the check
+  passed or did not run;
+- the attempts cost the same (97 480.92, 94 877.20);
+- 18 356–19 054 m ends `corridor_exhausted` after 35 s (check 31.7 s) instead of `time_limit` after 52 s. The time
+  saved raises the budgets of the 5 later pieces by 3–9 s, and attempt 0 takes 425 s instead of 444 s;
+- 17 070–17 669 m stays `time_limit`: ×1 is ruled out in 13.5 s, and ×2's check runs out of time;
+- the 3 pieces that today's search already ended at once (infinite field at the start) are ruled out in 0.02–0.04 s.
+
 ### E4 acceptance (only if something was built)
 
 As Part E acceptance: all six cases, 600 s warm, `workers = auto`, the `memory_limit_mb = 12000`
