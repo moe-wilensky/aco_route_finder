@@ -3012,3 +3012,42 @@ def test_an_unreachable_piece_corridor_is_exhausted_without_a_search(two_tier, m
     first_off = off['search']['refinement'][0]['stretches'][0]['pieces']
     assert [(p['from_m'], p['search_status']) for p in first_off] == [(p['from_m'], p['search_status']) for p in first]
     assert all(p['expanded'] > 0 for p in first_off)
+
+
+def test_reachable_edge_cases_heap_growth_and_memory(monkeypatch):
+    """start == goal is reached (as search returns it); a heap grown from one entry gives the same verdicts; arrays
+    that would pass a quarter of the memory limit give no verdict instead of being allocated."""
+    t, goal = relief(3), (9, 9)
+    assert search_module.reachable(t, goal, goal, STEEP, Weights()).reachable is True
+    pairs = [((1, 1), None), ((1, 8), 2), ((6, 2), 10)]
+    want = [search_module.reachable(t, s, goal, STEEP, Weights(), start_heading=h, goal_heading=4).reachable for s, h in pairs]
+    monkeypatch.setattr(search_module, 'REACH_HEAP', 1)
+    assert [search_module.reachable(t, s, goal, STEEP, Weights(), start_heading=h, goal_heading=4).reachable for s, h in pairs] == want
+    tiny = search_module.reachable(t, (1, 1), goal, STEEP, Weights(), memory_limit_mb=1e-4)
+    assert tiny.reachable is None and tiny.status == 'memory_limit'
+    pool = MemoryPool(1e9, 1e-4)
+    assert search_module.reachable(t, (1, 1), goal, STEEP, Weights(), memory_limit_mb=1e9, memory_pool=pool).status == 'memory_limit'
+
+
+def test_a_reach_check_without_a_verdict_leaves_the_searches_as_before(two_tier, monkeypatch):
+    """The check gets REFINE_REACH_SHARE of the piece's time left and the run's memory limit; when it gives no verdict
+    (here forced: out of time) the piece searches exactly as with the check off."""
+    import sys
+    from aco_router import planner
+    from aco_router.search import Reach
+    wall = lambda x, y: plane(x, y)+np.where(((np.abs(x-450800) <= 3) | (np.abs(x-451300) <= 3)) & (np.abs(y-5501070) > 8), 4., 0.)
+    settings = two_tier(lidar=wall, corridor_width_m=60, time_limit_s=60)
+    asked = []
+    def no_verdict(*args, **kwargs):
+        remaining = sys._getframe(1).f_locals['remaining']
+        asked.append((kwargs['time_limit_s'], remaining, kwargs['memory_limit_mb']))
+        return Reach(None, 'time_limit')
+    monkeypatch.setattr(planner, 'reachable', no_verdict)
+    unsure = find_routes(settings)
+    assert asked and all(limit == pytest.approx(planner.REFINE_REACH_SHARE*remaining) and memory > 0 for limit, remaining, memory in asked)
+    checked = [p for p in _refined_pieces(unsure) if 'reach' in p]
+    assert checked and all(set(p['reach']) == {'time_limit'} for p in checked)
+    monkeypatch.setattr(planner, 'REFINE_REACH_CHECK', False)
+    off = find_routes(settings)
+    strip = lambda pieces: [{k: v for k, v in p.items() if k not in ('reach', 'reach_s', 'runtime_s', 'field_s')} for p in pieces]
+    assert strip(_refined_pieces(unsure)) == strip(_refined_pieces(off)) and unsure['routes'][0]['cost'] == off['routes'][0]['cost']

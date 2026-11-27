@@ -587,7 +587,7 @@ def search(terrain, start, goal, limits, weights, *,
     return result
 
 
-def _cropped(terrain, arrays, limits, weights, corridor, n_heading, name):
+def _cropped(terrain, arrays, limits, weights, corridor):
     """measure_args cropped to the corridor's bounding box plus two cells (so _measure reads the same cells as on
     the whole grid; the whole grid without a corridor): ((r0, c0), crop slices, shape, (elevation, blocked, streams,
     gx, gy, dx, dy, corridor mask, use_mask, limits, weights, lidar)), or None for an empty corridor."""
@@ -601,8 +601,6 @@ def _cropped(terrain, arrays, limits, weights, corridor, n_heading, name):
         r1, c1 = min(int(rr.max())+3,rows), min(int(cc.max())+3,cols)
     crop = (slice(r0,r1),slice(c0,c1))
     shape = (r1-r0,c1-c0)
-    if shape[0]*shape[1]*n_heading >= np.iinfo(np.int32).max:
-        raise ValueError(f"{name}: too many states for an int32 heap")
     args = measure_args(terrain,arrays,limits,weights,corridor)
     elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask = args[:9]
     limit_array, weight_array, lidar = args[-3:]
@@ -649,11 +647,13 @@ def lattice_field(terrain, goal, limits, weights, *, construction=True, corridor
     began = time.monotonic()
     arrays, _, n_heading, _ = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
     rows, cols = terrain.elevation.shape
-    window = _cropped(terrain,arrays,limits,weights,corridor,n_heading,"lattice_field")
+    window = _cropped(terrain,arrays,limits,weights,corridor)
     if window is None:
         return LatticeField(np.full((rows,cols),np.inf),np.full((0,0,n_heading),np.inf),(0,0),"infeasible",runtime_s=time.monotonic()-began)
     (r0, c0), crop, shape, (elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask,limit_array,weight_array,lidar) = window
     n = shape[0]*shape[1]*n_heading
+    if n >= np.iinfo(np.int32).max:
+        raise ValueError("lattice_field: too many states for an int32 heap")
     # Edges into each heading (by end heading), and each edge's start heading.
     e_nh, h_start, h_count = arrays["e_nh"], arrays["h_start"], arrays["h_count"]
     e_src = np.repeat(np.arange(len(h_count)),h_count).astype(np.int64)
@@ -707,27 +707,39 @@ def lattice_field(terrain, goal, limits, weights, *, construction=True, corridor
 @dataclass
 class Reach:
     """search.reachable's outcome: reachable is True (a lattice route joins the states), False (none does, even
-    without the steep rule) or None (stopped first: status time_limit or cancelled)."""
+    without the steep rule) or None (no verdict: status time_limit, cancelled, memory_limit or too_large)."""
     reachable: bool | None
     status: str
     popped: int = 0
     runtime_s: float = 0.
 
 
+# reachable's arrays may use at most this share of its memory limit (a pool's share, as the edge tables).
+REACH_MEMORY_SHARE = .25
+# Initial heap entries of reachable (doubled as needed: each state is pushed once, so it never holds more than the box's).
+REACH_HEAP = 1<<16
+
+
 def reachable(terrain, start, goal, limits, weights, *, construction=True, corridor=None, start_heading=None, goal_heading=None,
-              time_limit_s=math.inf, cancelled=lambda:False, time_up=None):
+              time_limit_s=math.inf, cancelled=lambda:False, time_up=None, memory_limit_mb=None, memory_pool=None):
     """Whether any route on this search's own lattice (packed_library, within corridor) joins start in start_heading
     (every heading when None) to goal in goal_heading (any when None), ignoring costs and the steep-run rule:
     kernels.reach_flood, a flood over (cell, heading) following every edge astar_chunk would measure as ok,
     nearest the goal first. Leaving out the steep rule and the arrival state only relaxes the search's graph, so
     False proves that search (same terrain, corridor, limits and end headings) ends infeasible or
-    corridor_exhausted. Cropped to the corridor's box as lattice_field is; checked for time (time_limit_s, or
-    time_up() true, as search) and cancellation between chunks of LATTICE_FIELD_CHUNK states."""
+    corridor_exhausted (as search, start == goal is reached). Cropped to the corridor's box as lattice_field is;
+    checked for time (time_limit_s, or time_up() true, as search) and cancellation between chunks of
+    LATTICE_FIELD_CHUNK states. Its arrays (a byte per state of the box, and a heap that doubles from REACH_HEAP)
+    stay within REACH_MEMORY_SHARE of memory_limit_mb (memory_pool's share_mb when given; by default 0.6 × the
+    memory available, as search), else it gives no verdict (memory_limit); so does a box of 2^31 states or more
+    (too_large)."""
     began = time.monotonic()
     if not terrain.valid_cell(*start) or not terrain.valid_cell(*goal):
         return Reach(False,"unreachable",runtime_s=time.monotonic()-began)
-    arrays, _, n_heading, _ = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
-    window = _cropped(terrain,arrays,limits,weights,corridor,n_heading,"reachable")
+    if start == goal:
+        return Reach(True,"reached",runtime_s=time.monotonic()-began)
+    arrays, _, n_heading, max_edges = packed_library(terrain.dx,terrain.dy,limits.min_turn_radius_m,construction)
+    window = _cropped(terrain,arrays,limits,weights,corridor)
     if window is None:
         return Reach(False,"unreachable",runtime_s=time.monotonic()-began)
     (r0, c0), _, shape, (elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask,limit_array,_,lidar) = window
@@ -735,8 +747,18 @@ def reachable(terrain, start, goal, limits, weights, *, construction=True, corri
     if not (0 <= sr < shape[0] and 0 <= sc < shape[1] and 0 <= gr < shape[0] and 0 <= gc < shape[1]):
         return Reach(False,"unreachable",runtime_s=time.monotonic()-began)
     n = shape[0]*shape[1]*n_heading
+    if n >= np.iinfo(np.int32).max:
+        return Reach(None,"too_large",runtime_s=time.monotonic()-began)
+    limit_mb = memory_pool.share_mb if memory_pool is not None else memory_limit_mb or psutil.virtual_memory().available*.6/1024**2
+    cap = limit_mb*REACH_MEMORY_SHARE*1024**2
+    heap_bytes = lambda size: size*12  # float64 key + int32 state
+    # Each state is pushed at most once, so n + max_edges entries always satisfy the kernel's GROW test.
+    most = n+max_edges
+    size = min(most,max(REACH_HEAP,n_heading+max_edges))
+    if n+heap_bytes(size) > cap:
+        return Reach(None,"memory_limit",runtime_s=time.monotonic()-began)
     seen = np.zeros(n,np.uint8)
-    hk, hs = np.empty(n), np.empty(n,np.int32)
+    hk, hs = np.empty(size), np.empty(size,np.int32)
     heads = [start_heading] if construction and start_heading is not None and start_heading >= 0 else range(n_heading)
     for i,h in enumerate(heads):
         s = (sr*shape[1]+sc)*n_heading+h
@@ -751,7 +773,14 @@ def reachable(terrain, start, goal, limits, weights, *, construction=True, corri
         code = kernels.reach_flood(LATTICE_FIELD_CHUNK,seen,hk,hs,scalars,elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask,
                                    arrays["h_start"],arrays["h_count"],arrays["e_dr"],arrays["e_dc"],arrays["e_nh"],arrays["e_start"],
                                    arrays["e_len"],arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,lidar,
-                                   n_heading,gr,gc,int(goal_h))
+                                   n_heading,gr,gc,int(goal_h),max_edges)
+        if code == kernels.GROW:
+            # The old heap stays alive while it is copied.
+            grown = min(most,2*len(hk))
+            if n+heap_bytes(len(hk)+grown) > cap:
+                status = "memory_limit"; break
+            hk, hs = np.r_[hk,np.empty(grown-len(hk))], np.r_[hs,np.empty(grown-len(hs),np.int32)]
+            continue
         if code == kernels.IMPROVED:
             status = "reached"; break
         if code == kernels.EXHAUSTED:

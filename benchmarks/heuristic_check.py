@@ -426,8 +426,8 @@ class E4Recorder:
     ("bounded": max of today's field and lattice_field bounded at `slack` × its start value, built in the piece's
     time as E4c would)."""
 
-    def __init__(self, slack, cascade):
-        self.slack, self.cascade = slack, cascade
+    def __init__(self, slack, cascade, reach_seconds=math.inf):
+        self.slack, self.cascade, self.reach_seconds = slack, cascade, reach_seconds
         self.real = {name: getattr(planner, name) for name in ("search", "_search_piece", "piece_field", "refine_route", "cascade_route")}
         self.signature = inspect.signature(self.real["_search_piece"])
         self.pieces, self.log, self.mode, self.stash, self.attempt, self.count = [], None, "today", {}, None, -1
@@ -464,7 +464,9 @@ class E4Recorder:
             if lattice:
                 self.lattice_routes.append(found.segments)
             tables = found.edge_tables or {}
-            rec = {"kind": "seed" if weight > 1 else "exact", "multiplier_index": sum(1 for s in self.log if s["kind"] == "exact"),
+            # The corridor the caller (_search_piece) searches: with REFINE_REACH_CHECK a ruled-out corridor runs no search.
+            multiplier = sys._getframe(1).f_locals.get("multiplier", 1)
+            rec = {"kind": "seed" if weight > 1 else "exact", "multiplier_index": planner.REFINE_CORRIDOR_MULTIPLIERS.index(multiplier),
                    "status": found.status, "expanded": found.expanded, "pruned": found.pruned, "runtime_s": found.runtime_s,
                    "build_s": tables.get("build_s", 0.), "tables": bool(tables.get("used")), "tiles_built": tables.get("tiles_built", 0),
                    "time_limit_s": kw.get("time_limit_s"), "found": found.metrics is not None, "lattice": lattice, "incumbent": inc is not None,
@@ -513,7 +515,7 @@ class E4Recorder:
                 corridor = planner.corridor_mask(today["stretch"].tolist(), restricted.elevation.shape, restricted.dx, restricted.dy,
                                                  settings.corridor_width_m*multiplier)
                 r = search_module.reachable(restricted, start, goal, a["limits"], a["weights"], construction=settings.construction,
-                                            corridor=corridor, start_heading=h_start, goal_heading=h_goal)
+                                            corridor=corridor, start_heading=h_start, goal_heading=h_goal, time_limit_s=self.reach_seconds)
                 piece["reach"].append({"multiplier": multiplier, "reachable": r.reachable, "status": r.status, "popped": r.popped,
                                        "reach_s": r.runtime_s, "corridor_cells": int(corridor.sum())})
             # Today's budget again with the bounded lattice field (its time counted in the piece's budget).
@@ -592,7 +594,7 @@ def e4_replay(captured, slack, memory_mb, long_seconds):
     search_module.set_threads(1)
     record, result = {}, {"warnings": []}
     began = REAL_MONOTONIC()
-    with E4Recorder(slack, captured.get("cascade") or ({"status": "skipped", "reason": "not captured"}, None)) as rec:
+    with E4Recorder(slack, captured.get("cascade") or ({"status": "skipped", "reason": "not captured"}, None), long_seconds) as rec:
         planner.refine_with_retries(captured["terrain"], captured["metadata"], captured["start"], captured["goal"], route_settings, captured["found"],
                                     captured["layers"], captured["native"], settings, record, result, lambda: False, quiet, quiet, quiet,
                                     lambda terrain, metadata: None, None, quiet, solve=captured["solve"], winning=True)
@@ -632,6 +634,8 @@ def e4_summary(cases):
                       and p["bounded"]["lattice_field"]["inf_at_start"] != (p["reach"][-1]["reachable"] is False)]
     unreachable_limited = [key(p) for p in limited if p.get("reach") and p["reach"][0]["reachable"] is False]
     e4b_cost = med([check_s(p)/p["budget_s"] for p in searched if p["budget_s"]])
+    # The rule's median is over all pieces; _search_piece runs the check only without an incumbent.
+    e4b_cost_checked = med([check_s(p)/p["budget_s"] for p in searched if p["budget_s"] and p["today"].get("coarse_line_on_fine_data") != "valid"])
     stuck = [p for p in limited if p["today"]["cost"] is None]
     solved_bounded = [key(p) for p in stuck if p["bounded"]["status"] == "refined"]
     refined = [p for p in pieces if p["today"]["status"] == "refined"]
@@ -648,7 +652,7 @@ def e4_summary(cases):
     long_run = sum(x["runtime_s"] for p in pieces for x in (p.get("long") or {}).get("runs", []))
     out = {"pieces": len(pieces), "searched": len(searched), "time_limited": [key(p) for p in limited],
            "time_limited_at_acceptance": [key(p) for p in pieces if (p.get("saved") or {}).get("status_or_search") == "time_limit"],
-           "unreachable_time_limited": unreachable_limited, "median_check_over_budget": e4b_cost,
+           "unreachable_time_limited": unreachable_limited, "median_check_over_budget": e4b_cost, "median_check_over_budget_without_incumbent": e4b_cost_checked,
            "median_check_s": med([check_s(p) for p in searched]), "max_check_s": max((check_s(p) for p in searched), default=None),
            "reach_contradictions": mismatch, "field_inf_vs_reach_disagree": field_vs_reach,
            "stuck": [key(p) for p in stuck], "solved_by_bounded": solved_bounded, "refined_lost_by_bounded": lost,

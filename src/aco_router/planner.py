@@ -641,8 +641,10 @@ REFINE_SEED_WEIGHT = 3
 # Search outcomes after which a wider corridor cannot help.
 REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
 # A piece without a route to start from first checks that any lattice route joins its ends in the corridor
-# (search.reachable: no costs, no steep rule); when none does, that corridor is exhausted at once (E4b).
+# (search.reachable: no costs, no steep rule); when none does, that corridor is exhausted at once (E4b). The check
+# gets at most REFINE_REACH_SHARE of the piece's time left, so the searches keep the rest when it gives no verdict.
 REFINE_REACH_CHECK = True
+REFINE_REACH_SHARE = .5
 # Status of a piece left at the coarse spacing although the fine data show its coarse line breaking a limit.
 KEPT_BREAKS = "kept coarse (breaks limit on finer data)"
 # coarse_line_on_fine_data of a coarse line that holds on the fine data but ends where no continuation is safe; not a limit break.
@@ -1096,9 +1098,10 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
     time in seconds, or (parallel_pieces) a callable giving the monotonic time it must stop by, which may move
     earlier while the piece runs: the searches then stop with time_limit once it has passed. Without an incumbent
     (the coarse line breaks a limit on the fine data, and no seed route in a narrower corridor), each corridor is
-    first checked by search.reachable (REFINE_REACH_CHECK; its time is reach_s, its outcome per corridor reach):
-    when no lattice route joins the ends there, even without the steep rule, the corridor is corridor_exhausted
-    without a search and the next one gets the time left."""
+    first checked by search.reachable (REFINE_REACH_CHECK, at most REFINE_REACH_SHARE of the time left and a quarter
+    of the memory share; its time is reach_s, its outcome per corridor reach): when no lattice route joins the ends
+    there, even without the steep rule, the corridor is corridor_exhausted without a search and the next one gets
+    the time left; without a verdict the searches run as before."""
     run = run or {}
     cancelled, progress = run.get("cancelled",cancelled), run.get("progress",progress)
     live = run["live"] if "live" in run else live_for(fine_terrain,meta_f)
@@ -1180,7 +1183,8 @@ def _search_piece(u, v, points, headings, states, line, line_along, along, last,
         if REFINE_REACH_CHECK and incumbent is None and (seed is None or seed.metrics is None):
             # No route known in this corridor: a search could spend all its time exhausting one that holds none.
             reach = reachable(restricted,start_f,goal_f,limits,weights,construction=settings.construction,corridor=corridor,start_heading=h_start,
-                              goal_heading=h_goal,time_limit_s=remaining,cancelled=cancelled,time_up=time_up)
+                              goal_heading=h_goal,time_limit_s=remaining*REFINE_REACH_SHARE,cancelled=cancelled,time_up=time_up,
+                              memory_limit_mb=settings.memory_limit_mb,memory_pool=(run.get("memory") or {}).get("memory_pool"))
             outcome["reach_s"] = outcome.get("reach_s",0.)+reach.runtime_s
             outcome.setdefault("reach",[]).append(reach.status)
             if reach.reachable is False:

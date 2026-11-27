@@ -861,14 +861,15 @@ def _rf_down(hk, hs, n):
 @njit(cache=True, nogil=True)
 def reach_flood(budget, seen, hk, hs, scalars, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk, limits, lidar, n_heading,
-                goal_r, goal_c, goal_h):
+                goal_r, goal_c, goal_h, max_edges):
     """Pop up to `budget` states of a forward flood over (cell, heading) states (index cell * n_heading + heading)
     on the search's primitive library, nearest the goal first (hk: squared distance in metres). An edge is
     followed when astar_chunk would measure it as ok (target on the grid and open, _measure: limits, turn
     radius, corridor); costs and the steep-run rule are left out. seen marks every state pushed (the caller
     seeds the start states). Returns IMPROVED when a state at the goal cell (in goal_h, any heading when
     goal_h < 0) is reached, EXHAUSTED when no state is left (no lattice route joins them, even without the
-    steep rule), else RUNNING."""
+    steep rule), GROW (before popping) when the heap (hk, hs) may not hold one more state's max_edges successors,
+    else RUNNING."""
     rows, cols = elevation.shape
     buf = int(e_len.max())
     z = np.empty(buf)
@@ -883,6 +884,9 @@ def reach_flood(budget, seen, hk, hs, scalars, elevation, blocked, streams, gx, 
     while done < budget:
         if size == 0:
             status = EXHAUSTED
+            break
+        if size + max_edges > len(hk):
+            status = GROW
             break
         u = hs[0]
         size -= 1
