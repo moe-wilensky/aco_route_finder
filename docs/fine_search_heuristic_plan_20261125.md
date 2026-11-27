@@ -24,7 +24,12 @@ EA comes first because it changes the search area of every auto run. Doing it la
 invalidate the baselines that E1–E3 are measured against.
 
 **Follow-up (added 2026-11-26, after Part E acceptance):** E4, the pieces that still time out,
-measured with E2 on, then build only what its rules pass. Part C comes after E4.
+measured with E2 on, then build only what its rules pass.
+
+**Second follow-up (added 2026-11-27, after E4):** E5 (edge tables for primitives of more
+than 64 sub-steps) → E6 (routes around stretches with no fine route: diagnose, then build only
+what passes). E5 comes first because it changes how fast fine pieces search, and E6's
+diagnosis must see that speed. Part C is re-scoped after E6.
 
 ---
 
@@ -695,6 +700,126 @@ Suite 221 passed. Re-runs (`e4-20261126/review/`, throughput 1.28–1.31 M calls
   - 212 s (Part E 266 s), route identical.
   - Refinement-phase peak 3.9 GB (4.3 GB before the fix; Part E 3.0 GB).
   - Exact pieces: 22 compared, 0 costlier.
+
+---
+
+## E5. Edge tables for primitives of more than 64 sub-steps
+
+**Why.** E4a found that 15km-slocan-valley's and 30km-north-west's fine pieces
+(`reasonably_fit`, 5 m turn radius, on 2.09 m and 2.875 m grids) never use edge tables: their
+widest turns have 94 and 66 sub-steps. A table entry holds one `uint64` of steep bits
+(`kernels.STEEP_BITS = 64`), so `search` turns tables off ("primitives have more than 64
+sub-steps") and measures every edge directly. In B1b, tables ran about 2.8× faster than direct
+measuring on the evidence window (parallel builds). The default profile's fine searches, and
+the three pieces still searching the ×2 corridor at 600 s, run without that speed-up. Part C's
+GPU builder would not help these cases either until tables exist for them.
+
+**Change.**
+- Steep bits become `n_words = ceil(max sub-steps / 64)` `uint64` words per (cell, edge):
+  `t_bits` gains a word axis, `_build_cells` writes bit `j` to word `j // 64`, and
+  `astar_chunk`'s steep update reads it from there. `n_words = 1` must give today's code path
+  and tables bit for bit.
+- `EDGE_ENTRY_BYTES` becomes per-library (`1 + 8 + 8 × n_words`), used everywhere the pool sizes
+  or charges table memory (`_EdgeTables` slots, `nbytes`, the memory pool, `EDGE_TABLE_MAX_MB`).
+- The 64-sub-step gate in `search` is removed; keep any other gate, and check that libraries
+  this large still fit `EDGE_INDEX_LIMIT`.
+- `kernels.build_tiles` and `build_tiles_serial` keep sharing `_build_cells`.
+
+**Tests.**
+- Tables and direct measuring give identical segments, cost and `expanded` on a library with
+  more than 64 sub-steps (a fixture with a 5 m radius on a ~2 m grid) and on one with more than
+  128, serial and parallel builds alike; serial and parallel tables equal bit for bit.
+- Existing parity tests unchanged.
+
+**Measure first, then keep or drop.** `benchmarks/measure_throughput.py` on the evidence window
+with `--profile reasonably_fit --resolution 2.09` (add whatever option it needs), direct
+against tables (serial and parallel), 20 s and 60 s searches: expansions per second including
+builds, build time per tile, table MB per tile.
+- **Keep** if tables give at least 1.3× direct's expansions per second (builds included) at
+  60 s with `workers = auto`, and at least break even at 20 s.
+- **Otherwise drop it:** record the numbers in an "E5 results" section, keep the tests only if
+  the code stays, revert the change, commit the results, and go on to E6.
+
+**Acceptance (if kept).** All six cases, 600 s warm, `workers = auto`, the
+`memory_limit_mb = 12000` config copy, the throughput check before each, against E4's review
+re-runs (15km, hillside) and E4 acceptance (others).
+- Exact pieces: none costlier, none cheaper (same searches, faster).
+- Expected: refinement time down on 15km and 30km; pieces that timed out may now finish (report
+  each with its cost).
+- Stop conditions as before: wall time more than ~10% above on any case, a case newly failing
+  the fine check, peak RSS above ~18 GB.
+
+Write an "E5 results" section and commit.
+
+---
+
+## E6. Routes around stretches with no fine route
+
+**Why.** E4a showed that none of the ten time-limited pieces has a valid route on the LiDAR in
+its ×1 corridor: 8 are blocked by the steep rule, 2 even without it. In the ×2 corridor 7 have
+none, and 3 were still searching at 600 s. So 15km's 14 and 30km's 5 fine-check violations
+cannot be fixed by searching the same corridors better; the route must go elsewhere there.
+
+`refine_with_retries` already re-solves pass 1 around rejected stretches, up to
+`MAX_REFINE_RETRIES` (2) times, each with a fresh `time_limit_s` for the coarse solve but within
+the one refinement deadline. Two things in it may explain why that does not help:
+- it blocks only the coarse cells under the rejected pieces' own line, so the re-solved route
+  can move one coarse cell over (23 m) and meet the same terrain;
+- it runs for the coarse route's attempt only. When the cascade attempt wins (15km), its
+  rejected stretch is never re-solved.
+
+### E6a. Diagnose (no change to `find_routes`)
+
+On E5's code (or E4's if E5 was dropped), from captures of 15km-slocan-valley and
+30km-north-west (and hillside-polygon as a control), for each attempt:
+1. each re-solve: whether it ran, the refinement time left when it started, the pass-1 time,
+   how far the re-solved route moves from each blocked stretch (largest and median offset), and
+   whether the new route's stretch there is rejected again, and why (no route in the corridor,
+   time limit, or validation);
+2. for each rejected stretch on the reported route (cascade or coarse attempt): the fine-data
+   reachability of the wider area around it (the flood, with and without the steep rule) in
+   growing corridors (×2, ×4, ×8 of `corridor_width_m`) between transition points further out
+   (up to ~2 km either side), to tell "a fine route exists a little further away" from "no fine
+   route crosses this part of the valley under this profile";
+3. where a fine route exists in (2), whether a pass-1 re-solve with a **band** blocked (every
+   coarse cell within the proven-empty corridor of the rejected pieces, i.e. the widest corridor
+   that ended `corridor_exhausted` or was ruled out by the flood) moves the route there, and the
+   refined result: rejected stretches, cost, time;
+4. the same for the cascade attempt: re-run the cascade with that band blocked (its own
+   `time_limit_s`), then refine.
+
+Write an "E6 results" section with a table per rejected stretch, and commit.
+
+### E6 go / no-go (each independent)
+
+- **E6b, block the proven-empty band in the coarse re-solves.** Build if, in (3), it removes at
+  least one rejected stretch from 15km's or 30km's reported route (or the attempt that would then
+  win), with no other stretch newly rejected and the extra time within the refinement budget.
+  Only cells inside a corridor the fine search or flood *proved* empty are blocked; a corridor
+  that only timed out keeps today's line block. The re-solve records `blocked_band_m`.
+- **E6c, re-solve the cascade route too.** Build if (4) removes a rejected stretch from 15km's
+  reported route that E6b alone does not, within one extra `time_limit_s`. The budget rule in
+  `AGENTS.md` ("up to … per profile") is updated with it.
+- **No fine route in the area (report only).** Where (2) shows no fine route crosses the area
+  under the profile even far out, nothing in E6 changes it. Report it with what the user could
+  do (a harder profile, different endpoints, or accepting `valid_coarse_only`); whether to
+  escalate the profile on fine-data blockage is the user's decision.
+
+If neither passes, stop after the E6 results commit and report.
+
+### E6 acceptance (only if something was built)
+
+As E5's acceptance, against E5's results. Targets: fewer rejected stretches and fine-check
+violations on 15km and 30km; no exact piece costlier; no case newly failing the fine check.
+Wall time: at most ~10% above on cases where no stretch changes; where a rejected stretch is
+removed, report the extra time, and stop if any case exceeds ~25%. Then `/code-review high` over
+the E5 and E6 commits, applying confirmed correctness fixes.
+
+### Part C after E6
+
+Re-scope Part C (GPU) from E5's and E6's numbers: which cases build tables, the build share of
+fine-search time with and without E5, and whether the CPU builder is still the limit. Write the
+recommendation into the "E6 results" section; don't start Part C.
 
 ---
 
