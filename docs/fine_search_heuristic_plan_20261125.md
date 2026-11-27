@@ -751,6 +751,57 @@ re-runs (15km, hillside) and E4 acceptance (others).
 
 Write an "E5 results" section and commit.
 
+### E5 results (2026-11-27)
+
+Built (commit d490291): `kernels.steep_words(e_len)` words of steep bits per entry (`t_bits[entry, j // 64]`), entry size
+`search.edge_entry_bytes(words)` = 9 + 8 × words bytes for the pool's slots, cap and charge, the 64-sub-step gate removed,
+`edge_tables.steep_words` in the record. Tests: two `_table_cases` past one word (`wide_turns_2m`: 5 m radius on 2 m, 99
+sub-steps, 2 words; `wide_turns_1m`: 5 m on 1 m, 198, 4 words; the steep rule binds on both), each through the
+tables-vs-direct parity test (tiles 64 and 8), the serial-vs-parallel bit-for-bit test (every word holds set bits) and
+the one-and-many-threads test, plus a sizing test. Suite 231 passed, 1 skipped. Results in
+`.trail-planner/benchmarks/e5-20261127/` (throughput check 1.27–1.31 M calls/s before every run).
+
+**Throughput** (`measure_throughput.py`, evidence window, `--profile reasonably_fit --resolution 2.09`, so 5 m radius:
+176 edges, 95 samples at most, 2 words, 17.19 MB per tile; `e5/final/`):
+
+| Backend | Build s/tile | 20 s: direct → tables, exp/s | 60 s: direct → tables, exp/s |
+|---|---|---|---|
+| parallel (15 threads, `workers = auto`) | 0.083 | 54 786 → 200 079 (**3.65×**) | 55 912 → 209 159 (**3.74×**) |
+| serial | 0.776 | 55 100 → 110 349 (2.00×) | 55 577 → 112 258 (2.02×) |
+
+A first version that wrote the bits word by word into the table (`first/`) gave the same search rates but built one-word
+tiles 2.5% slower than before; the committed builder keeps a local word and stores it once (one store with one word, as
+before). On the one-word library (`advanced`, 3 m) the A/B against the pre-E5 code (`onebit/`) is within noise:
+build 0.0683–0.069 → 0.0682–0.0684 s/tile, table search 152 949–154 496 → 150 900–152 064 exp/s.
+
+**Decision: keep** (3.74× ≥ 1.3× at 60 s, 3.65× at 20 s).
+
+**Acceptance** (600 s, warm, `workers = auto`, `memory_limit_mb = 12000`; `acceptance/comparison.json`/`.txt`; against
+E4's review re-runs for 15km and hillside and E4 acceptance for the others). "Build share" is the edge-table build time
+over the search time of the refinement searches (logged per search; the baseline runs did not log it):
+
+| Case | Wall s | Refinement s | Peak RSS GB | Best route | Fine check (violations) | Time-limited / kept-breaks pieces | Build share |
+|---|---|---|---|---|---|---|---|
+| 5km-slocan-valley | 175 → 185 (**+5.9%**) | 103 → 114 | 4.2 → 4.1 | identical (both) | passed | 0 / 0 | 315 / 447 s (0.70) |
+| 15km-slocan-valley | 974 → **839 (−13.9%)** | 603 → 464 | 11.3 → 10.6 | identical | failed (14) | 7 / 10 → 7 / 10 | 406 / 747 s (0.54) |
+| 30km-north-west | 1 233 → 1 231 (−0.2%) | 972 → 968 | 4.3 → 4.3 | identical (all four) | failed (5; 2, 5, 5) | 1 / 1 | 97 / 964 s (0.10) |
+| hillside-polygon | 212 → 209 (−1.4%) | 170 → 170 | 3.9 → 4.3 | identical | passed | 2 / 3 | 296 / 558 s (0.53) |
+| 7km-lidar-edge | 26 → 26 (−1.2%) | – | 1.7 → 1.7 | identical (all three) | not checked | – | – |
+| steep_lidar_climb | 102 → 101 (−0.5%) | 44 → 44 | 2.2 → 2.2 | identical | passed | 0 / 0 | 78 / 129 s (0.60) |
+
+- **Exact pieces unchanged:** 67 pieces refined by exact searches in both runs (5km 11, 15km 23, 30km 1, hillside 22,
+  steep 10), 0 costlier and 0 cheaper. Every refinement search of 5km, 15km and 30km now uses tables (two words on the
+  `reasonably_fit` grids).
+- **15km's refinement is 139 s faster**, but the same 7 pieces time out and the reported route is the same: E4a showed
+  they have no route in their corridor, so a faster search only reaches the same end sooner where the budget allows.
+- **No time-limited piece finishes.** One piece changed: 30km's third route, 2 225–2 317 m, `time_limit` after 2 s →
+  `corridor_exhausted` after 33 s (a different live budget; still kept coarse, route identical).
+- **5km +5.9%.** Its 24 short refinement searches (127 to 400 k expansions, 4–35 s) now build two-word tiles, on about
+  one thread each while 12 lanes run: a 127-expansion search took 10.6 s, 10.2 s of it building. Measuring directly they
+  took 2–9 s. Within the 10% rule. A gate that builds tables only once a search has run for a while would recover it (not
+  built; see Part C below).
+- Stop conditions: none (largest wall increase +5.9%, peak RSS ≤ 10.6 GB, no case newly failing the fine check).
+
 ---
 
 ## E6. Routes around stretches with no fine route
