@@ -794,8 +794,10 @@ over the search time of the refinement searches (logged per search; the baseline
   `reasonably_fit` grids).
 - **15km's refinement is 139 s faster**, but the same 7 pieces time out and the reported route is the same: E4a showed
   they have no route in their corridor, so a faster search only reaches the same end sooner where the budget allows.
-- **No time-limited piece finishes.** One piece changed: 30km's third route, 2 225–2 317 m, `time_limit` after 2 s →
-  `corridor_exhausted` after 33 s (a different live budget; still kept coarse, route identical).
+- **No time-limited piece finishes.** Two pieces search further: 30km's best route, 597–817 m, now exhausts its ×1
+  corridor within the budget (E4a needed 150 s against 109 s) and times out in ×2 (status unchanged, `corridor_multiplier`
+  1 → 2); 30km's third route, 2 225–2 317 m, `time_limit` after 2 s → `corridor_exhausted` after 33 s. Both stay kept
+  coarse; the routes are identical.
 - **5km +5.9%.** Its 24 short refinement searches (127 to 400 k expansions, 4–35 s) now build two-word tiles, on about
   one thread each while 12 lanes run: a 127-expansion search took 10.6 s, 10.2 s of it building. Measuring directly they
   took 2–9 s. Within the 10% rule. A gate that builds tables only once a search has run for a while would recover it (not
@@ -857,6 +859,111 @@ Write an "E6 results" section with a table per rejected stretch, and commit.
   escalate the profile on fine-data blockage is the user's decision.
 
 If neither passes, stop after the E6 results commit and report.
+
+### E6 results (2026-11-27)
+
+`benchmarks/reroute_check.py` on E5's code (`.trail-planner/benchmarks/e6-20261127/`, throughput 1.28–1.29 M calls/s
+before each run). It works from the E4 captures, whose coarse costs and cascade records match the E5 acceptance runs
+exactly, so the coarse phase and the cascade did not run again. It replays the best route's refinement at the saved
+settings (`workers = auto`); the replay reproduces E5 acceptance's attempt costs and rejected counts on all three cases.
+Then:
+- probes around each run of rejected pieces (`e6a/`, 15km 44 min, 30km 15 min, hillside 11 min): the flood and a
+  weight-10 search with the steep rule, 120 s each, widest corridor first;
+- the band re-solves and the banded cascade in three modes (`e6a/bands/`; 15km 36 min). The modes are `proven` (E6b's
+  rule), `proven_x1` (×1 bands on proven pieces only, so still only proven cells) and `x1_all` (an upper bound: ×1 for
+  every rejected piece).
+
+Peak RSS ≤ 4.6 GB.
+
+**Why today's re-solves do not avoid them.**
+- **15km, coarse attempt.** Blocking the coarse cells under the 6 rejected pieces leaves pass 1 no route: the re-solve
+  ends `corridor_exhausted` after 7.7 s (464 s of refinement left), so there is never an attempt 1. It is not the band's
+  width: the route's screen band (103.6 km²) reaches 146–452 m on either side of the blocked line. On the 23 m lattice
+  under the steep rule, those climbs (0.5–1.0 km and 16.6–20.4 km) have no other line once the coarse one is closed.
+- **15km, cascade attempt (reported).** Never re-solved (by design today).
+- **30km.** The re-solve (line block, 8 cells) moves the route 41 m (median; 39–46 m). Its LiDAR stretch, 0–1 260 m, then
+  has no transition point within 0.5 m / 2%, so it is never checked (`no_transition`) and loses to attempt 0 on
+  `refine_score` (0 rejected but 1 unmeasured, against 1 rejected).
+- **Hillside (control).** The re-solve moves the route 50 m and every piece of attempt 1 refines (0 rejected, as in the
+  saved runs).
+
+**Per rejected stretch.** "Probe" is between transitions 0, 1 and 2 km further out, in ×2/×4/×8 corridors (±1/2/4 km):
+- "route": the steep-rule search found one;
+- "none": the flood or an exhausted search proved there is none;
+- "unknown": 120 s without a verdict;
+- "no transition": no vertex inside the LiDAR within 500 m of the target agrees with the seam tolerances.
+
+| Case: attempt | Rejected region (m) | Pieces (status, proven ×) | Probe +0 | Probe +1 km | Probe +2 km | E6b band re-solve | E6c banded cascade |
+|---|---|---|---|---|---|---|---|
+| 15km: cascade (reported) | 18 210–18 711 | time_limit (–) | unknown | no transition (stretch starts 17 715) | no transition | – | no route in 600 s (all modes) |
+| 15km: cascade (reported) | 19 197–20 175 | exhausted (×2), time_limit (–) | **none** (×8, even without the steep rule) | unknown (18 184–21 193) | no transition | – | (same run) |
+| 15km: cascade (reported) | 21 146–21 638 | time_limit (–) | unknown | **route** in ×2 (20 142–22 643) | route in ×2 (19 133–23 661) | – | (same run) |
+| 15km: coarse 0 | 496–979 | time_limit (–) | unknown | unknown (0–2 224) | no transition | no route, 0–7 s (all modes) | – |
+| 15km: coarse 0 | 16 570–19 054 | 4 pieces: time_limit (–, ×1, ×1), exhausted (×2) | **none** in ×4, unknown in ×8 | no transition | no transition | (same run) | – |
+| 15km: coarse 0 | 19 644–20 397 | exhausted (×2) | **none** (×8) | **route** in ×2 (18 356–21 501) | none (17 317–22 403 includes 17 669–18 356) | (same run) | – |
+| 30km: coarse 0 (reported) | 597–817 | time_limit (×1) | unknown | unknown (0–1 957) | no transition (stretch ends 1 260) | no route, 0.5 s (all modes) | – (cascade skipped) |
+| hillside: cascade | 3 782–4 276 | exhausted (×2) | none (×8) | route in ×2 (2 776–4 644) | route in ×2 | – | infeasible at once (all modes) |
+| hillside: coarse 0 | 1 945–2 912 | 2 × time_limit (–) | unknown | route in ×2 (909–3 943) | route in ×2 | proven modes = today (nothing proven): fixed; `x1_all`: no route | – |
+
+- **Banded re-solves.** E6b's band blocks a piece's ±500 m or ±1 km. A line block alone already disconnects 15km's pass 1,
+  so every mode ends `corridor_exhausted` there (0–7 s). On 30km the screen band is only 23–49 m to either side at the
+  piece, so the ±500 m band closes it (0.5 s). On hillside, `x1_all`'s ±500 m bands close the 4 km² polygon.
+- **Banded cascade.** On 15km it blocks 38 k–118 k intermediate cells. The coarse line no longer holds, so the ladder
+  starts at weight 10 and finds no route in 376–447 M expansions (590 s, `time_limit`). On hillside the relaxed fields
+  no longer join the endpoints.
+- **Fine routes further out.** Where a route exists, it lies between transitions about 1 km further along the same
+  route, inside the ×2 corridor: 15km 21 146–21 638 and 19 644–20 397, and both hillside regions. The weight-10 search
+  finds it in 2–6 s (15–123 k expansions). In the narrower span it is unknown or none. So these pieces fail because of
+  where they start and end (their transition vertices, fixed headings and steep states), not because the valley has no
+  line. Elsewhere either no fine route exists near the line (15km 19 197–20 175 and 16 570–19 054: none even without the
+  steep rule), or no transition exists further out because the LiDAR stretch ends (15km 18 210–18 711; 30km beyond
+  1 260 m).
+
+**Decisions** (rules as written):
+- **E6b: no-go.** In (3) no band re-solve removes a rejected stretch from 15km's or 30km's reported route, or from the
+  attempt that would win: every re-solve ends without a route.
+- **E6c: no-go.** In (4) the banded cascade finds no route on 15km within its `time_limit_s`.
+- **No fine route in the area (report only).** 15km's reported stretch keeps 19 197–20 175 m, which has no lattice
+  route even without the steep rule within ±4 km between its transitions, and 18 210–18 711 m, which has no transition
+  further out. The third region has a route 1 km out, but with only that one fixed the stretch would still be rejected.
+  30km's 597–817 m: ×1 is proven empty (E5), and further
+  out is unknown, or ends at the LiDAR edge. What the user could do there:
+  - a harder profile (escalation on fine-data blockage is the user's decision; not built);
+  - different endpoints;
+  - accepting `valid_coarse_only`.
+- **Not in E6 (finding).** Routes exist 1 km out for 4 of the 9 probed regions (2 of the 7 on 15km and 30km, both on
+  hillside). What would use them is a **longer piece**: when a piece is rejected and its neighbours refined, search it again merged with them, between
+  transitions ~1 km further out, in place of the failed piece. It needs no pass-1 re-solve and no profile change. It is
+  not E6b or E6c, so it is not built.
+  - Measured: route existence only, by a weight-10 search. Its cost, the exact search's time and composite validation are
+    not measured.
+  - Needed before building it: an E7a measurement (exact search with the merged span's budget, `describe_route`
+    acceptance, violations before and after).
+
+**Part C after E6 (recommendation).**
+- **Which cases build tables.** With E5, every fine search builds tables, including 15km's and 30km's
+  `reasonably_fit` pieces (two words). Before E5 those two cases built none.
+- **Build share of the refinement searches' time** (E5 acceptance):
+
+  | Case | Build share | Before E5 (E4a, `workers = 1`) |
+  |---|---|---|
+  | 5km | 0.70 | |
+  | 15km | 0.54 | 0 |
+  | 30km | 0.10 | 0 |
+  | hillside | 0.53 | 0.61 |
+  | steep | 0.60 | |
+
+- **Is the CPU builder still the limit?** For parallel refinement lanes, yes. Each lane builds on about one thread
+  (0.78 s per two-word tile), and short pieces spend most of their time building. 5km's +5.9% is this: a 127-expansion
+  search spent 10.2 of 10.6 s building. For one search on 15 threads, no: builds are 0.083 s per tile, and the A* lookup
+  loop (about 200 k exp/s) is the cap.
+- **What Part C can and cannot do.** A GPU builder would mainly speed up refinement. The bound is the build share times
+  the refinement's share of wall time: about 0.54 × 464 / 839 ≈ 30% on 15km, and ≤ 8% on 30km. It would not change any
+  reported route: none of the remaining rejected pieces fails for lack of search speed (E4a, E6a).
+- **Recommendation.** Keep Part C a run-time item and make its first step a CPU one: build tables only once a search has
+  measured directly for a short time or number of expansions. That recovers the small-search overhead (5km), with no
+  hardware dependency. Do the GPU builder only if wall time on long refinements still matters after that, scoped to the
+  refinement lanes. For route quality, the next step is the longer-piece measurement (E7a) above, not Part C.
 
 ### E6 acceptance (only if something was built)
 
