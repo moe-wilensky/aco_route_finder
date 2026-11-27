@@ -672,6 +672,30 @@ throughput 1.27–1.31 M calls/s before each run (`.trail-planner/benchmarks/e4-
     drops the steep rule can refine them. That leaves a re-solve that avoids them, or the steep-aware check above,
     which would end them early.
 
+**Review fixes (`/code-review high`, 7 findings, all applied).**
+- The flood's heap grows from `search.REACH_HEAP`, and its arrays stay within a quarter of the memory limit or
+  the pool's share; otherwise it gives no verdict.
+- The check gets at most `planner.REFINE_REACH_SHARE` (0.5) of the piece's time left.
+- A box of 2^31 or more states gives no verdict instead of raising.
+- start = goal counts as reached.
+- Three bookkeeping fixes in `heuristic_check.py --e4`.
+
+Suite 221 passed. Re-runs (`e4-20261126/review/`, throughput 1.28–1.31 M calls/s):
+- **15km replay at `workers = 1`.** Finished searches identical, same attempt costs. With the time cap, 18 356–19 054 m
+  is `time_limit` again: ×2's check would need 26.8 s of the ~23 s it may now use. So E4b's 17 s saving there is
+  gone.
+- **15km at 600 s, `workers = auto`.**
+  - 974 s (Part E 1 035 s), peak RSS 11.3 GB.
+  - Reported route identical (97 480.92, 14 violations).
+  - 7 time-limited pieces (Part E 8): 20 397–21 501 m still refines.
+  - Exact pieces: 21 compared with Part E, 0 costlier.
+  - The losing coarse-route attempt now costs 95 163.01 (Part E 94 895.40): that refined piece replaces a coarse
+    line that breaks a limit on the LiDAR.
+- **Hillside at 600 s, `workers = auto`.**
+  - 212 s (Part E 266 s), route identical.
+  - Refinement-phase peak 3.9 GB (4.3 GB before the fix; Part E 3.0 GB).
+  - Exact pieces: 22 compared, 0 costlier.
+
 ---
 
 ## Left out on purpose
