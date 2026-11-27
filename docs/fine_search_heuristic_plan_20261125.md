@@ -422,6 +422,46 @@ the band instead (the larger of the two).
    test count.
 5. `/code-review high` over the Part E commits; apply confirmed correctness fixes.
 
+### Part E acceptance results (2026-11-26)
+
+Built: EA and E2 (E1 and E3 no-go, see "E0 results"). Suite 211 passed. 600 s warm,
+`workers = auto`, `memory_limit_mb = 12000`, throughput 1.25–1.28 M calls/s before each run
+(`.trail-planner/benchmarks/acceptance-e-20261126/`, `comparison.json`/`.txt`). Against EA's
+baseline (Part D → EA → Part E):
+
+| Case | Wall s | Peak RSS GB | Best route | Status, fine check (violations) | Time-limited / kept-breaks pieces | Cascade (status, weighted, used) |
+|---|---|---|---|---|---|---|
+| 5km-slocan-valley | 175 → 187 → 180 | 4.1 → 4.1 | 8 583.46, identical | valid, passed | 0 / 0 | valid, no, yes |
+| 15km-slocan-valley | 1 371 → 1 374 → **1 035** | 11.1 → 10.9 | 96 809.19 → **97 480.92** | `valid_coarse_only`, failed (107 → **14**) | 8 / 12 → 8 / 11 | memory_limit, yes, no → **valid, no, yes** |
+| 30km-north-west | 1 244 → 1 255 → 1 254 | 4.6 → 4.3 | identical (all four) | `valid_coarse_only`, failed (5; 2, 5, 5) | 1 / 1 | skipped |
+| hillside-polygon | 772 → 789 → **266** | 6.4 → 3.0 | 36 311.15 → **30 428.52** | valid, passed | 3 / 3 → 2 / 3 | valid, no, no |
+| 7km-lidar-edge | 18 → 28 → 27 | 1.8 → 1.7 | identical (all three) | valid, not checked | – | skipped |
+| steep_lidar_climb | 1 259 → 680 → **106** | 11.9 → 2.1 | 30 342.85, identical | valid, passed | 0 / 0 | valid, no, yes |
+
+`field_s` in total (the existing `piece_field`; no lattice field was built): 98, 97, 20, 58, 0,
+21 s. Peak RSS at most 10.9 GB.
+
+- **Exact pieces unchanged.** In the refinement attempts the two runs share, every piece refined
+  without a weighted seed in both has the same own cost (64 pieces over five cases, 0 differences;
+  own cost = its composite cost minus the previous accepted piece's).
+- **15km: the cascade now finishes.** Its exact search completes (97 676.92, was `memory_limit`
+  on the weighted 121 498) and its refined route (1 rejected stretch) beats the coarse route's
+  attempt (2 rejected) by `refine_score`, at +0.7% cost but 14 fine-check violations instead of
+  107. The coarse route's attempt itself is cheaper (96 809.19 → 94 895.40): piece 979–1 559 m now
+  validates and two pieces' exact searches finish where the weighted seed was kept before.
+- **hillside: −16%.** The pass-1 re-solve around the rejected stretch (attempt 1, 0 rejected,
+  still the winner) now finds 30 428.52 instead of 36 311.15; Part D's +20% from preferring
+  0 rejected stretches is +0.5% over the cascade route (30 273.66) now.
+- **Speed.** The lattice searches on steep ground expand far fewer states: steep incumbent,
+  corridors, proof and cascade 605 → 58 s, hillside 391 → 37 s, 15km 661 → 341 s.
+- **Targets.** Wall time ≤ baseline on every case (−0.1% to −84.5%); no case newly fails the fine
+  check; no exact piece costlier. Not met: 15km and 30km keep their time-limited pieces (8 and 1)
+  and the same number of routes failing the fine check (1 and 4); 15km's violations fall
+  107 → 14.
+- **Against Part D (EA plus E2):** 5km −0.04% (alignment), 7km +1.4% (CDED resampling, accepted
+  in EA), 15km +0.7% with 14 instead of 107 violations, hillside −16%, steep and 30km identical
+  routes; wall time down on every case but 7km (18 → 27 s, in EA: its corridor phase 9 → 21 s).
+
 ---
 
 ## Left out on purpose
