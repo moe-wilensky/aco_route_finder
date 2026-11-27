@@ -1919,7 +1919,21 @@ def _table_cases():
         'tired_start': (narrow, (37, 6), (2, 6), limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30,
                                                          recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100),
                         Weights(), dict(start_state=(20, 0), goal_state=(0, 0))),
+        # A 5 m radius on 2 m and 1 m grids: 99 and 198 sub-steps, two and four words of steep bits (plan step E5);
+        # the steep rule binds on both (a 1 000 m max_steep_m makes them 12% and 21% cheaper).
+        'wide_turns_2m': (_ramp(2., 40, 20, .2), (37, 10), (2, 10), limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=30,
+                                                                         recovery_m=10, min_turn_radius_m=5, max_side_slope_pct=100),
+                          Weights(), {}),
+        'wide_turns_1m': (_ramp(1., 60, 30, .16), (57, 15), (2, 15), limits(max_grade_pct=35, sustained_grade_pct=12, max_steep_m=20,
+                                                                          recovery_m=5, min_turn_radius_m=5, max_side_slope_pct=100),
+                          Weights(), {}),
     }
+
+
+def _ramp(spacing, rows, cols, slope):
+    """A plane rising toward row 0 at slope, with 0.3 m of seeded noise, on spacing-metre cells."""
+    z = np.tile((np.arange(rows)[::-1]*spacing*slope)[:, None], (1, cols))
+    return Terrain(z+np.random.default_rng(0).uniform(0, .3, z.shape), spacing, spacing)
 
 
 def _same_search(a, b):
@@ -1969,15 +1983,11 @@ def test_edge_table_fallbacks(monkeypatch):
     # Past the pool cap the remaining tiles are measured directly, with the same outcome.
     monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
     measured = search(terrain, start, goal, c, w, use_tables=False)
-    per_tile_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[1])*search_module.EDGE_ENTRY_BYTES/1024**2
+    per_tile_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[1])*search_module.edge_entry_bytes(1)/1024**2
     monkeypatch.setattr(search_module, 'EDGE_TABLE_MAX_MB', 3.5*per_tile_mb)
     capped = search(terrain, start, goal, c, w, use_tables=True)
     assert capped.edge_tables['tiles_built'] == 3 and capped.edge_tables['tiles_direct'] > 0
     _same_search(measured, capped)
-    # Primitives with more sub-steps than the steep bits hold (a 3 m radius on a 1 m grid) never use tables.
-    fine = Terrain(np.zeros((30, 30)), 1, 1)
-    assert search_module.packed_library(1., 1., 3., True)[0]['e_len'].max()-1 > 64
-    assert 'sub-steps' in search(fine, (5, 5), (20, 20), limits(min_turn_radius_m=3), w, use_tables=True, time_limit_s=10).edge_tables['reason']
 
 
 def test_edge_tables_reproduce_the_planner(obstacle_settings, monkeypatch):
@@ -2017,11 +2027,12 @@ def numba_threads():
 
 def _build_all(builder, terrain, c, w, corridor=None, tile=8):
     """Every tile of the grid, in reverse order into shuffled slots, on zeroed tables."""
+    from aco_router import kernels
     arrays = search_module.packed_library(terrain.dx, terrain.dy, c.min_turn_radius_m, True)[0]
     rows, cols = terrain.elevation.shape
     count = -(-rows//tile)*-(-cols//tile)
     size = count*tile*tile*len(arrays['e_len'])
-    out = (np.zeros(size, np.uint8), np.zeros(size), np.zeros(size, np.uint64))
+    out = (np.zeros(size, np.uint8), np.zeros(size), np.zeros((size, kernels.steep_words(arrays['e_len'])), np.uint64))
     tiles = np.arange(count, dtype=np.int64)[::-1].copy()
     slots = np.random.default_rng(0).permutation(count).astype(np.int64)
     builder(tiles, slots, tile, *out, *search_module.measure_args(terrain, arrays, c, w, corridor))
@@ -2045,11 +2056,34 @@ def test_parallel_tile_builder_matches_serial_bit_for_bit(case, numba_threads):
         assert np.array_equal(serial[0], parallel[0])
         assert np.array_equal(serial[1].view(np.uint64), parallel[1].view(np.uint64))
         assert np.array_equal(serial[2], parallel[2])
+        if case.startswith('wide_turns'):
+            # Every word of the steep bits is in use, not just the first.
+            assert serial[2].shape[1] == {'wide_turns_2m': 2, 'wide_turns_1m': 4}[case] and (serial[2] != 0).any(axis=0).all()
+
+
+@pytest.mark.parametrize('case, words', [('wide_turns_2m', 2), ('wide_turns_1m', 4), ('obstacle', 1)])
+def test_edge_tables_hold_primitives_past_64_sub_steps(case, words, monkeypatch):
+    # Plan step E5: a library longer than one uint64 of steep bits gets more words instead of measuring directly.
+    from aco_router import kernels
+    terrain, start, goal, c, w, kwargs = _table_cases()[case]
+    arrays = search_module.packed_library(terrain.dx, terrain.dy, c.min_turn_radius_m, True)[0]
+    assert kernels.steep_words(arrays['e_len']) == words and (arrays['e_len'].max()-1 > 64) == (words > 1)
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    tabled = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, **kwargs)
+    assert tabled.edge_tables['used'] and tabled.edge_tables['steep_words'] == words and tabled.status == 'valid'
+    # The pool is sized and charged at the library's entry size: ok, cost and `words` uint64 words.
+    entry = search_module.edge_entry_bytes(words)
+    assert entry == 9+8*words
+    per_tile = 8*8*len(arrays['e_len'])*entry
+    tables = search_module._EdgeTables(terrain.elevation.shape, len(arrays['e_len']), 8, 20.5*per_tile/1024**2, words)
+    assert tables.max_slots == 20 and tables.growth() == min(8, tables.index.size)*per_tile
+    tables.build(0, search_module.measure_args(terrain, arrays, c, w))
+    assert tables.bits.shape == (len(tables.ok), words) and tables.nbytes == len(tables.ok)*entry == 8*per_tile
 
 
 def test_table_search_is_the_same_on_one_and_many_threads(numba_threads, monkeypatch):
     monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
-    for case in ('steep_hillside', 'obstacle'):
+    for case in ('steep_hillside', 'obstacle', 'wide_turns_2m', 'wide_turns_1m'):
         terrain, start, goal, c, w, kwargs = _table_cases()[case]
         measured = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=False, **kwargs)
         for threads in (1, 4):
@@ -2264,7 +2298,7 @@ def test_a_pool_growth_past_a_memory_limit_measures_tiles_directly(monkeypatch):
     terrain, start, goal, c, w, _ = _table_cases()['obstacle']
     measured = search(terrain, start, goal, c, w, use_tables=False)
     store_mb = search_module._Store().nbytes/1024**2
-    slot_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[0]['e_len'])*search_module.EDGE_ENTRY_BYTES/1024**2
+    slot_mb = 8*8*len(search_module.packed_library(10., 10., 5., True)[0]['e_len'])*search_module.edge_entry_bytes(1)/1024**2
     never = search(terrain, start, goal, c, w, use_tables=True, memory_limit_mb=store_mb+3*slot_mb, rss_limit_mb=1e9)
     assert never.edge_tables['tiles_built'] == 0 and never.edge_tables['tiles_direct'] > 0
     _same_search(measured, never)

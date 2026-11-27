@@ -22,8 +22,13 @@ FRONTIER_POINTS = 500
 EDGE_TILE = 64
 EDGE_TABLE_MAX_MB = 2048
 EDGE_TABLE_MIN_CELLS = 20_000
-# Bytes per (cell, edge): ok uint8, cost float64, steep bits uint64.
-EDGE_ENTRY_BYTES = 17
+
+
+def edge_entry_bytes(n_words):
+    """Bytes per (cell, edge): ok uint8, cost float64, n_words uint64 words of steep bits (kernels.steep_words)."""
+    return 1+8+8*n_words
+
+
 # Hash-table load (states / slots) at which the store doubles; once a doubling would not fit the memory
 # limit, the table fills to TABLE_LOAD_FULL instead (slower probing) before the search stops.
 TABLE_LOAD = .5
@@ -264,14 +269,16 @@ class _EdgeTables:
     build_threads() at that build (kernels.build_tiles), serially on one; both give the same entries bit
     for bit. threads records the most any build used.
     """
-    def __init__(self, shape, n_edges, tile, cap_mb):
+    def __init__(self, shape, n_edges, tile, cap_mb, n_words=1):
         self.tile = tile
         self.index = np.full((-(-shape[0]//tile),-(-shape[1]//tile)),kernels.TILE_MISSING,np.int32)
         self.per_slot = tile*tile*n_edges
-        self.max_slots = int(cap_mb*1024**2//(self.per_slot*EDGE_ENTRY_BYTES))
+        self.n_words = n_words
+        self.entry_bytes = edge_entry_bytes(n_words)
+        self.max_slots = int(cap_mb*1024**2//(self.per_slot*self.entry_bytes))
         self.ok = np.empty(0,np.uint8)
         self.cost = np.empty(0)
-        self.bits = np.empty(0,np.uint64)
+        self.bits = np.empty((0,n_words),np.uint64)
         self.used = self.direct = 0
         self.build_s = 0.
         self.threads = build_threads()
@@ -284,7 +291,7 @@ class _EdgeTables:
         """Bytes the next build would allocate for a larger pool (the old pool stays alive while it is copied)."""
         if self.used >= self.max_slots or self.used < len(self.ok)//self.per_slot:
             return 0
-        return self._slots()*self.per_slot*EDGE_ENTRY_BYTES
+        return self._slots()*self.per_slot*self.entry_bytes
 
     def freeze(self):
         """Keep the pool at its size: this and every later unbuilt tile is measured directly (TILE_DIRECT)."""
@@ -302,7 +309,7 @@ class _EdgeTables:
             extra = self._slots()*self.per_slot-len(self.ok)
             self.ok = np.concatenate([self.ok,np.empty(extra,np.uint8)])
             self.cost = np.concatenate([self.cost,np.empty(extra)])
-            self.bits = np.concatenate([self.bits,np.empty(extra,np.uint64)])
+            self.bits = np.concatenate([self.bits,np.empty((extra,self.n_words),np.uint64)])
         threads = build_threads()
         self.threads = max(self.threads,threads)
         builder = kernels.build_tiles if threads > 1 else kernels.build_tiles_serial
@@ -313,12 +320,12 @@ class _EdgeTables:
         self.used += 1
 
     def record(self):
-        return {"used":True,"tile":self.tile,"threads":self.threads,"tiles_built":self.used,"tiles_direct":self.direct,
+        return {"used":True,"tile":self.tile,"threads":self.threads,"steep_words":self.n_words,"tiles_built":self.used,"tiles_direct":self.direct,
                 "build_s":round(self.build_s,3),"pool_mb":round(self.nbytes/1024**2,1)}
 
     @property
     def nbytes(self):
-        return len(self.ok)*EDGE_ENTRY_BYTES
+        return len(self.ok)*self.entry_bytes
 
 
 def measure_args(terrain, arrays, limits, weights, corridor=None):
@@ -466,13 +473,11 @@ def search(terrain, start, goal, limits, weights, *,
     args = measure_args(terrain,arrays,limits,weights,corridor)
     elevation,_,_,gx,gy,_,_,mask,*_,limit_array,weight_array,lidar = args
     n_edges = len(arrays["e_len"])
-    if arrays["e_len"].max()-1 > kernels.STEEP_BITS:
-        tables, reason = None, f"primitives have more than {kernels.STEEP_BITS} sub-steps"
-    elif use_tables is False or (use_tables is None and rows*cols < EDGE_TABLE_MIN_CELLS):
+    if use_tables is False or (use_tables is None and rows*cols < EDGE_TABLE_MIN_CELLS):
         tables, reason = None, "off" if use_tables is False else f"grid under {EDGE_TABLE_MIN_CELLS} cells"
     else:
         share_mb = memory_pool.share_mb if memory_pool is not None else memory_limit_mb
-        tables, reason = _EdgeTables((rows,cols),n_edges,EDGE_TILE,min(EDGE_TABLE_MAX_MB,share_mb/4)), None
+        tables, reason = _EdgeTables((rows,cols),n_edges,EDGE_TILE,min(EDGE_TABLE_MAX_MB,share_mb/4),kernels.steep_words(arrays["e_len"])), None
     e_dist = kernels.edge_dists(arrays["px"],arrays["py"],arrays["e_start"],arrays["e_len"]) if tables else np.zeros(1)
     pending = np.full(64,-1,np.int64)
     no_index = np.zeros((1,1),np.int32)
@@ -523,7 +528,7 @@ def search(terrain, start, goal, limits, weights, *,
                                          int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None,
                                          tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
                                          tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
-                                         tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending,
+                                         tables.bits if tables else np.zeros((1,1),np.uint64),e_dist,pending,
                                          store.fkeys,store.fsr,store.fg,bool(dominance),store.front_open)
             result.expanded = int(scalars[kernels.EXPANDED])
             result.pruned = int(scalars[kernels.PRUNED])

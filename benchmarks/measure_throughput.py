@@ -14,7 +14,7 @@ kernels.build_tiles on --threads threads (default: workers = auto). `cuda` needs
 
 Usage (from the project root):
     .venv/bin/python benchmarks/measure_throughput.py [--tif PATH] [--lat LAT --lon LON]
-        [--resolution 2.09] [--radius 3] [--side-m 2400] [--cells 20000] [--profile advanced]
+        [--resolution 2.09] [--radius R (default: the profile's)] [--side-m 2400] [--cells 20000] [--profile advanced]
         [--backend serial|parallel|cuda] [--threads N] [--build-tiles 16] [--search-seconds 20] [--seed 0]
 Writes .trail-planner/benchmarks/measure-<time>.json and prints a summary.
 """
@@ -35,7 +35,7 @@ import rasterio  # noqa: E402
 from rasterio.enums import Resampling  # noqa: E402
 from rasterio.windows import from_bounds  # noqa: E402
 from pyproj import Transformer  # noqa: E402
-from aco_router.search import EDGE_TILE, build_threads, measure_args, packed_library, search, set_threads  # noqa: E402
+from aco_router.search import EDGE_TILE, build_threads, edge_entry_bytes, measure_args, packed_library, search, set_threads  # noqa: E402
 from aco_router.settings import PROFILES, Constraints, Settings, Weights  # noqa: E402
 from aco_router.terrain import Terrain  # noqa: E402
 
@@ -110,7 +110,8 @@ def time_build(terrain, arrays, constraints, weights, count):
     tiles = np.array([(r0+a)*tile_cols+c0+b for a in range(side) for b in range(side)], np.int64)
     edges = len(arrays["e_len"])
     size = len(tiles)*EDGE_TILE*EDGE_TILE*edges
-    out = (np.empty(size, np.uint8), np.empty(size), np.empty(size, np.uint64))
+    words = kernels.steep_words(arrays["e_len"])
+    out = (np.empty(size, np.uint8), np.empty(size), np.empty((size, words), np.uint64))
     args = measure_args(terrain, arrays, constraints, weights)
     threads = build_threads()
     builder = kernels.build_tiles if threads > 1 else kernels.build_tiles_serial
@@ -121,7 +122,8 @@ def time_build(terrain, arrays, constraints, weights, count):
     cells = len(tiles)*EDGE_TILE*EDGE_TILE
     return {"builder": builder.__name__, "threads": threads, "tiles": len(tiles), "cells": cells,
             "elapsed_s": round(elapsed, 3), "s_per_tile": round(elapsed/len(tiles), 4),
-            "cells_per_s": round(cells/elapsed), "calls_per_s": round(cells*edges/elapsed),
+            "cells_per_s": round(cells/elapsed), "calls_per_s": round(cells*edges/elapsed), "steep_words": words,
+            "mb_per_tile": round(EDGE_TILE*EDGE_TILE*edges*edge_entry_bytes(words)/1024**2, 2),
             "valid_pct": round(100*float(out[0].mean()), 2)}
 
 
@@ -145,7 +147,7 @@ def main():
     parser.add_argument("--lat", type=float)
     parser.add_argument("--lon", type=float)
     parser.add_argument("--resolution", type=float, default=2.09)
-    parser.add_argument("--radius", type=float, default=3., help="min_turn_radius_m of the primitive library")
+    parser.add_argument("--radius", type=float, help="min_turn_radius_m of the primitive library (default: the profile's)")
     parser.add_argument("--side-m", type=float, default=2400)
     parser.add_argument("--cells", type=int, default=20000)
     parser.add_argument("--profile", default="advanced", choices=list(PROFILES), help="limits used while measuring")
@@ -167,6 +169,8 @@ def main():
     if np.isfinite(dem).mean() < .5:
         raise SystemExit(f"{path}: under half the window has data; pass --lat/--lon inside the tile")
     terrain = Terrain(dem, args.resolution, args.resolution)
+    if args.radius is None:
+        args.radius = PROFILES[args.profile]["min_turn_radius_m"]
     constraints = Constraints(**{**PROFILES[args.profile], "min_turn_radius_m": args.radius})
     weights = Weights()
     arrays, _, n_heading, max_edges = packed_library(terrain.dx, terrain.dy, args.radius, True)
@@ -203,7 +207,8 @@ def main():
           f"{measure['valid_pct']}% valid) -> at most {measure['expansions_cap_per_s']:,} expansions/s")
     b = report["build"]
     print(f"table build [{b['builder']}, {b['threads']} thread(s), {report['environment']['threading_layer']}]: {b['tiles']} tiles in "
-          f"{b['elapsed_s']} s = {b['s_per_tile']} s/tile, {b['calls_per_s']:,} calls/s")
+          f"{b['elapsed_s']} s = {b['s_per_tile']} s/tile, {b['calls_per_s']:,} calls/s, {b['steep_words']} steep word(s), "
+          f"{b['mb_per_tile']} MB/tile")
     for name, label in (("search", "A* search, measured"), ("search_tables", "A* search, edge tables")):
         if report[name]:
             s, t = report[name], report[name]["edge_tables"]

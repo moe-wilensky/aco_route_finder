@@ -7,7 +7,9 @@ State lives in caller-owned arrays; a chunk returns control to Python for time,
 memory, cancellation and progress checks, to grow storage, and to build edge tables.
 
 Edge tables (search.py, `use_tables`) hold `_measure`'s outcome per (origin cell, edge) for tiles
-of cells: `ok`, the weighted step cost and a bit per sub-step steeper than the sustained grade.
+of cells: `ok`, the weighted step cost and a bit per sub-step steeper than the sustained grade
+(`t_bits[entry, j // STEEP_BITS]` bit `j % STEEP_BITS`: as many uint64 words as the library's longest
+primitive needs, steep_words).
 A search looks them up instead of measuring; both paths give identical costs and expansions.
 build_tiles fills them on numba.get_num_threads() threads; it needs a threading layer
 (threading_layer()), else search.py builds them with build_tiles_serial.
@@ -21,7 +23,7 @@ from numba import njit, prange
 RUNNING, IMPROVED, EXHAUSTED, PROVED, GROW, NEED_TILES = 0, 1, 2, 3, 4, 5
 # tile_index values: a tile not built yet, or one left to direct measuring (table pool full).
 TILE_MISSING, TILE_DIRECT = -1, -2
-# Sub-steps a uint64 of steep bits can hold.
+# Sub-steps a uint64 word of steep bits can hold.
 STEEP_BITS = 64
 EMPTY = -1
 # Indices into the float64 `limits` array.
@@ -32,6 +34,11 @@ W_GRADE, W_ASCENT, W_DESCENT, W_SIDE, W_CURVE, W_CROSS = range(6)
 BEST, LOWER, EXPANDED, SERIAL, COUNT, HEAP_N, BEST_KEY, FRONT_COUNT, PRUNED = range(9)
 # Steep-state dominance front (astar_chunk): entries kept per (cell, heading).
 FRONT_K = 4
+
+
+def steep_words(e_len):
+    """uint64 words of steep bits a table entry needs: one bit per sub-step of the longest primitive (at least 1)."""
+    return max(1, -(-(int(np.max(e_len)) - 1) // STEEP_BITS))
 
 
 @njit(cache=True, inline="always")
@@ -328,6 +335,7 @@ def _build_cells(k, first, last, tiles, slots, tile, t_ok, t_cost, t_bits,
     """Table entries of tiles[k]'s local cells first..last-1 (own scratch, so calls may run in parallel)."""
     rows, cols = elevation.shape
     n_edges = len(e_len)
+    n_words = t_bits.shape[1]
     tile_cols = (cols + tile - 1) // tile
     buf = int(e_len.max())
     z = np.empty(buf)
@@ -351,13 +359,21 @@ def _build_cells(k, first, last, tiles, slots, tile, t_ok, t_cost, t_bits,
                 e_start, e_len, px, py, psin, pcos, pk, limits, z, dist, wet, nr_, nc_, lidar)
             if not ok:
                 continue
+            # One word at a time (with one word, as before E5: a single store).
+            word = 0
             bits = np.uint64(0)
             for i in range(n - 1):
+                if (i >> 6) != word:
+                    t_bits[at + e, word] = bits
+                    word += 1
+                    bits = np.uint64(0)
                 if _is_steep(z[i + 1] - z[i], dist[i], limits):
-                    bits |= np.uint64(1) << np.uint64(i)
+                    bits |= np.uint64(1) << np.uint64(i & 63)
+            t_bits[at + e, word] = bits
+            for rest in range(word + 1, n_words):
+                t_bits[at + e, rest] = 0
             t_ok[at + e] = 1
             t_cost[at + e] = _step_cost(distance, ascent, descent, side_exp, grade_exp, curve, crossings, weights)
-            t_bits[at + e] = bits
 
 
 @njit(cache=True, nogil=True)
@@ -367,8 +383,8 @@ def build_tiles_serial(tiles, slots, tile, t_ok, t_cost, t_bits,
     """Fill the table slots for tiles (flat ids, row-major over tile_index) of tile x tile cells.
 
     Entry (slot * tile * tile + local row * tile + local col) * edges + e holds edge e from that
-    cell: ok 0/1, the weighted cost and the steep bits, as astar_chunk's direct path computes
-    them. Cells off the grid, edges whose target is off the grid or blocked, and edges _measure
+    cell: ok 0/1, the weighted cost and the steep bits (t_bits row: steep_words(e_len) words, sub-step j
+    in word j // 64, bit j % 64), as astar_chunk's direct path computes them. Cells off the grid, edges whose target is off the grid or blocked, and edges _measure
     rejects (corridor included) get ok = 0.
     """
     for k in range(len(tiles)):
@@ -550,10 +566,12 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 slot = cell_at + e
                 if t_ok[slot] == 0:
                     continue
-                bits = t_bits[slot]
+                bits = np.uint64(0)
                 base = e_start[e]
                 for i in range(e_len[e] - 1):
-                    steep, recovery, valid = _advance(steep, recovery, (bits >> np.uint64(i)) & np.uint64(1),
+                    if (i & 63) == 0:
+                        bits = t_bits[slot, i >> 6]
+                    steep, recovery, valid = _advance(steep, recovery, (bits >> np.uint64(i & 63)) & np.uint64(1),
                                                       e_dist[base + i], limits)
                     if not valid:
                         break
