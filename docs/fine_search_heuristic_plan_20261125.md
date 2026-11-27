@@ -629,6 +629,49 @@ Targets: fewer time-limited pieces and fewer fine-check violations on 15km and 3
 at most ~10% above Part E's on every case; no case newly failing the fine check; no exact piece
 costlier. Then `/code-review high` over the E4 commits, applying confirmed correctness fixes.
 
+### E4 acceptance results (2026-11-26)
+
+Built: E4b (E4c no-go). Suite 219 passed. 600 s, `workers = auto`, `memory_limit_mb = 12000`, warm caches,
+throughput 1.27–1.31 M calls/s before each run (`.trail-planner/benchmarks/e4-20261126/acceptance/`,
+`comparison.json`/`.txt`, scripts in `scripts/`). Against Part E acceptance:
+
+| Case | Wall s | Peak RSS GB | Best route | Status, fine check (violations) | Time-limited / kept-breaks pieces | Ruled out by the check | `reach_s` total |
+|---|---|---|---|---|---|---|---|
+| 5km-slocan-valley | 180 → 175 (−3.0%) | 4.1 → 4.2 | identical (both routes) | valid, passed | 0 / 0 | 0 | 35.5 |
+| 15km-slocan-valley | 1 035 → 997 (−3.7%) | 10.9 → 10.9 | identical | `valid_coarse_only`, failed (14) | 8 / 11 → **6 / 10** | 5 | 99.2 |
+| 30km-north-west | 1 254 → 1 233 (−1.6%) | 4.3 → 4.3 | identical (all four) | `valid_coarse_only`, failed (5; 2, 5, 5) | 1 / 1 | 0 | 0.7 |
+| hillside-polygon | 266 → **206 (−22.6%)** | 3.0 → 4.3 | identical | valid, passed | 2 / 3 | 1 | 49.4 |
+| 7km-lidar-edge | 27 → 26 (−3.1%) | 1.7 → 1.7 | identical (all three) | valid, not checked | – | – | 0 |
+| steep_lidar_climb | 106 → 102 (−3.8%) | 2.1 → 2.2 | identical | valid, passed | 0 / 0 | 0 | 27.0 |
+
+- **Every reported route is identical**, and so is every exact piece's own cost: 65 pieces were refined by exact
+  searches in both runs, 0 are costlier and 0 cheaper.
+- **15km: 8 → 6 time-limited pieces, but none of them is on the reported route.** Both changes are in the coarse
+  route's attempt, which loses to the cascade attempt as before:
+  - 18 356–19 054 m is ruled out in both corridors (36.5 s) instead of timing out at 50 s;
+  - 20 397–21 501 m now finishes, refined, after 104.6 s (Part E: `time_limit` after 104.6 s). It is later in
+    the same stretch, so its live budget gains the time saved.
+  Five pieces in all are ruled out: the 3 that today's search already ended at once, 18 356–19 054 m, and ×1 of
+  17 070–17 669 m, whose ×2 check runs out of time, so it stays `time_limit`. The violations stay at 14, because
+  the cascade route (1 rejected stretch) still wins.
+- **Hillside −22.6%.** The cascade piece 3 782–4 276 m is ruled out at once (`reach_s` 9.2 s, both corridors).
+  Part E's search took 69 s to exhaust it. Refinement phase 223 → 167 s.
+- **30km unchanged.** Its one time-limited piece is reachable without the steep rule, so the check passes it.
+- **Check time on reachable pieces.** The first check of each parallel stretch takes 2–7 s of wall time. A
+  diagnostic (`e4-20261126/reach-diag-15km.json`) shows 0.3–0.8 s of it is the thread's own CPU: the lanes start
+  together and wait on the GIL during their Python set-up. Later checks take 0.02–0.3 s. This is where 5km's and
+  steep's 35.5 s and 27.0 s come from; their walls still fell.
+- **Peak RSS.** Hillside's refinement phase peaks at 4.3 GB (Part E 3.0 GB). The flood's arrays (13 bytes per
+  (cell, heading) state of the corridor's box: ≥ 185 MB per check there, one check per lane) are not charged to the
+  search memory pool. Peak RSS stays at most 10.9 GB.
+- **Targets.**
+  - Met: wall time ≤ Part E's on every case; no case newly fails the fine check; no exact piece is costlier;
+    fewer time-limited pieces on 15km (8 → 6).
+  - Not met: 30km's time-limited pieces (1) and the fine-check violations of 15km (14) and 30km (5, 2, 5, 5). The
+    pieces behind them have no route in their corridor, as E4a showed, so neither a faster search nor a check that
+    drops the steep rule can refine them. That leaves a re-solve that avoids them, or the steep-aware check above,
+    which would end them early.
+
 ---
 
 ## Left out on purpose
