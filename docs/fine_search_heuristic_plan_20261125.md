@@ -531,6 +531,80 @@ Write an "E4 results" section here with the numbers and the decisions below, and
 
 If neither E4b nor E4c passes, stop after the E4 results commit and report.
 
+### E4 results (2026-11-26)
+
+`benchmarks/heuristic_check.py --e4`, one case at a time, throughput 1.25–1.26 M calls/s before each
+(`.trail-planner/benchmarks/e4-20261126/`: captures in `captures/`, per case `heuristic-check-e4-*.json`,
+merged `e4-summary-20261126-213443.json`). 15km 1 h 29 min (peak RSS 6.0 GB), 30km 19 min (4.4 GB),
+hillside 32 min (8.6 GB).
+
+- **Captures match Part E acceptance.** The coarse costs equal the saved proof/corridor costs, and the cascade
+  records equal the saved ones (15km 97 676.92, hillside 29 056.82, 30km skipped). At `workers = 1` the replayed
+  attempts cost what acceptance's did on hillside (30 273.66, 30 282.20, 30 428.52), 30km (106 696.52,
+  108 373.52) and the 15km cascade attempt (97 480.92); 15km's coarse attempt 94 877.20 (acceptance 94 895.40).
+- **68 pieces** (15km 36, 30km 4, hillside 28), 10 time-limited at `workers = 1`. Acceptance at
+  `workers = auto` had the same 10 plus 15km 20 397–21 501 m, which `workers = 1` refines exactly in 89 s of its
+  108 s.
+
+**Why the time-limited pieces are stuck.** "Flood" is `search.reachable` (no steep rule, no costs) in the ×1 and
+×2 corridors; "long" is today's exact search for 600 s, widening when a corridor is exhausted.
+
+| Case | Attempt: piece (m) | Budget s | Flood ×1 / ×2 | Long: ×1 / ×2 | Why |
+|---|---|---|---|---|---|
+| 15km | cascade: 18 210–18 711 | 40 | reachable / reachable | exhausted 75 s / exhausted 166 s | no route in either corridor |
+| 15km | cascade: 19 686–20 175 | 46 | reachable / reachable | exhausted 39 / 122 | no route in either |
+| 15km | cascade: 21 146–21 638 | 56 | reachable / reachable | exhausted 105 / 259 | no route in either |
+| 15km | 0: 496–979 | 30 | reachable / reachable | exhausted 293 / time_limit at 600 | no route in ×1; ×2 stuck at 600 s |
+| 15km | 0: 16 570–17 070 | 35 | reachable / reachable | exhausted 168 / time_limit | no route in ×1; ×2 stuck |
+| 15km | 0: 17 070–17 669 | 41 | **unreachable (13.5 s) / unreachable (41.9 s)** | exhausted 246 / time_limit | no lattice route in either |
+| 15km | 0: 18 356–19 054 | 55 | **unreachable (5.7 s) / unreachable (26.8 s)** | exhausted 133 / time_limit | no lattice route in either |
+| 30km | 0: 597–817 | 109 | reachable / reachable | exhausted 150 / time_limit | no route in ×1; ×2 stuck |
+| hillside | 0: 1 945–2 431 | 92 | reachable / reachable | exhausted 109 / 230 | no route in either |
+| hillside | 0: 2 431–2 912 | 90 | reachable / reachable | exhausted 73 / 221 | no route in either |
+
+- **None of the ten has a route in its corridor.** The exhausted runs had no incumbent, so they prove it
+  whatever the heuristic. Today's search spends the whole budget exhausting ×1, which takes 39–293 s
+  (1.3–9.8× the budget) even with E2. In ×2, 7 have no route either (5 by the long run, 2 more by the flood) and
+  3 are still searching at 600 s. More time does not refine any of them.
+- **The flood sees 2 of the 10.** The other 8 are reachable once the steep rule is dropped, so it is the steep
+  rule that blocks them.
+- **Flood.** 0 contradictions: no unreachable verdict where any search (today's, bounded or long) found a lattice
+  route. The bounded field is infinite at the start exactly where the ×2 flood says unreachable (0
+  disagreements). Check time: median 0.019 s (median over all pieces 0.04% of the budget; ×2 counted only after
+  an unreachable ×1), at most 1.0 s on reachable pieces, 5.7–41.9 s per corridor on the unreachable ones (55 s
+  for ×1 + ×2 on 17 070–17 669 m, more than its 41 s budget). Hillside's cascade piece 3 782–4 276 m (today
+  `corridor_exhausted` after 69 s) is unreachable in 0.8 s / 4.0 s.
+- **Bounded field (E4c).** It solves 0 of the 10. It turns 3 refined pieces into `time_limit`: 15km 19 054–19 644
+  and 20 397–21 501, and hillside attempt 1 477–968 m. There the field takes 60, 78 and 32 s of budgets of 46,
+  108 and 33 s. It made no piece costlier, and the 50 pieces where both exact searches finished have equal costs.
+  Median `field_s` is 0.15 of the budget.
+- **Budget (report only).** The long run finds a route that today's budget misses only where today's piece had
+  a seed route:
+  - 15km 979–1 559 m: today `validation_failed` (3 556.21; refined at acceptance), exact 2 632.93 in 42 s against
+    a 35 s budget;
+  - 15km 19 054–19 644 m: today the weighted seed 5 137.31, exact 3 752.94 (−27%) in 70 s against 46 s.
+
+  No time-limited piece gets a route with 600 s.
+- **Edge-table build share (Part C input).** 324 of 1 227 s of today's piece-search time overall (0.26), all of
+  it on hillside: there it is 324 of 529 s (0.61, serial builds at `workers = 1`), and 276 of 667 s in its long
+  runs. 15km and 30km (`reasonably_fit`, 5 m turn radius) never use tables: at 2.09 m and 2.875 m their wide turns
+  have 94 and 66 sub-steps, over the 64 steep bits, so every edge is measured directly.
+
+**Decisions** (rules as written):
+- **E4b: go.** 2 time-limited pieces are unreachable in their corridor (≥ 1), and the check's median is 0.04% of
+  the budget (≤ 5%). The expected gain is small: 18 356–19 054 m ends after ~33 s (5.7 + 26.8) instead of 52 s;
+  17 070–17 669 m keeps `time_limit`, because ×2's check needs 41.9 s of the 27 s left. The time saved goes to
+  later pieces.
+- **E4c: no-go.** 0 of 10 solved (< 1/3), and 3 refined pieces lost.
+- **Budget:** no change, as planned. A larger budget would not refine any time-limited piece. It would improve the
+  two seed-route pieces above, which need 42 s and 70 s against budgets of 35 s and 46 s.
+- **Part C:** a faster table builder helps only searches that use tables (hillside-type: `advanced`, 3 m radius).
+  Today the stuck pieces on 15km and 30km cannot use tables at all; their limit is exhausting a corridor that has
+  no route. A GPU builder would not help them. Tables for them would first need more than 64 sub-steps per
+  primitive.
+- **Not in E4 (finding).** What would end all ten early is a check that keeps the steep rule but drops costs: a
+  costless search over (cell, heading, steep, recovery) that prunes by the (steep, recovery) order alone.
+
 ### E4 acceptance (only if something was built)
 
 As Part E acceptance: all six cases, 600 s warm, `workers = auto`, the `memory_limit_mb = 12000`

@@ -822,3 +822,102 @@ def lattice_field(budget, max_cost, dist, heap, pos, scalars,
     scalars[LF_SIZE] = size
     scalars[LF_POPPED] = popped
     return status
+
+
+# --- Reachability: does any lattice route join two states, ignoring costs and the steep rule (search.reachable) ---
+# reach_flood scalars: heap size, states popped.
+RF_SIZE, RF_POPPED = range(2)
+
+
+@njit(cache=True, inline="always")
+def _rf_up(hk, hs, i):
+    k, s = hk[i], hs[i]
+    while i > 0:
+        up = (i - 1) // 2
+        if hk[up] <= k:
+            break
+        hk[i], hs[i] = hk[up], hs[up]
+        i = up
+    hk[i], hs[i] = k, s
+
+
+@njit(cache=True, inline="always")
+def _rf_down(hk, hs, n):
+    k, s = hk[0], hs[0]
+    i = 0
+    while True:
+        child = 2 * i + 1
+        if child >= n:
+            break
+        if child + 1 < n and hk[child + 1] < hk[child]:
+            child += 1
+        if hk[child] >= k:
+            break
+        hk[i], hs[i] = hk[child], hs[child]
+        i = child
+    hk[i], hs[i] = k, s
+
+
+@njit(cache=True, nogil=True)
+def reach_flood(budget, seen, hk, hs, scalars, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk, limits, lidar, n_heading,
+                goal_r, goal_c, goal_h):
+    """Pop up to `budget` states of a forward flood over (cell, heading) states (index cell * n_heading + heading)
+    on the search's primitive library, nearest the goal first (hk: squared distance in metres). An edge is
+    followed when astar_chunk would measure it as ok (target on the grid and open, _measure: limits, turn
+    radius, corridor); costs and the steep-run rule are left out. seen marks every state pushed (the caller
+    seeds the start states). Returns IMPROVED when a state at the goal cell (in goal_h, any heading when
+    goal_h < 0) is reached, EXHAUSTED when no state is left (no lattice route joins them, even without the
+    steep rule), else RUNNING."""
+    rows, cols = elevation.shape
+    buf = int(e_len.max())
+    z = np.empty(buf)
+    step_d = np.empty(buf)
+    wet = np.zeros(buf, np.bool_)
+    nr_ = np.empty(buf, np.int64)
+    nc_ = np.empty(buf, np.int64)
+    size = int(scalars[RF_SIZE])
+    popped = int(scalars[RF_POPPED])
+    status = RUNNING
+    done = 0
+    while done < budget:
+        if size == 0:
+            status = EXHAUSTED
+            break
+        u = hs[0]
+        size -= 1
+        if size:
+            hk[0], hs[0] = hk[size], hs[size]
+            _rf_down(hk, hs, size)
+        popped += 1
+        done += 1
+        cell = u // n_heading
+        h = u % n_heading
+        r, c = cell // cols, cell % cols
+        found = False
+        for e in range(h_start[h], h_start[h] + h_count[h]):
+            nr, nc = r + e_dr[e], c + e_dc[e]
+            if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
+                continue
+            v = (nr * cols + nc) * n_heading + e_nh[e]
+            if seen[v]:
+                continue
+            ok, distance, ascent, descent, side_exp, grade_exp, curve, crossings, m = _measure(
+                r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use_corridor,
+                e_start, e_len, px, py, psin, pcos, pk, limits, z, step_d, wet, nr_, nc_, lidar)
+            if not ok:
+                continue
+            seen[v] = 1
+            if nr == goal_r and nc == goal_c and (goal_h < 0 or e_nh[e] == goal_h):
+                found = True
+                break
+            ddy, ddx = (nr - goal_r) * dy, (nc - goal_c) * dx
+            hk[size], hs[size] = ddy * ddy + ddx * ddx, v
+            size += 1
+            _rf_up(hk, hs, size - 1)
+        if found:
+            status = IMPROVED
+            break
+    scalars[RF_SIZE] = size
+    scalars[RF_POPPED] = popped
+    return status

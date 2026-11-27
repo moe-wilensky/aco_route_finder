@@ -35,6 +35,7 @@ Usage (from the project root):
 Writes <output>/heuristic-check-<time>.json and prints one line per piece and the go/no-go numbers.
 """
 import argparse
+import copy
 from dataclasses import replace
 import inspect
 import json
@@ -50,6 +51,7 @@ import numpy as np
 
 os.environ.setdefault("TRAIL_PLANNER_OFFLINE", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aco_router import planner, screen  # noqa: E402
 from aco_router import search as search_module  # noqa: E402
 from aco_router.terrain import lower_bound  # noqa: E402
@@ -372,6 +374,334 @@ def summary(cases, cascade):
     return out
 
 
+# --- E4a: the pieces that still time out (after E2) -------------------------------------------------
+
+E4_RESULTS = ".trail-planner/benchmarks/acceptance-e-20261126/rss"
+E4_CAPTURES = ".trail-planner/benchmarks/e4-20261126/captures"
+
+
+def e4_capture(name, results, captures, memory_mb):
+    """The case's capture (refine_failures.capture with the cascade): the coarse phase and the cascade run once, as in
+    the saved run (its settings, workers included); both are checked against the saved result."""
+    from refine_failures import capture
+    from blockage_check import saved_settings
+    saved = json.loads((Path(results)/f"{name}-auto-result.json").read_text())
+    path = Path(captures)/f"{name}.pkl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    capture_s = None
+    if not path.exists():
+        settings = replace(saved_settings(saved["settings"]), memory_limit_mb=memory_mb)
+        capture_s = capture(settings, path, cascade=True)
+    captured = pickle.loads(path.read_bytes())
+    best = saved["routes"][0]
+    corridor = next((c["cost"] for c in saved["screen"]["corridor_results"] if c["corridor_id"] == best["corridor_id"]), None)
+    proof = (saved["screen"].get("proof") or {}).get("cost")
+    cost = captured["found"].metrics["objective_cost"]
+    record, mid = captured.get("cascade") or ({}, None)
+    want = saved["search"].get("cascade") or {}
+    check = {"capture_s": capture_s, "cascade_s": captured.get("cascade_s"), "coarse_cost": cost, "saved_corridor_cost": corridor, "saved_proof": proof,
+             "coarse_matches_saved": any(c is not None and abs(c-cost) <= 1e-6*cost for c in (corridor, proof)),
+             "cascade": {k: record.get(k) for k in ("status", "cost", "weighted", "coarse_line", "resolution_m", "band_km2", "runtime_s")},
+             "saved_cascade": {k: want.get(k) for k in ("status", "cost", "weighted", "coarse_line", "used")},
+             "cascade_matches_saved": record.get("status") == want.get("status") and (
+                 record.get("cost") == want.get("cost") or (record.get("cost") and want.get("cost") and abs(record["cost"]-want["cost"]) <= 1e-6*want["cost"])),
+             "cascade_route": mid is not None}
+    return captured, saved, check
+
+
+def saved_piece_outcomes(saved):
+    """(attempt, from_m) -> the saved run's piece record (every refinement attempt of the best route)."""
+    out = {}
+    for attempt in (saved.get("search") or {}).get("refinement") or []:
+        for stretch in attempt["stretches"]:
+            for p in stretch.get("pieces") or []:
+                out[(str(attempt["attempt"]), round(p["from_m"], 1))] = p
+    return out
+
+
+class E4Recorder:
+    """Wraps planner.search, _search_piece, piece_field, refine_route and cascade_route (which returns the captured
+    cascade) for the E4a replay. Each piece runs as refine_route runs it ("today"); then, on the hidden clock, the
+    reachability flood in each corridor (search.reachable) and the piece again with the bounded lattice field
+    ("bounded": max of today's field and lattice_field bounded at `slack` × its start value, built in the piece's
+    time as E4c would)."""
+
+    def __init__(self, slack, cascade):
+        self.slack, self.cascade = slack, cascade
+        self.real = {name: getattr(planner, name) for name in ("search", "_search_piece", "piece_field", "refine_route", "cascade_route")}
+        self.signature = inspect.signature(self.real["_search_piece"])
+        self.pieces, self.log, self.mode, self.stash, self.attempt, self.count = [], None, "today", {}, None, -1
+        self.lattice_routes = []
+
+    def __enter__(self):
+        planner.search, planner._search_piece, planner.piece_field = self.search, self.search_piece, self.piece_field
+        planner.refine_route, planner.cascade_route = self.refine_route, self.cascade_route
+        return self
+
+    def __exit__(self, *exc):
+        for name, real in self.real.items():
+            setattr(planner, name, real)
+
+    def cascade_route(self, *args, **kwargs):
+        record, mid = self.cascade
+        return copy.deepcopy(record), mid
+
+    def refine_route(self, coarse, *args, **kwargs):
+        if coarse.get("refined"):
+            self.attempt = "cascade"
+        else:
+            self.count += 1
+            self.attempt = str(self.count)
+        return self.real["refine_route"](coarse, *args, **kwargs)
+
+    def search(self, terrain, start, goal, limits, weights, **kw):
+        found = self.real["search"](terrain, start, goal, limits, weights, **kw)
+        if self.log is not None:
+            weight = kw.get("heuristic_weight", 1.)
+            inc = kw.get("incumbent")
+            # A route the lattice found (not the coarse line re-measured on the fine data, which is no lattice route).
+            lattice = found.metrics is not None and (found.segments is not inc or any(r is inc for r in self.lattice_routes))
+            if lattice:
+                self.lattice_routes.append(found.segments)
+            tables = found.edge_tables or {}
+            rec = {"kind": "seed" if weight > 1 else "exact", "multiplier_index": sum(1 for s in self.log if s["kind"] == "exact"),
+                   "status": found.status, "expanded": found.expanded, "pruned": found.pruned, "runtime_s": found.runtime_s,
+                   "build_s": tables.get("build_s", 0.), "tables": bool(tables.get("used")), "tiles_built": tables.get("tiles_built", 0),
+                   "time_limit_s": kw.get("time_limit_s"), "found": found.metrics is not None, "lattice": lattice, "incumbent": inc is not None,
+                   "cost": found.metrics["objective_cost"] if found.metrics else None, "peak_memory_mb": found.peak_memory_mb,
+                   "corridor_cells": int(kw["corridor"].sum()) if kw.get("corridor") is not None else None}
+            self.log.append(rec)
+            if self.mode == "today" and rec["kind"] == "exact" and "_exact_args" not in self.current:
+                self.current["_exact_args"] = (terrain, start, goal, limits, weights, dict(kw))
+        return found
+
+    def piece_field(self, terrain, stretch, goal, width, limits, weights):
+        own = self.real["piece_field"](terrain, stretch, goal, width, limits, weights)
+        if self.mode == "today":
+            self.stash.update(restricted=terrain, stretch=stretch, width=width)
+            return own
+        corridor = planner.corridor_mask(stretch.tolist(), terrain.elevation.shape, terrain.dx, terrain.dy, width)
+        lf = search_module.lattice_field(terrain, goal, limits, weights, corridor=corridor, goal_heading=self.stash["goal_heading"],
+                                         start=self.stash["start"], start_heading=self.stash["start_heading"], slack=self.slack)
+        self.stash["field"] = lf
+        return np.maximum(own, lf.cell)
+
+    def search_piece(self, *args, **kwargs):
+        a = self.signature.bind(*args, **kwargs).arguments
+        u, v, along, last = a["u"], a["v"], a["along"], a["last"]
+        fine, offset, settings = a["fine_terrain"], a["offset"], a["settings"]
+        start, goal = fine.cell(a["points"][u]+offset), fine.cell(a["points"][v]+offset)
+        h_start = None if u == 0 else search_module.heading_index(a["headings"][u], fine.dx, fine.dy, settings.construction)
+        h_goal = None if v == last else search_module.heading_index(a["headings"][v], fine.dx, fine.dy, settings.construction)
+        piece = {"attempt": self.attempt, "from_m": float(along[u]), "to_m": float(along[v]), "length_m": float(along[v]-along[u]),
+                 "fine_m": a["fine_res"], "budget_s": float(a["budget"]), "start_heading": h_start, "goal_heading": h_goal,
+                 "today": {"searches": []}, "bounded": {"searches": []}}
+        self.current, self.stash = piece, {"goal_heading": h_goal, "start": start, "start_heading": h_start}
+        self.mode, self.log = "today", piece["today"]["searches"]
+        outcome = self.real["_search_piece"](*args, **kwargs)
+        piece["today"].update({k: outcome.get(k) for k in ("status", "field_s", "reason", "coarse_line_on_fine_data", "weighted", "corridor_multiplier")})
+        today = dict(self.stash)
+        self.log = None
+
+        def measure():
+            restricted = today.get("restricted")
+            if restricted is None:
+                return  # returned before searching (a transition cell without fine data)
+            # The reachability flood in each corridor the piece may search (today's first, then the wider ones).
+            piece["reach"] = []
+            for multiplier in planner.REFINE_CORRIDOR_MULTIPLIERS:
+                corridor = planner.corridor_mask(today["stretch"].tolist(), restricted.elevation.shape, restricted.dx, restricted.dy,
+                                                 settings.corridor_width_m*multiplier)
+                r = search_module.reachable(restricted, start, goal, a["limits"], a["weights"], construction=settings.construction,
+                                            corridor=corridor, start_heading=h_start, goal_heading=h_goal)
+                piece["reach"].append({"multiplier": multiplier, "reachable": r.reachable, "status": r.status, "popped": r.popped,
+                                       "reach_s": r.runtime_s, "corridor_cells": int(corridor.sum())})
+            # Today's budget again with the bounded lattice field (its time counted in the piece's budget).
+            self.mode, self.log = "bounded", piece["bounded"]["searches"]
+            replayed = self.real["_search_piece"](*args, **kwargs)
+            piece["bounded"].update({k: replayed.get(k) for k in ("status", "field_s", "reason", "weighted", "corridor_multiplier")})
+            lf = self.stash.get("field")
+            if lf is not None:
+                # The start state's value (its fixed heading, else the cheapest), as the flood starts there.
+                r, c = start[0]-lf.origin[0], start[1]-lf.origin[1]
+                inside = 0 <= r < lf.state.shape[0] and 0 <= c < lf.state.shape[1]
+                value = float(lf.cell[start]) if h_start is None else float(lf.state[r, c, h_start]) if inside else math.inf
+                piece["bounded"]["lattice_field"] = {"status": lf.status, "runtime_s": lf.runtime_s, "popped": lf.popped, "bound": lf.bound,
+                                                     "start_value": value, "inf_at_start": not math.isfinite(value)}
+            piece["_long"] = (today["stretch"], settings.corridor_width_m)
+        hidden(measure)
+        self.mode, self.log = "today", None
+        for side in ("today", "bounded"):
+            searches = piece[side]["searches"]
+            piece[side]["exact_finished"] = any(s["kind"] == "exact" and s["status"] == "valid" for s in searches)
+            piece[side]["cost"] = min((s["cost"] for s in searches if s["found"]), default=None)
+            for key in ("expanded", "pruned", "runtime_s", "build_s"):
+                piece[side][key] = sum(s[key] for s in searches)
+        t = piece["today"]
+        t["build_share"] = t["build_s"]/t["runtime_s"] if t["runtime_s"] else None
+        self.pieces.append(piece)
+        return outcome
+
+
+def e4_long(piece, seconds, memory_mb):
+    """Today's exact search (its heuristic and incumbent) for up to `seconds`, widening the corridor as _search_piece
+    does when one is exhausted; when it found its first route (candidate) and whether that is a lattice route."""
+    exact = piece.pop("_exact_args", None)
+    stretch, width = piece.pop("_long", (None, None))
+    t = piece["today"]
+    if t["status"] == "refined" and t["exact_finished"] and not t.get("weighted"):
+        piece["long"] = {"skipped": "today's exact search finished"}
+        return
+    if exact is None or stretch is None:
+        piece["long"] = {"skipped": "today ran no exact search"}
+        return
+    terrain, start, goal, limits, weights, kw = exact
+    inc = kw.get("incumbent")
+    base = kw | {"progress": quiet, "live": None, "cancelled": lambda: False, "time_up": None, "memory_limit_mb": memory_mb}
+    used, runs = 0., []
+    for multiplier in planner.REFINE_CORRIDOR_MULTIPLIERS:
+        corridor = planner.corridor_mask(stretch.tolist(), terrain.elevation.shape, terrain.dx, terrain.dy, width*multiplier)
+        began, first = REAL_MONOTONIC(), []
+        found = search_module.search(terrain, start, goal, limits, weights,
+                                     **(base | {"corridor": corridor, "time_limit_s": max(0., seconds-used),
+                                                "candidate": lambda s, m: first.append(REAL_MONOTONIC()-began)}))
+        runs.append({"multiplier": multiplier, "status": found.status, "expanded": found.expanded, "pruned": found.pruned, "runtime_s": found.runtime_s,
+                     "build_s": (found.edge_tables or {}).get("build_s", 0.), "found": found.metrics is not None,
+                     "lattice": found.metrics is not None and found.segments is not inc,
+                     "cost": found.metrics["objective_cost"] if found.metrics else None,
+                     "first_found_s": used+first[0] if first else None, "peak_memory_mb": found.peak_memory_mb})
+        used += found.runtime_s
+        if found.status not in ("corridor_exhausted", "infeasible") or used >= seconds:
+            break
+    last = runs[-1]
+    piece["long"] = {"seconds": seconds, "status": last["status"], "found": last["found"], "cost": last["cost"], "runtime_s": used,
+                     "first_found_s": next((r["first_found_s"] for r in runs if r["first_found_s"] is not None), None),
+                     "lattice_route": any(r["lattice"] for r in runs), "incumbent": inc is not None,
+                     "incumbent_cost": validate_cost(terrain, inc, start, goal, limits, weights, kw.get("start_state", (0, 0))) if inc is not None else None,
+                     "runs": runs}
+
+
+def validate_cost(terrain, segments, start, goal, limits, weights, start_state):
+    from aco_router.terrain import validate_route
+    return validate_route(terrain, segments, start, goal, limits, weights, start_state)["objective_cost"]
+
+
+def e4_replay(captured, slack, memory_mb, long_seconds):
+    route_settings = replace(captured["route_settings"], workers=1, memory_limit_mb=memory_mb)
+    settings = replace(captured["settings"], workers=1, memory_limit_mb=memory_mb)
+    search_module.set_threads(1)
+    record, result = {}, {"warnings": []}
+    began = REAL_MONOTONIC()
+    with E4Recorder(slack, captured.get("cascade") or ({"status": "skipped", "reason": "not captured"}, None)) as rec:
+        planner.refine_with_retries(captured["terrain"], captured["metadata"], captured["start"], captured["goal"], route_settings, captured["found"],
+                                    captured["layers"], captured["native"], settings, record, result, lambda: False, quiet, quiet, quiet,
+                                    lambda terrain, metadata: None, None, quiet, solve=captured["solve"], winning=True)
+    wall = REAL_MONOTONIC()-began
+    for piece in rec.pieces:
+        e4_long(piece, long_seconds, memory_mb)
+    attempts = [{k: a.get(k) for k in ("attempt", "rejected", "unmeasured", "cost", "validated", "runtime_s")} for a in record.get("refinement") or []]
+    return rec.pieces, wall, attempts, {k: (record.get("cascade") or {}).get(k) for k in ("status", "used", "reason")}
+
+
+def e4_summary(cases):
+    """The E4 go/no-go numbers (plan, "E4 go / no-go") over every replayed piece of every case."""
+    pieces = [p | {"case": name} for name, c in cases.items() for p in c["pieces"]]
+    med = lambda xs: statistics.median(xs) if xs else None
+    key = lambda p: (p["case"], p["attempt"], round(p["from_m"]), round(p["to_m"]))
+    limited = [p for p in pieces if p["today"]["status"] == "time_limit"]
+    searched = [p for p in pieces if p.get("reach")]
+    # E4b: the check runs before every attempt: today's corridor, and the wider one when that is unreachable.
+    def check_s(p):
+        total = 0.
+        for r in p["reach"]:
+            total += r["reach_s"]
+            if r["reachable"] is not False:
+                break
+        return total
+    rel = lambda a, b: abs(a-b) > 1e-6*max(1., abs(b))
+    mismatch = []
+    for p in pieces:
+        for i, r in enumerate(p.get("reach") or []):
+            if r["reachable"] is False:
+                solved = [s for side in ("today", "bounded") for s in p[side]["searches"] if s["multiplier_index"] == i and s["lattice"]]
+                long_runs = [x for x in (p.get("long") or {}).get("runs", []) if x["multiplier"] == r["multiplier"] and x["lattice"]]
+                if solved or long_runs:
+                    mismatch.append(key(p)+(r["multiplier"],))
+    field_vs_reach = [key(p)+(p["bounded"]["lattice_field"]["inf_at_start"], p["reach"][-1]["reachable"]) for p in searched
+                      if p["bounded"].get("lattice_field") and p["bounded"]["lattice_field"]["status"] in ("complete", "bounded")
+                      and p["bounded"]["lattice_field"]["inf_at_start"] != (p["reach"][-1]["reachable"] is False)]
+    unreachable_limited = [key(p) for p in limited if p.get("reach") and p["reach"][0]["reachable"] is False]
+    e4b_cost = med([check_s(p)/p["budget_s"] for p in searched if p["budget_s"]])
+    stuck = [p for p in limited if p["today"]["cost"] is None]
+    solved_bounded = [key(p) for p in stuck if p["bounded"]["status"] == "refined"]
+    refined = [p for p in pieces if p["today"]["status"] == "refined"]
+    lost = [key(p)+(p["bounded"]["status"],) for p in refined if p["bounded"]["status"] == "time_limit"]
+    costlier = [key(p)+(p["today"]["cost"], p["bounded"]["cost"]) for p in refined if p["bounded"]["status"] == "refined"
+                and p["bounded"]["cost"] is not None and p["bounded"]["cost"] > p["today"]["cost"]*(1+1e-6)]
+    exact_both = [p for p in pieces if p["today"]["exact_finished"] and p["bounded"]["exact_finished"]]
+    exact_mismatch = [key(p)+(p["today"]["cost"], p["bounded"]["cost"]) for p in exact_both if rel(p["bounded"]["cost"], p["today"]["cost"])]
+    budget = [key(p)+(p["budget_s"], p["long"].get("first_found_s"), p["long"].get("runtime_s"), p["long"].get("cost"))
+              for p in pieces if p["today"]["cost"] is None and (p.get("long") or {}).get("found") and p["long"].get("lattice_route")]
+    build = sum(p["today"]["build_s"] for p in pieces)
+    run = sum(p["today"]["runtime_s"] for p in pieces)
+    long_build = sum(x["build_s"] for p in pieces for x in (p.get("long") or {}).get("runs", []))
+    long_run = sum(x["runtime_s"] for p in pieces for x in (p.get("long") or {}).get("runs", []))
+    out = {"pieces": len(pieces), "searched": len(searched), "time_limited": [key(p) for p in limited],
+           "time_limited_at_acceptance": [key(p) for p in pieces if (p.get("saved") or {}).get("status_or_search") == "time_limit"],
+           "unreachable_time_limited": unreachable_limited, "median_check_over_budget": e4b_cost,
+           "median_check_s": med([check_s(p) for p in searched]), "max_check_s": max((check_s(p) for p in searched), default=None),
+           "reach_contradictions": mismatch, "field_inf_vs_reach_disagree": field_vs_reach,
+           "stuck": [key(p) for p in stuck], "solved_by_bounded": solved_bounded, "refined_lost_by_bounded": lost,
+           "refined_costlier_by_bounded": costlier, "exact_both_finished": len(exact_both), "exact_mismatches": exact_mismatch,
+           "median_bounded_field_s_over_budget": med([p["bounded"]["field_s"]/p["budget_s"] for p in searched if p["budget_s"] and p["bounded"].get("field_s") is not None]),
+           "budget_report": budget, "edge_table_build_s": build, "search_s": run, "build_share": build/run if run else None,
+           "long_build_share": long_build/long_run if long_run else None}
+    out["go"] = {"E4b": bool(unreachable_limited) and e4b_cost is not None and e4b_cost <= .05,
+                 "E4c": bool(stuck) and len(solved_bounded) >= len(stuck)/3 and not lost and not costlier and not exact_mismatch}
+    return out
+
+
+def e4_main(args):
+    out = Path(args.output)
+    out.mkdir(parents=True, exist_ok=True)
+    if args.e4_summary:
+        cases = {}
+        for f in args.e4_summary.split(","):
+            cases.update(json.loads(Path(f).read_text())["cases"])
+        summary = e4_summary(cases)
+        path = out/f"e4-summary-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        path.write_text(json.dumps({"sources": args.e4_summary.split(","), "summary": summary}, indent=1, default=str))
+        print(json.dumps(summary, indent=1, default=str))
+        print(f"wrote {path}")
+        return
+    import resource
+    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(args), "cases": {}}
+    path = out/f"heuristic-check-e4-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    for name in [c for c in args.cases.split(",") if c]:
+        captured, saved, check = e4_capture(name, args.results, args.captures, args.memory_limit)
+        print(f"{name}: capture {check}", flush=True)
+        pieces, wall, attempts, cascade = e4_replay(captured, args.slack, args.memory_limit, args.long_seconds)
+        old = saved_piece_outcomes(saved)
+        for p in pieces:
+            was = old.get((p["attempt"], round(p["from_m"], 1)))
+            p["saved"] = None if was is None else {"status": was.get("status"), "search_status": was.get("search_status"), "runtime_s": was.get("runtime_s"),
+                                                    "status_or_search": was.get("search_status") or was.get("status"), "cost": was.get("cost")}
+            r = p.get("reach") or []
+            print(f"{name} {p['attempt']} {p['from_m']:.0f}-{p['to_m']:.0f} m @{p['fine_m']:g}: budget {p['budget_s']:.0f} s | today {p['today']['status']} "
+                  f"{p['today']['cost']} ({p['today']['runtime_s']:.0f} s, {p['today']['expanded']} exp, build {p['today']['build_share']}) | "
+                  f"saved {(p['saved'] or {}).get('status_or_search')} | reach {[(x['reachable'], round(x['reach_s'], 1)) for x in r]} | "
+                  f"bounded {p['bounded'].get('status')} {p['bounded'].get('cost')} field {p['bounded'].get('field_s')} | "
+                  f"long {(p.get('long') or {}).get('status') or (p.get('long') or {}).get('skipped')} {(p.get('long') or {}).get('cost')} "
+                  f"first {(p.get('long') or {}).get('first_found_s')}", flush=True)
+        report["cases"][name] = {"capture": check, "replay_s": wall, "attempts": attempts, "cascade": cascade, "pieces": pieces,
+                                 "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024}
+        path.write_text(json.dumps(report, indent=1, default=str))
+    report["summary"] = e4_summary(report["cases"])
+    path.write_text(json.dumps(report, indent=1, default=str))
+    print(json.dumps(report["summary"], indent=1, default=str))
+    print(f"wrote {path}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cases", default=",".join(CASES))
@@ -383,7 +713,14 @@ def main(argv=None):
     parser.add_argument("--cascade-cost", type=float, default=121498)
     parser.add_argument("--cascade-seconds", type=float, default=1800)
     parser.add_argument("--output", default=".trail-planner/benchmarks")
+    parser.add_argument("--e4", action="store_true", help="E4a instead: captures from --results, replay with reach, bounded field and long runs")
+    parser.add_argument("--results", default=E4_RESULTS, help="E4a: directory of saved <case>-auto-result.json files to capture from")
+    parser.add_argument("--e4-summary", default="", help="E4a: comma-separated heuristic-check-e4-*.json files to summarise together")
     args = parser.parse_args(argv)
+    if args.e4:
+        if args.captures == CAPTURES:
+            args.captures = E4_CAPTURES
+        return e4_main(args)
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     path = out/f"heuristic-check-{time.strftime('%Y%m%d-%H%M%S')}.json"

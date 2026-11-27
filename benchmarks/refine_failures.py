@@ -56,14 +56,25 @@ class Captured(Exception):
     pass
 
 
-def capture(settings, path):
-    """Run find_routes up to the best route's refine_with_retries and pickle its inputs."""
+def capture(settings, path, cascade=False):
+    """Run find_routes up to the best route's refine_with_retries and pickle its inputs.
+
+    With cascade, the route's cascade (planner.cascade_route with the arguments refine_with_retries gives it) runs
+    there too and its (record, intermediate route or None) is kept as "cascade" (its time as "cascade_s"), so a
+    replay can refine both inputs without re-running it."""
     real = planner.refine_with_retries
     def stop(terrain, metadata, start, goal, route_settings, found, layers, native, settings_, record, result, *rest, solve=None, winning=True):
         if not winning:
             return real(terrain, metadata, start, goal, route_settings, found, layers, native, settings_, record, result, *rest, solve=solve, winning=winning)
-        path.write_bytes(pickle.dumps({"terrain": terrain, "metadata": metadata, "start": start, "goal": goal, "route_settings": route_settings,
-                                       "found": found, "layers": layers, "native": native, "settings": settings_, "solve": solve or {}}))
+        data = {"terrain": terrain, "metadata": metadata, "start": start, "goal": goal, "route_settings": route_settings,
+                "found": found, "layers": layers, "native": native, "settings": settings_, "solve": solve or {}}
+        if cascade:
+            cancelled, progress, stage, _, live_for = rest[:5]
+            began = time.monotonic()
+            data["cascade"] = planner.cascade_route(terrain, metadata, start, goal, route_settings, found, layers, solve or {}, cancelled, progress,
+                                                    stage, live_for, winning)
+            data["cascade_s"] = time.monotonic()-began
+        path.write_bytes(pickle.dumps(data))
         raise Captured
     planner.refine_with_retries = stop
     began = time.monotonic()

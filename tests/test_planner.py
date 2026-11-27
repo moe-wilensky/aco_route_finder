@@ -2905,3 +2905,50 @@ def test_a_front_that_cannot_grow_is_frozen_not_a_memory_limit(monkeypatch):
     plain = search(terrain, start, goal, c, w, time_limit_s=120, dominance=False)
     assert frozen.status == 'valid' and frozen.metrics['objective_cost'] == pytest.approx(plain.metrics['objective_cost'], rel=1e-12)
     assert not stores[0].front_open and stores[0].load == search_module.TABLE_LOAD and frozen.pruned > 0
+
+
+# --- E4a: reachability flood (search.reachable / kernels.reach_flood) ----------------------------
+
+@pytest.mark.parametrize('seed', range(4))
+def test_reachable_agrees_with_the_lattice_field(seed):
+    """reachable(start, goal) is exactly whether the no-steep lattice field is finite at the start state: both follow
+    the same edges (astar_chunk's ok), so a False verdict means no lattice route at all, steep rule or not."""
+    rng = np.random.default_rng(seed)
+    t, goal = relief(seed), (9, 9)
+    t.blocked |= rng.random(t.blocked.shape) < .12
+    t.blocked[goal] = False
+    corridor = corridor_mask([[5, 5], [45, 45]], t.elevation.shape, t.dx, t.dy, 12)
+    for corr in (None, corridor):
+        for goal_heading in (None, 4):
+            f = search_module.lattice_field(t, goal, STEEP, Weights(), corridor=corr, goal_heading=goal_heading)
+            for start in ((1, 1), (1, 8), (6, 2), (3, 3), (8, 1)):
+                if not t.valid_cell(*start):
+                    continue
+                for start_heading in (None, 2, 10):
+                    r = search_module.reachable(t, start, goal, STEEP, Weights(), corridor=corr, start_heading=start_heading,
+                                                goal_heading=goal_heading)
+                    value = f.cell[start] if start_heading is None else f.state[start[0]-f.origin[0], start[1]-f.origin[1], start_heading] \
+                        if corr is None or corr[start] else math.inf
+                    assert r.reachable == bool(np.isfinite(value)) and r.status == ('reached' if r.reachable else 'unreachable')
+
+
+def test_unreachable_corridor_is_what_the_search_exhausts():
+    """Where the corridor cuts the way round an obstacle, the flood says unreachable and the corridor search ends
+    corridor_exhausted; in a corridor that holds the way round, both find it."""
+    obstacle = np.full((40, 40), 100.)
+    obstacle[5:35, 15:22] = np.nan
+    t, start, goal = Terrain(obstacle, 10, 10), (20, 5), (20, 35)
+    c = limits(min_turn_radius_m=5)
+    shape = t.elevation.shape
+    straight_corridor = corridor_mask([[50, 200], [350, 200]], shape, t.dx, t.dy, 60)
+    around = straight_corridor | corridor_mask([[50, 200], [50, 20], [350, 20], [350, 200]], shape, t.dx, t.dy, 30)
+    for corr, expect in ((straight_corridor, False), (around, True)):
+        r = search_module.reachable(t, start, goal, c, Weights(), corridor=corr, start_heading=0, goal_heading=0)
+        found = search(t, start, goal, c, Weights(), corridor=corr, start_heading=0, goal_heading=0, time_limit_s=60)
+        assert r.reachable is expect and (found.metrics is not None) is expect
+        assert found.status == ('valid' if expect else 'corridor_exhausted')
+    # The steep hillside fixture is reachable, and a time limit gives no verdict.
+    terrain, s, g, cs, w, _ = _table_cases()['steep_hillside']
+    assert search_module.reachable(terrain, s, g, cs, w).reachable is True
+    assert search_module.reachable(terrain, s, g, cs, w, time_limit_s=0).reachable is None
+
