@@ -1249,7 +1249,10 @@ def area_warning(settings, requested, auto, edge, margin):
             f"{math.ceil(margin/100)*100:.0f} m on every side (buffer_m ≈ {math.ceil((settings.buffer_m+margin)/100)*100:.0f}) would let a completed search rule out a better route outside it.")
     cap = auto.get("buffer_cap_m")
     if requested.buffer_m==AUTO and cap is not None and settings.buffer_m >= cap-1e-6:
-        if cap < settings.auto_buffer_max_m-1e-6:
+        if cap <= settings.auto_buffer_min_m+1e-6 and cap < settings.auto_buffer_max_m-1e-6:
+            text += (f" The automatic margin was held at auto_buffer_min_m = {settings.auto_buffer_min_m:g} m (auto_buffer_factor = "
+                     f"{settings.auto_buffer_factor:g} × the endpoint distance is shorter); raise auto_buffer_min_m or auto_buffer_factor, or set buffer_m, to widen it.")
+        elif cap < settings.auto_buffer_max_m-1e-6:
             text += (f" The automatic margin was capped at {cap:.0f} m by auto_buffer_factor = {settings.auto_buffer_factor:g} × the endpoint distance; "
                      "raise auto_buffer_factor or set buffer_m to widen it.")
         else:

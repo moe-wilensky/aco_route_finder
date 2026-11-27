@@ -209,6 +209,8 @@ class _Store:
         self.hf, self.hg = np.empty(capacity), np.empty(capacity)
         self.hk, self.hs = np.empty(capacity,np.int64), np.empty(capacity,np.int64)
         self.fkeys, self.fsr, self.fg = self._front(front or FRONT_SLOTS)
+        # False once a front doubling would not fit a memory limit: the front then only prunes, it never stops a search.
+        self.front_open = True
         self.load = TABLE_LOAD
 
     @staticmethod
@@ -220,7 +222,7 @@ class _Store:
         return count+max_edges > len(self.keys)*self.load
 
     def front_full(self, front_count, max_edges):
-        return front_count+max_edges > len(self.fkeys)*self.load
+        return self.front_open and front_count+max_edges > len(self.fkeys)*self.load
 
     def growth(self, count, heap_n, max_edges, front_count=0):
         """Bytes grow() would allocate now (the old arrays stay alive while they are copied)."""
@@ -522,7 +524,7 @@ def search(terrain, start, goal, limits, weights, *,
                                          tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
                                          tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
                                          tables.bits if tables else np.zeros(1,np.uint64),e_dist,pending,
-                                         store.fkeys,store.fsr,store.fg,bool(dominance))
+                                         store.fkeys,store.fsr,store.fg,bool(dominance),store.front_open)
             result.expanded = int(scalars[kernels.EXPANDED])
             result.pruned = int(scalars[kernels.PRUNED])
             result.lower_bound = float(scalars[kernels.LOWER]) if heuristic_weight==1 and h_field is None and result.expanded else None
@@ -544,8 +546,12 @@ def search(terrain, start, goal, limits, weights, *,
                 count, heap_n = int(scalars[kernels.COUNT]), int(scalars[kernels.HEAP_N])
                 front_count = int(scalars[kernels.FRONT_COUNT])
                 extra = store.growth(count,heap_n,max_edges,front_count)/1024**2
+                if extra and not fits(own,extra) and store.front_full(front_count,max_edges):
+                    # The front only prunes: freeze it (its entries keep pruning) rather than raise the load or stop for it.
+                    store.front_open = False
+                    extra = store.growth(count,heap_n,max_edges,front_count)/1024**2
                 if extra and not fits(own,extra):
-                    if store.load < TABLE_LOAD_FULL and (store.table_full(count,max_edges) or store.front_full(front_count,max_edges)):
+                    if store.load < TABLE_LOAD_FULL and store.table_full(count,max_edges):
                         store.load = TABLE_LOAD_FULL
                         extra = store.growth(count,heap_n,max_edges,front_count)/1024**2
                     if extra and not fits(own,extra):

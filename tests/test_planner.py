@@ -858,6 +858,9 @@ def test_area_warning_names_the_auto_cap():
     capped = area_warning(resolved, requested, {'buffer_cap_m': 1400.}, 120, 350)
     assert 'auto_buffer_factor = 1' in capped and 'buffer_m ≈ 1800' in capped
     assert 'auto_buffer_max_m = 5000' in area_warning(replace(requested, buffer_m=5000.), requested, {'buffer_cap_m': 5000.}, 120, 350)
+    # A cap clamped up to auto_buffer_min_m names that setting, not the factor.
+    held = area_warning(replace(requested, buffer_m=500.), requested, {'buffer_cap_m': float(requested.auto_buffer_min_m)}, 120, 350)
+    assert requested.auto_buffer_min_m == 500 and 'auto_buffer_min_m = 500' in held and 'capped at' not in held
     # The data, not the cap, set a narrower margin; a numeric buffer or a drawn area never names the cap.
     assert 'capped' not in area_warning(replace(requested, buffer_m=900.), requested, {'buffer_cap_m': 1400.}, 120, 350)
     assert 'capped' not in area_warning(replace(requested, buffer_m=1400.), replace(requested, buffer_m=1400.), {}, 120, 350)
@@ -2879,3 +2882,26 @@ def test_dominance_front_grows_and_is_charged_to_the_store():
         search_module.FRONT_SLOTS = small
     assert found.metrics['objective_cost'] == pytest.approx(search(terrain, start, goal, c, w, time_limit_s=120).metrics['objective_cost'], rel=1e-12)
 
+
+
+def test_a_front_that_cannot_grow_is_frozen_not_a_memory_limit(monkeypatch):
+    """When only the dominance front's doubling would not fit, the front stops recording (its entries keep pruning)
+    and the search goes on to the same cost instead of raising the table load or stopping with memory_limit."""
+    class FrontOnlyRefused:
+        """A memory pool that grants every growth except the tiny ones of a 16-slot front alone."""
+        share_mb = 1e9
+        def report(self, token, own_mb): pass
+        def release(self, token): pass
+        def request(self, token, own_mb, extra_mb): return extra_mb >= .01
+    stores = []
+    class Remembered(search_module._Store):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            stores.append(self)
+    monkeypatch.setattr(search_module, '_Store', Remembered)
+    monkeypatch.setattr(search_module, 'FRONT_SLOTS', 1 << 4)
+    terrain, start, goal, c, w, _ = _table_cases()['steep_hillside']
+    frozen = search(terrain, start, goal, c, w, time_limit_s=120, memory_limit_mb=1e9, rss_limit_mb=1e9, memory_pool=FrontOnlyRefused())
+    plain = search(terrain, start, goal, c, w, time_limit_s=120, dominance=False)
+    assert frozen.status == 'valid' and frozen.metrics['objective_cost'] == pytest.approx(plain.metrics['objective_cost'], rel=1e-12)
+    assert not stores[0].front_open and stores[0].load == search_module.TABLE_LOAD and frozen.pruned > 0

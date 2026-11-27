@@ -268,9 +268,10 @@ def long_and_dominance(piece, settings, seconds, memory_mb):
         return
     terrain, start, goal, limits, weights, kw = exact
     kw = kw | {"progress": quiet, "live": None, "cancelled": lambda: False, "time_up": None, "memory_limit_mb": memory_mb}
-    # E0c: today's exact search again for its budget, then its store.
+    # E0c: today's exact search again for its budget, then its store; without the dominance front (E2), which
+    # would otherwise have pruned the dominated states before they are counted.
     with Stores() as stores:
-        found = search_module.search(terrain, start, goal, limits, weights, **kw)
+        found = search_module.search(terrain, start, goal, limits, weights, **(kw | {"dominance": False}))
     dims = (16 if settings.construction else 1, int(math.floor(limits.max_steep_m))+2, int(math.floor(limits.recovery_m))+2)
     piece["dominance"] = store_stats(stores.last, *dims) | {"status": found.status, "expanded": found.expanded, "runtime_s": found.runtime_s,
                                                              "time_limit_s": kw["time_limit_s"]}

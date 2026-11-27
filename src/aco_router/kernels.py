@@ -430,7 +430,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
                 h_start, h_count, e_dr, e_dc, e_nh, e_start, e_len, px, py, psin, pcos, pk,
                 limits, weights, goal_r, goal_c, hweight, use_h, dims, max_edges, max_load,
                 goal_h, goal_steep, goal_rec, visits, lidar, forbid, hfield, use_hfield,
-                use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending, fkeys, fsr, fg, use_front):
+                use_tables, tile, tile_index, t_ok, t_cost, t_bits, e_dist, pending, fkeys, fsr, fg, use_front, front_open):
     """Expand up to `budget` states. Returns a status code; scalars hold the running state.
 
     goal_h >= 0 accepts only goal arrivals with that heading; goal_steep >= 0 accepts only arrivals
@@ -447,7 +447,8 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
     as it would be after the pop, so no tile is built for it). TILE_DIRECT tiles are measured.
     GROW is returned before the hash table's load (states / slots) could pass max_load (search.TABLE_LOAD,
     or TABLE_LOAD_FULL once a doubling would not fit the memory limit), the heap could fill or (use_front)
-    the front table's load could pass max_load.
+    the front table's load could pass max_load (only while front_open: a frozen front keeps pruning by the
+    entries it holds but records no more).
     Steep-state dominance: a steep-run state is skipped when another stored state of the same cell and
     heading allows every continuation it allows and is no dearer: the state (0, 0), always; with use_front
     also a state with no more steep distance and at least as much recovery (the order goal_state uses),
@@ -484,7 +485,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             status = EXHAUSTED
             break
         if count + max_edges > capacity * max_load or heap_n + max_edges > len(hf) or (
-                use_front and front_count + max_edges > front_capacity * max_load):
+                use_front and front_open and front_count + max_edges > front_capacity * max_load):
             status = GROW
             break
         if use_tables and hf[0] < best:
@@ -606,7 +607,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             gvals[slot] = ng
             pkeys[slot] = key
             pedges[slot] = e
-            if use_front and rounded > 0:
+            if use_front and front_open and rounded > 0:
                 front_count += _front_insert(fkeys, fsr, fg, base // n_steep, rounded, new_rec, ng, n_rec)
             if nr == goal_r and nc == goal_c and (goal_h < 0 or e_nh[e] == goal_h) and (
                     goal_steep < 0 or rounded == 0 or (rounded <= goal_steep and new_rec >= goal_rec)):
