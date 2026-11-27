@@ -23,6 +23,9 @@ if E0 passes) → Part E acceptance → review.
 EA comes first because it changes the search area of every auto run. Doing it last would
 invalidate the baselines that E1–E3 are measured against.
 
+**Follow-up (added 2026-11-26, after Part E acceptance):** E4, the pieces that still time out,
+measured with E2 on, then build only what its rules pass. Part C comes after E4.
+
 ---
 
 ## Why
@@ -461,6 +464,80 @@ baseline (Part D → EA → Part E):
 - **Against Part D (EA plus E2):** 5km −0.04% (alignment), 7km +1.4% (CDED resampling, accepted
   in EA), 15km +0.7% with 14 instead of 107 violations, hillside −16%, steep and 30km identical
   routes; wall time down on every case but 7km (18 → 27 s, in EA: its corridor phase 9 → 21 s).
+
+---
+
+## E4. The pieces that still time out (after E2)
+
+**Why.** After Part E, 15km-slocan-valley keeps 8 time-limited fine pieces and
+30km-north-west 1, and they are the cause of both cases' fine-check failures. E0 diagnosed the
+pieces before E2. Two of its findings need re-checking with pruning on:
+- 2 of 9 pieces had no lattice route in their corridor at all (the field was infinite at the
+  start), yet today's search spent its whole budget before the corridor could widen;
+- the field bounded at 1.5 × its start value cost a median 0.31 of the piece budget, and the
+  full field was too slow (0.90). With E2 the searches it guides are far smaller, so the bounded
+  field may now pay where it did not before.
+
+E2 also made edge-table builds a larger share of a fine search (evidence window: 11.5 of 20 s,
+was 6.5 s), which matters for Part C.
+
+### E4a. Measure (no change to `find_routes`)
+
+Extend `benchmarks/heuristic_check.py` (or `refine_failures.py`'s capture) so that:
+- **Captures** come from the Part E acceptance runs (`.trail-planner/benchmarks/acceptance-e-20261126/`)
+  for 15km-slocan-valley, 30km-north-west and hillside-polygon, and hold both refinement
+  inputs: the coarse route and, where the cascade ran, its unrefined route. The coarse phase
+  and the cascade run once per case at capture; replays never re-run them.
+- **Every piece of both attempts is replayed** at `workers = 1` with today's budget (as E0 did;
+  report also which pieces were time-limited in the acceptance run at `workers = auto`).
+
+Per piece, record:
+1. **today** (E2 on): status, cost, expanded, pruned, runtime, and the edge-table build time
+   and its share of the runtime;
+2. **reachable**: whether any lattice route joins the piece's start and goal inside its corridor,
+   ignoring the steep rule and costs (a flood over `(cell, heading)` on the primitive library with
+   `_measure`'s `ok`, using edge tables where they exist), and the check's time. Ignoring the
+   steep rule only relaxes the problem, so "unreachable" is proof that no route exists there;
+   compare it with `field_cell` being infinite at the start on the same pieces;
+3. **bounded field + E2**: today's budget with `lattice_field` bounded at 1.5 × its start value as
+   the heuristic (max with today's), the field's time counted in the budget: status, cost,
+   runtime;
+4. **long** (600 s, E2 on, today's heuristic): status, cost, and the time it found its route.
+
+Also record, over all replayed pieces, the total edge-table build time against the total
+search time (Part C's input).
+
+Write an "E4 results" section here with the numbers and the decisions below, and commit.
+
+### E4 go / no-go (each independent)
+
+- **E4b, unreachable corridors fail fast.** Build if at least one time-limited piece is
+  unreachable in its corridor **and** the reachability check costs at most 5% of the piece
+  budget (median over all pieces). `_search_piece` runs the check before the search; an
+  unreachable corridor ends that attempt as `corridor_exhausted` at once, so the existing
+  widening through `REFINE_CORRIDOR_MULTIPLIERS` gets the time left. The check never changes a
+  reachable piece's search (same cost and `expanded`; tested), and an unreachable verdict must
+  agree with a full search ending `corridor_exhausted` on a small fixture (tested). Record the
+  check's time in the piece record (`reach_s`) and its outcome.
+- **E4c, bounded lattice field (E1 with a bound).** Build if, with the field's time counted,
+  it solves at least a third of the time-limited pieces that today's replay does not, **no**
+  piece that today's replay refines becomes time-limited or costlier, and exact costs agree
+  where both finish. The heuristic is `max(today's, bounded field_cell)` in `_search_piece`; the
+  bound is a module constant; `field_s` includes it.
+- **Budget (report only).** List the pieces that the long run solves but today's budget does
+  not, with the time each needed. Whether to give stuck pieces more time is a policy decision
+  for the user: no change in E4.
+- **Part C input (report only):** the edge-table build share.
+
+If neither E4b nor E4c passes, stop after the E4 results commit and report.
+
+### E4 acceptance (only if something was built)
+
+As Part E acceptance: all six cases, 600 s warm, `workers = auto`, the `memory_limit_mb = 12000`
+config copy, the throughput check before each run, against the Part E acceptance results.
+Targets: fewer time-limited pieces and fewer fine-check violations on 15km and 30km; wall time
+at most ~10% above Part E's on every case; no case newly failing the fine check; no exact piece
+costlier. Then `/code-review high` over the E4 commits, applying confirmed correctness fixes.
 
 ---
 
