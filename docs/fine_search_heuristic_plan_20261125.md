@@ -1261,6 +1261,48 @@ throughput check before each, against E5 acceptance (or the E5 review re-runs, w
 
 Then `/code-review high` over the E7 and E8 commits, applying confirmed correctness fixes.
 
+### E7/E8 acceptance results (2026-11-28): stopped
+
+Built: E7 (`EDGE_TABLE_AFTER = 20 000`) and E8b (`REFINE_MERGE_NEIGHBOURS = 2`). Suite 245 passed. Runs: 600 s warm,
+`workers = auto`, `memory_limit_mb = 12000`, throughput 1.29–1.30 M calls/s before each
+(`.trail-planner/benchmarks/e8-20261128/acceptance/`, `comparison.json`, `scripts/compare_e8.py`), against E5
+acceptance:
+
+| Case | Wall s | Refinement s | Peak RSS GB | Best route | Status, fine check (violations) | Merges kept / tried | Stop rule |
+|---|---|---|---|---|---|---|---|
+| 5km-slocan-valley | 185 → 183 (−1.6%) | 114 → 116 | 4.1 → 4.0 | identical (both) | valid, passed | 0 / 0 | – |
+| 15km-slocan-valley | 839 → **1 273 (+51.8%)** | 464 → 838 (re-solve 42 → 101) | 10.6 → 10.6 | 97 480.92 → **96 605.13** | `valid_coarse_only`, failed (14) → **valid, passed (0)** | 3 / 3 | **> 25%** |
+| 30km-north-west | 1 231 → **1 926 (+56.4%)** | 968 → 1 664 | 4.3 → 6.2 | identical (all four) | `valid_coarse_only`, failed (5; 2, 5, 5) | 0 / 3 | **> 10%, route unchanged** |
+| hillside-polygon | 209 → 92 (−56.1%) | 170 → 54 | 4.3 → 1.9 | 30 428.52 → **30 176.59** | valid, passed | 1 / 1 | – |
+| 7km-lidar-edge | 26 → 27 (+4.7%) | – | 1.7 → 1.8 | identical (all three) | valid, not checked | – | – |
+| steep_lidar_climb | 101 → 102 (+0.8%) | 44 → 44 | 2.2 → 2.2 | identical | valid, passed | 0 / 0 | – |
+
+- **Exact pieces.** 36 pieces were refined by exact searches in both runs (5km 11, 15km 9, 30km 1, hillside 5,
+  steep 10): 0 costlier, 0 cheaper. No case newly fails the fine check, and peak RSS is at most 10.6 GB.
+- **Changed routes**, both from kept merges, with `refine_score` (unmeasured, rejected stretches, not validated, cost):
+  - **15km.** Before, the cascade attempt was reported at (0, 1, validated, 97 480.92). The coarse attempt it beat
+    scored (0, 2, validated, 93 778.64). After, three merges clear the cascade attempt's stretch: 17 715–19 686,
+    19 686–21 146 and 21 146–22 617 m, 11–17 s each against budgets of 372–408 s. It scores (0, 0, validated,
+    96 605.13), so it is reported at once and the coarse attempt never runs. The route now passes the fine check:
+    0 violations, status `valid`, −0.90%. It is the first time this case passes.
+  - **Hillside.** Before, attempt 1 was reported at (0, 0, validated, 30 428.52); the cascade attempt scored (0, 1,
+    30 273.66). After, one merge (2 851–4 644 m, 15 s) gives the cascade attempt (0, 0, validated, 30 176.59), which
+    is reported (−0.83%). Refinement takes 54 s instead of 170 s.
+- **E7.**
+  - 5km's refinement searches build tables in 18 of 30 searches (was 30). Build time 315 → 232 s, wall −1.6%.
+  - Target not met: 5km's wall time back to E4's level (175 s; now 183 s).
+  - Build time falls on every case (15km 406 → 249 s, steep 78 → 60 s).
+- **Why the wall time rose (stop).**
+  - **30km.** Each of routes 1, 3 and 4 tries one merge, span 0–817 m. Its stretch is at the route's start, so little
+    route is left to refine after it, and the share (span length / (span length + length still to refine)) is most
+    of the time left: 225–261 s. The span exhausts ×1 and then times out in ×2 with no route, as in E8a. That adds
+    226, 223 and 262 s to those routes' attempt 0, about the whole +695 s. The routes are unchanged.
+  - **15km.** The best route's own refinement is 81 s faster (329 → 248 s). The rest is in the refinement of the
+    alternative (corridor 0) that is then discarded at 31.5% over the best (`screen.discarded`). Its refinement and
+    re-solve take 667 s instead of 160 s; its piece searches total 532 s against 144 s. The result keeps no
+    refinement records for a discarded route, so this run cannot split that between merges and other changes.
+- **Not done (stop rule):** the `/code-review high` over the E7 and E8 commits. No fix was attempted.
+
 ---
 
 ## Left out on purpose
