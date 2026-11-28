@@ -1128,6 +1128,101 @@ Write an "E8 results" section with a table per rejected piece and commit.
   pieces stay as they were. The span's record says which pieces it replaced (`merged`).
 - Otherwise, stop after the E8 results commit and report.
 
+### E8 results (2026-11-28)
+
+`benchmarks/merge_check.py` on E7's code (59a358f), one case per process, throughput 1.28–1.30 M calls/s before each
+(`.trail-planner/benchmarks/e8-20261128/e8a/`). The replay is reroute_check's: the E4 captures at the saved settings
+(`workers = auto`, `memory_limit_mb = 12000`). On all three cases it reproduces E5 acceptance's attempts exactly: costs,
+rejected and unmeasured counts. Each span then runs one `planner._search_piece` on its own:
+- its ends are the outer cut vertices;
+- every other fine piece of the attempt is part of the barrier and of the composite it must pass;
+- its budget is the time the attempt's refinement had left when it ended;
+- at most 1 km beyond the rejected piece on either side.
+
+Each composite re-costs to its attempt's cost exactly before the span. Peak RSS ≤ 9.2 GB.
+
+A first 15km run imported the uncommitted E8b code (merges already on inside the replay), so it was set aside
+(`e8a/contaminated/`) and re-run on 59a358f.
+
+In the tables, "Viol." is the fine-check violations of the attempt's route, before → after. "Score" is the attempt's
+`refine_score` after (unmeasured, rejected stretches).
+
+**hillside-polygon.** Cascade attempt: 30 273.66, 3 violations, score (0, 1), 566 s left. Reported today: attempt 1,
+30 428.52, 0 violations.
+
+| Rejected piece (m) | Today | Neighbours | Span (m), pieces | Outcome | Time s | Cost | Viol. | Score | Reported then |
+|---|---|---|---|---|---|---|---|---|---|
+| 3 782–4 276 | exhausted ×2 (flood: none) | 1 | 3 316–4 644, 3 | **refined** | 7 | 30 327.99 | 3 → 0 | (0, 0) | cascade (−0.33%) |
+| | | 2 | 2 851–4 644, 4 | **refined** | 19 | 30 176.59 | 3 → 0 | (0, 0) | cascade (−0.83%) |
+
+Coarse attempt 0: 30 282.20, 3 violations, score (0, 1), 505 s left.
+
+| Rejected piece (m) | Today | Neighbours | Span (m), pieces | Outcome | Time s | Cost | Viol. | Score | Reported then |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 945–2 431 | time_limit ×1 | 1 | 1 462–2 912, 3 (both rejected) | exhausted ×2 | 464 | – | – | – | – |
+| | | 2 | 982–2 912, 4 | exhausted ×2 | 471 | – | – | – | – |
+| 2 431–2 912 | time_limit ×1 | 1 | 1 945–3 432, 3 (both rejected) | **refined** | 44 | 30 473.92 | 3 → 0 | (0, 0) | attempt 0 |
+| | | 2 | 1 462–3 432, 4 | **refined** | 72 | 30 351.76 | 3 → 0 | (0, 0) | attempt 0 |
+
+**30km-north-west.** Coarse attempt 0, the one reported: 106 696.52, 5 violations, score (0, 1), 481 s left.
+
+| Rejected piece (m) | Today | Neighbours | Span (m), pieces | Outcome | Time s |
+|---|---|---|---|---|---|
+| 597–817 (the stretch's last piece) | time_limit ×2 | 1 = 2 | 0–817, 2 | time_limit ×2 (×1 exhausted) | 481 (all of it) |
+
+**15km-slocan-valley.** Cascade attempt, the one reported: 97 480.92, 14 violations, score (0, 1), 420 s left. All
+four rejected pieces are in one stretch.
+
+| Rejected piece (m) | Today | Neighbours | Span (m), pieces (rejected) | Outcome | Time s | Cost | Viol. | Score |
+|---|---|---|---|---|---|---|---|---|
+| 18 210–18 711 | time_limit ×1 | 1 | 17 715–19 197, 3 (1) | **refined** | 13 | 97 500.11 | 14 → 13 | (0, 1) |
+| | | 2 | 17 715–19 686, 4 (2) | **refined** | 17 | 97 439.86 | 14 → 8 | (0, 1) |
+| 19 197–19 686 | exhausted ×2 (flood: none) | 1 | 18 711–20 175, 3 (2) | exhausted ×2 | 309 | – | – | – |
+| | | 2 | 18 210–20 662, 5 (3) | **refined** | 23 | 97 279.97 | 14 → 6 | (0, 1) |
+| 19 686–20 175 | time_limit ×1 | 1 | 19 197–20 662, 3 (2) | flood: none | 2 | – | – | – |
+| | | 2 | 18 711–21 146, 5 (2) | **refined** | 34 | 97 231.33 | 14 → 7 | (0, 1) |
+| 21 146–21 638 | time_limit ×1 | 1 | 20 662–22 122, 3 (1) | **refined** | 13 | 97 706.77 | 14 → 8 | (0, 1) |
+| | | 2 | 20 175–22 617, 5 (1) | **refined** | 53 | 96 722.70 | 14 → 8 | (0, 1) |
+
+Coarse attempt 0: 93 778.64, 82 violations, score (0, 2), 470 s left. Its pieces 16 570–18 356 have no refined
+neighbour.
+
+| Rejected piece (m) | Today | Neighbours | Span (m), pieces (rejected) | Outcome | Time s | Cost | Viol. | Score | Reported then |
+|---|---|---|---|---|---|---|---|---|---|
+| 496–979 | time_limit ×1 | 1 = 2 | 0–1 559, 3 (1) | **refined** | 70 | 93 875.79 | 82 → 75 | (0, 1) | **attempt 0** |
+| 18 356–19 054 | time_limit ×2 | 1 = 2 | 17 669–19 644, 3 (2) | flood: none | 5 | – | – | – | – |
+| 19 644–20 397 | exhausted ×2 (flood: none) | 1 = 2 | 19 054–20 397, 2 (1) | time_limit ×2 | 470 (all of it) | – | – | – | – |
+
+**Findings.**
+- **Merged spans refine pieces that no single piece could.** 9 accepted spans in all. Each passes `describe_route`,
+  none newly rejects a stretch, and each finishes in 7–72 s against budgets of 420–566 s. They include 15km
+  19 197–19 686 m and hillside 3 782–4 276 m, whose own corridors the flood proved empty: from transitions further
+  out the route can go around.
+- **Two neighbours refine more than one.** On 15km's cascade attempt they refine all four rejected pieces (one at a
+  time); one neighbour refines two. On hillside both refine the same pieces; two are 0.5% cheaper and take 12–28 s
+  longer.
+- **15km stays rejected per span.** One span alone leaves the stretch rejected (other rejected pieces remain), so
+  the attempt's score stays (0, 1). Its violations drop 14 → 6–8. E8b applies the spans one after another, so
+  together they may clear the stretch.
+- **Failed spans are expensive.**
+  - Spans the flood rules out end in 2–5 s.
+  - The others run their whole budget: hillside 464–471 s, 30km 481 s, 15km 309 s and 470 s. In E8b they get the
+    serial loop's share instead (span length / (span length + length still to refine)).
+- **A tie that reports more violations (open, policy).** On 15km, fixing coarse attempt 0's 496–979 m leaves it with
+  one rejected stretch, like the cascade attempt. `refine_score` then breaks the tie by cost and reports attempt 0
+  (93 875.79, 75 violations) over the cascade attempt (97 480.92, 14 violations), unless E8b also clears the
+  cascade attempt's stretch. `refine_score` counts rejected stretches, not rejected pieces or violations. Changing
+  that is the policy question listed under "Left out"; E8b does not change it.
+
+**Decision: E8b go** (rule as written): spans on hillside and 15km refine a rejected piece into an accepted composite,
+with no stretch newly rejected, within the time the refinement had left.
+- `REFINE_MERGE_NEIGHBOURS = 2`: the span that works best. It refines strictly more than 1 on 15km and the same
+  pieces elsewhere. It is still the smallest that does so.
+- `REFINE_MERGE_SPAN_M = 1000`.
+- The stretch's `refine_score` is taken at piece granularity: (rejected pieces in the stretch, composite cost). A
+  merged piece that refines always removes at least one rejected piece, so it always improves; the check is kept
+  explicitly.
+
 ---
 
 ## E7/E8 acceptance (only if E7 or E8b was built)
