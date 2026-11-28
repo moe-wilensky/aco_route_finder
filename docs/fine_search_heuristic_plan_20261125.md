@@ -31,6 +31,13 @@ than 64 sub-steps) → E6 (routes around stretches with no fine route: diagnose,
 what passes). E5 comes first because it changes how fast fine pieces search, and E6's
 diagnosis must see that speed. Part C is re-scoped after E6.
 
+**Third follow-up (added 2026-11-27, after E6):** the review of E5 that the E6 stop rule left
+out → E7 (build edge tables only once a search has run a while) → E8 (re-search a rejected piece
+merged with its neighbours: measure, then build only if it passes) → one acceptance for E7 and
+E8 → review. E7 comes before E8 because it changes how fast short searches run, and E8's
+measurement should see that. Part C stays deferred; switching profile on fine-data blockage is
+not built (see "Left out").
+
 ---
 
 ## Why
@@ -981,9 +988,112 @@ recommendation into the "E6 results" section; don't start Part C.
 
 ---
 
+## E7. Build edge tables only once a search has run a while
+
+**Why.** With E5 every fine search builds tables. A short search in a parallel lane builds them
+on about one thread (0.78 s per two-word tile), so it can spend most of its time building:
+on 5km-slocan-valley a 127-expansion search took 10.6 s, 10.2 s of it building, where measuring
+directly took 2–9 s. 5km's wall time rose 5.9% in E5 acceptance; its build share is 0.70.
+
+**Change.** A search measures every edge directly until it has expanded
+`search.EDGE_TABLE_AFTER` states (a module constant, chosen below), then turns tables on for
+the rest of the search. Use an expansion count, not a time, so the switch is deterministic.
+Tables and direct measuring give identical results, so a search with the switch gives the
+same segments, cost and `expanded` as one without (tested, including a switch in the middle of a
+search, serial and parallel builds). Record the switch in `edge_tables` (e.g. `after` and
+whether tables were used). Grids under `EDGE_TABLE_MIN_CELLS` stay as today.
+
+**Choose the threshold by measurement.** From the E4 captures (5km is needed too: capture it the
+same way) replay the refinement of 5km, 15km and hillside at `workers = auto` with thresholds 0
+(today), 20 k, 50 k, 100 k and 200 k expansions. Record the refinement phase time and the total
+piece-search time per case, and the evidence-window throughput at 20 s and 60 s
+(`measure_throughput.py`, `reasonably_fit`, parallel and serial).
+- **Pick** the threshold with the lowest summed refinement time over the three cases, provided
+  that no case is more than 2% slower than threshold 0 and the evidence window at 60 s loses at
+  most 5%.
+- If no threshold above 0 meets that, record the numbers in an "E7 results" section, don't
+  build it, and go on to E8.
+
+Commit the change with its tests and the numbers ("E7 results").
+
+---
+
+## E8. Re-search a rejected piece merged with its neighbours
+
+**Why.** E6a found fine routes about 1 km further out, inside the ×2 corridor, for 4 of the 9
+rejected regions probed: 15km 21 146–21 638 m (on the reported cascade route) and 19 644–20 397 m
+(coarse attempt), and both hillside regions. The pieces fail because of where they start and
+end (their transition vertices, fixed headings and steep states), not because the area has no
+line. A longer piece between transitions further out can use that room, with no pass-1
+re-solve and no profile change.
+
+The largest expected gain is on hillside-polygon. Its cascade attempt costs 29 056.82 but has
+one rejected stretch (3 782–4 276 m), so the coarse attempt (30 428.52, 0 rejected) is
+reported. If the merged re-search refines that stretch, the cascade attempt wins on
+`refine_score`, about 4.5% cheaper. On 15km it would cut violations on the reported route; the
+route stays `valid_coarse_only` because 19 197–20 175 m and 18 210–18 711 m have no fine route
+nearby (E6a).
+
+### E8a. Measure (no change to `find_routes`)
+
+From the captures (15km, 30km, hillside), replay each attempt's refinement on the current code,
+then for every rejected piece (`planner.rejects`, or `KEPT_BREAKS`) with at least one refined
+neighbour in the same stretch:
+- merge it with 1, then 2 neighbours on each side (only those inside the same stretch, with
+  existing transition vertices as the span's ends, at most ~1 km either side of the rejected
+  piece);
+- run one exact piece search over the span, the same way `_search_piece` runs a piece (fixed
+  headings at both ends, the start state of the composite at the span's start, `goal_state`,
+  the E4b check, the corridor multipliers). Give it the time the refinement had left at the end
+  of that attempt, and record what that was;
+- record per span: status, cost against the composite it would replace (refined neighbours +
+  the kept-coarse piece), whether the new composite passes `describe_route`, the fine-check
+  violations before and after, the time used, and whether the attempt's `refine_score` would
+  improve and which attempt would then be reported.
+
+Write an "E8 results" section with a table per rejected piece and commit.
+
+### E8 go / no-go
+
+- **E8b, build it** if at least one span refines a rejected piece into an accepted composite
+  (passes `describe_route`, no stretch newly rejected) on any of the three cases, and does it
+  within the time the refinement had left. Placement: after a stretch's pieces are merged (serial
+  loop and `merge_pieces` alike), for each rejected piece with a refined neighbour and time left
+  before the refinement deadline, re-search the smallest span that E8a found to work best
+  (a module constant for how many neighbours, `REFINE_MERGE_NEIGHBOURS`, and the ~1 km cap,
+  `REFINE_MERGE_SPAN_M`), at most once per rejected piece. Keep the merged result only if the
+  composite passes `describe_route` and the stretch's `refine_score` improves; otherwise the
+  pieces stay as they were. The span's record says which pieces it replaced (`merged`).
+- Otherwise, stop after the E8 results commit and report.
+
+---
+
+## E7/E8 acceptance (only if E7 or E8b was built)
+
+All six cases, 600 s warm, `workers = auto`, the `memory_limit_mb = 12000` config copy, the
+throughput check before each, against E5 acceptance (or the E5 review re-runs, where they exist).
+- Exact pieces: none costlier.
+- Routes may change only where E8b refined a rejected piece; explain each, with its
+  `refine_score` before and after. Hillside's cascade attempt winning is the expected case.
+- Targets: 5km's wall time back to E4's level or below (E7); fewer rejected pieces or
+  fine-check violations on at least one case (E8b); no case newly failing the fine check.
+- Wall time at most ~10% above E5 acceptance on any case where no route changes; where E8b
+  changed the route, report the extra time, and stop if it exceeds ~25%.
+
+Then `/code-review high` over the E7 and E8 commits, applying confirmed correctness fixes.
+
+---
+
 ## Left out on purpose
 
 - **A larger refinement budget:** direct run-time cost.
+- **Switching to a harder profile when the fine data block a stretch** (after E6). It is the
+  only change that could make 15km-slocan-valley pass the fine check, but it changes what is
+  offered: a route the user's chosen profile does not allow. Today's escalation applies only when
+  no route exists at all. Until the user decides otherwise, `valid_coarse_only` and its warning
+  remain the honest answer there.
+- **Part C (GPU)** (re-scoped in E6): at most ~30% of 15km's wall time and no route changes;
+  deferred until wall time on long refinements matters after E7.
 - **An adaptive area** (start small, widen and re-run when the best route comes near the edge):
   it fits the area best, but every widening costs a re-run. EA's length-scaled limit covers the
   cases measured, and the `area_sufficient` warning already flags a route that may be limited.
