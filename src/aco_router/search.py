@@ -18,10 +18,12 @@ VISITS_SIDE = 256
 FRONTIER_POINTS = 500
 # Edge tables (kernels.build_tiles, or build_tiles_serial on one thread): cells per tile side,
 # the pool cap (scaled down to a quarter of a lower memory limit; past it tiles are measured
-# directly) and the smallest grid that uses them.
+# directly), the smallest grid that uses them and the expansions a search measures directly before
+# it turns them on (plan step E7: a short search spends most of its time building tiles).
 EDGE_TILE = 64
 EDGE_TABLE_MAX_MB = 2048
 EDGE_TABLE_MIN_CELLS = 20_000
+EDGE_TABLE_AFTER = 20_000
 
 
 def edge_entry_bytes(n_words):
@@ -380,7 +382,7 @@ def search(terrain, start, goal, limits, weights, *,
            cancelled=lambda:False, progress=lambda info:None, corridor=None,
            heuristic=True, incumbent=None, candidate=lambda segments,metrics:None, heuristic_weight=1.,
            start_heading=None, goal_heading=None, start_state=(0, 0), goal_state=None, live=None, forbid=None, h_field=None, use_tables=None,
-           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None, threads=None, dominance=True):
+           rss_limit_mb=None, memory_event=None, memory_pool=None, time_up=None, threads=None, dominance=True, tables_after=None):
     """A* from start to goal cells.
 
     start_heading/goal_heading (lattice heading indices) fix the direction at either end;
@@ -392,7 +394,10 @@ def search(terrain, start, goal, limits, weights, *,
     never claims optimality. live(visits, partial_points) is called at
     most every LIVE_VIEW_S with the explored-area counts and the leading partial route.
     use_tables (private, for tests) forces edge tables on or off; by default grids of at least
-    EDGE_TABLE_MIN_CELLS use them. Either way the search is identical (result.edge_tables says which ran).
+    EDGE_TABLE_MIN_CELLS use them once the search has expanded EDGE_TABLE_AFTER states (measuring every edge
+    directly until then; tables_after, private, overrides the count, which is 0 when use_tables is True). Either
+    way the search is identical (result.edge_tables says which ran, after the count and from_expanded where the
+    tables came on).
     memory_limit_mb bounds the search's own arrays (hash table, heap and edge tables); the process
     RSS is checked against rss_limit_mb (default memory_limit_mb), a safety valve for searches that
     run side by side: when it trips, memory_event (a threading.Event shared by them) is set, and
@@ -478,6 +483,10 @@ def search(terrain, start, goal, limits, weights, *,
     else:
         share_mb = memory_pool.share_mb if memory_pool is not None else memory_limit_mb
         tables, reason = _EdgeTables((rows,cols),n_edges,EDGE_TILE,min(EDGE_TABLE_MAX_MB,share_mb/4),kernels.steep_words(arrays["e_len"])), None
+    # Tables come on once the search has expanded `after` states; until then every edge is measured. Chunks stop at
+    # the count, so the switch does not depend on timing (and, tables being exact, never changes the search).
+    after = int(tables_after if tables_after is not None else 0 if use_tables else EDGE_TABLE_AFTER) if tables else 0
+    switched_at = None
     e_dist = kernels.edge_dists(arrays["px"],arrays["py"],arrays["e_start"],arrays["e_len"]) if tables else np.zeros(1)
     pending = np.full(64,-1,np.int64)
     no_index = np.zeros((1,1),np.int32)
@@ -519,14 +528,18 @@ def search(terrain, start, goal, limits, weights, *,
                 live(visits.copy(),decimate(points))
                 last_live = time.monotonic()
             tick = time.monotonic()
-            status = kernels.astar_chunk(budget,store.keys,store.g,store.parent,store.edge,store.hf,store.hg,store.hk,store.hs,scalars,
+            if tables and switched_at is None and result.expanded >= after:
+                switched_at = result.expanded
+            tabled = switched_at is not None
+            chunk = budget if tabled or not tables else max(1,min(budget,after-result.expanded))
+            status = kernels.astar_chunk(chunk,store.keys,store.g,store.parent,store.edge,store.hf,store.hg,store.hk,store.hs,scalars,
                                          elevation,terrain.blocked,terrain.streams,gx,gy,float(terrain.dx),float(terrain.dy),mask,corridor is not None,
                                          arrays["h_start"],arrays["h_count"],arrays["e_dr"],arrays["e_dc"],arrays["e_nh"],arrays["e_start"],arrays["e_len"],
                                          arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],limit_array,weight_array,
                                          goal[0],goal[1],float(heuristic_weight),bool(heuristic),dims,max_edges,float(store.load),
                                          int(goal_h),int(goal_state[0]) if goal_state is not None else -1,
                                          int(goal_state[1]) if goal_state is not None else 0,visits,lidar,forbid,hfield,h_field is not None,
-                                         tables is not None,tables.tile if tables else 1,tables.index if tables else no_index,
+                                         tabled,tables.tile if tables else 1,tables.index if tables else no_index,
                                          tables.ok if tables else np.zeros(1,np.uint8),tables.cost if tables else np.zeros(1),
                                          tables.bits if tables else np.zeros((1,1),np.uint64),e_dist,pending,
                                          store.fkeys,store.fsr,store.fg,bool(dominance),store.front_open)
@@ -585,7 +598,10 @@ def search(terrain, start, goal, limits, weights, *,
             memory_pool.release(token)
     if corridor is not None and result.status=="infeasible":
         result.status = "corridor_exhausted"
-    result.edge_tables = tables.record() if tables else {"used":False,"reason":reason}
+    if tables and switched_at is None:
+        tables, reason = None, f"ended before {after} expansions"
+    result.edge_tables = (tables.record() | {"after":after,"from_expanded":switched_at} if tables else
+                          {"used":False,"reason":reason} | ({"after":after} if reason.startswith("ended") else {}))
     result.table_load = store.load
     result.runtime_s = time.monotonic()-began
     result.peak_memory_mb = max(peak,process.memory_info().rss/1024**2)

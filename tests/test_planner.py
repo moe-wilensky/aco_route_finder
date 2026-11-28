@@ -1996,10 +1996,17 @@ def test_edge_tables_reproduce_the_planner(obstacle_settings, monkeypatch):
     measured = find_routes(settings)
     monkeypatch.setattr(search_module, 'EDGE_TABLE_MIN_CELLS', 0)
     monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_AFTER', 0)
     tabled = find_routes(settings)
     assert [(r['cost'], r['coordinates']) for r in measured['routes']] == [(r['cost'], r['coordinates']) for r in tabled['routes']]
     assert measured['search']['expanded'] == tabled['search']['expanded']
     assert not measured['model']['edge_tables']['used'] and tabled['model']['edge_tables']['used']
+    # Plan step E7: tables that come on partway through every search give the same result again.
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_AFTER', tabled['search']['expanded']//2)
+    later = find_routes(settings)
+    assert [(r['cost'], r['coordinates']) for r in later['routes']] == [(r['cost'], r['coordinates']) for r in tabled['routes']]
+    assert later['search']['expanded'] == tabled['search']['expanded']
+    assert later['model']['edge_tables']['after'] == tabled['search']['expanded']//2
 
 
 def test_live_view_does_not_change_the_table_search(monkeypatch):
@@ -2091,6 +2098,44 @@ def test_table_search_is_the_same_on_one_and_many_threads(numba_threads, monkeyp
             tabled = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, **kwargs)
             assert tabled.edge_tables['threads'] == threads
             _same_search(measured, tabled)
+
+
+@pytest.mark.parametrize('case', list(_table_cases()))
+def test_tables_that_come_on_partway_give_the_same_search(case, numba_threads, monkeypatch):
+    # Plan step E7: the search measures every edge until it has expanded `after` states, then uses tables; the switch
+    # falls exactly on the count (chunks stop there) and changes nothing, on serial and parallel builds alike.
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    terrain, start, goal, c, w, kwargs = _table_cases()[case]
+    measured = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=False, **kwargs)
+    assert measured.expanded > 2
+    for threads in (1, 4):
+        numba_threads(threads)
+        for after in (0, 1, measured.expanded//2, measured.expanded-1):
+            switched = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, tables_after=after, **kwargs)
+            _same_search(measured, switched)
+            assert switched.pruned == measured.pruned
+            assert switched.edge_tables['used'] and switched.edge_tables['after'] == after
+            assert switched.edge_tables['from_expanded'] == after and switched.edge_tables['threads'] == threads
+    # A search that ends first never builds a tile and says so.
+    never = search(terrain, start, goal, c, w, time_limit_s=120, use_tables=True, tables_after=measured.expanded+1, **kwargs)
+    _same_search(measured, never)
+    assert never.edge_tables == {'used': False, 'reason': f'ended before {measured.expanded+1} expansions', 'after': measured.expanded+1}
+
+
+def test_edge_table_after_is_the_default_switch(monkeypatch):
+    # By default (use_tables None, a grid of at least EDGE_TABLE_MIN_CELLS) the switch is EDGE_TABLE_AFTER; forcing
+    # tables on (use_tables True) starts them at once; small grids stay as before.
+    terrain, start, goal, c, w, _ = _table_cases()['obstacle']
+    measured = search(terrain, start, goal, c, w, use_tables=False)
+    monkeypatch.setattr(search_module, 'EDGE_TILE', 8)
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_MIN_CELLS', 0)
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_AFTER', 10)
+    default = search(terrain, start, goal, c, w)
+    assert default.edge_tables['after'] == default.edge_tables['from_expanded'] == 10
+    assert search(terrain, start, goal, c, w, use_tables=True).edge_tables['after'] == 0
+    _same_search(measured, default)
+    monkeypatch.setattr(search_module, 'EDGE_TABLE_MIN_CELLS', 20_000)
+    assert search(terrain, start, goal, c, w).edge_tables == {'used': False, 'reason': 'grid under 20000 cells'}
 
 
 def test_tables_are_built_serially_without_a_threading_layer(numba_threads, monkeypatch):

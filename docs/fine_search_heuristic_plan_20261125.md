@@ -1016,6 +1016,68 @@ piece-search time per case, and the evidence-window throughput at 20 s and 60 s
 
 Commit the change with its tests and the numbers ("E7 results").
 
+### E7 results (2026-11-27)
+
+Built: `search.EDGE_TABLE_AFTER` (expansions measured directly before tables come on). Each chunk stops at the count, so
+the switch falls exactly on it whatever the timing. `edge_tables` records `after` and `from_expanded`, or
+`{used: false, reason: "ended before N expansions", after: N}` when a search ends first. `use_tables = True` (private)
+starts tables at once; `tables_after` (private) sets the count. Tests:
+- every `_table_cases` case with tables coming on at 0, 1, half and all-but-one of the measured search's expansions,
+  on 1 and 4 build threads: same segments, cost, `expanded` and `pruned`;
+- a search that ends before the count;
+- the default switch;
+- the planner parity test again with the switch at half the best route's expansions.
+
+Suite 242 passed (browser test included).
+
+**Sweep** (`benchmarks/table_after.py`, `.trail-planner/benchmarks/e7-20261127/sweep/`; one replay per process, throughput
+1.27–1.30 M calls/s before each run). It replays the best route's refinement from captures at the saved settings
+(`workers = auto`, `memory_limit_mb = 12000`): 5km is captured from its E5 acceptance run (coarse cost and cascade
+match), 15km and hillside use the E4 captures. The replays reproduce E5 acceptance's attempts, rejected counts and
+costs on all three cases. "Refinement" is the replay's wall time; "piece search" sums the piece searches' own run times
+(lanes overlap):
+
+| Case | Threshold | Refinement s (vs 0) | Piece search s | Build s | Searches with tables |
+|---|---|---|---|---|---|
+| 5km | 0 | 46.5 | 149.8 | 79.5 | 13 / 13 |
+| 5km | 20 k | 44.9 (−3.6%) | 107.1 | 46.8 | 7 / 13 |
+| 5km | 50 k | 45.2 (−2.8%) | 97.8 | 29.2 | 4 / 13 |
+| 5km | 100 k | 46.9 (+0.8%) | 104.0 | 4.8 | 1 / 13 |
+| 5km | 200 k | 46.9 (+0.8%) | 102.7 | 0.0 | 0 / 13 |
+| 15km | 0 | 333.6 | 601.2 | 305.5 | 62 / 62 |
+| 15km | 20 k | 327.5 (−1.8%) | 549.0 | 216.1 | 40 / 62 |
+| 15km | 50 k | 330.0 (−1.1%) | 520.0 | 185.8 | 36 / 62 |
+| 15km | 100 k | 331.7 (−0.6%) | 514.6 | 160.1 | 31 / 62 |
+| 15km | 200 k | 332.2 (−0.4%) | 480.1 | 106.2 | 24 / 62 |
+| hillside | 0 | 167.8 | 538.4 | 283.4 | 50 / 50 |
+| hillside | 20 k | 164.5 (−2.0%) | 521.3 | 227.1 | 34 / 50 |
+| hillside | 50 k | 162.3 (−3.3%) | 519.4 | 215.2 | 31 / 50 |
+| hillside | 100 k | 165.2 (−1.5%) | 536.0 | 205.3 | 28 / 50 |
+| hillside | 200 k | 158.9 (−5.3%) | 533.1 | 178.3 | 25 / 50 |
+
+Summed refinement: 0 → 547.9 s, **20 k → 536.8 s**, 50 k → 537.5 s, 100 k → 543.7 s, 200 k → 538.0 s. Every
+finished piece search (status, `expanded`, cost) is identical to threshold 0's at every threshold, and the reported
+routes are identical.
+
+**Evidence window** (`measure_throughput.py --profile reasonably_fit --resolution 2.09 --table-after N --no-direct`,
+`window/`), expansions per second including builds:
+
+| Backend, search | 0 | 20 k | 50 k | 100 k | 200 k |
+|---|---|---|---|---|---|
+| parallel (15 threads), 20 s | 204 553 | 201 330 (−1.6%) | 197 352 (−3.5%) | 191 854 (−6.2%) | 178 210 (−12.9%) |
+| parallel, 60 s | 215 627 | 211 908 (**−1.7%**) | 211 508 (−1.9%) | 203 765 (−5.5%) | 206 272 (−4.3%) |
+| serial, 20 s | 108 364 | 109 960 (+1.5%) | 105 359 (−2.8%) | 97 737 (−9.8%) | 89 769 (−17.2%) |
+| serial, 60 s | 113 119 | 112 421 (**−0.6%**) | 112 686 (−0.4%) | 110 453 (−2.4%) | 105 412 (−6.8%) |
+
+**Decision (pick rule as written): `EDGE_TABLE_AFTER = 20 000`.**
+- Every threshold above 0 is within 2% of threshold 0 on every case.
+- 20 k has the lowest summed refinement time: −2.0%, a gain about the size of the run-to-run noise.
+- It loses 1.7% (parallel) and 0.6% (serial) on the evidence window at 60 s (≤ 5%).
+- It removes 26–41% of the build time in the replays (5km 79.5 → 46.8 s). The piece searches' own time falls more
+  (5km −29%) than the refinement's wall time does, because the wall is set by the longest lane and the time-limited
+  pieces' budgets.
+- Whether 5km's wall time comes back to E4's level is for the E7/E8 acceptance.
+
 ---
 
 ## E8. Re-search a rejected piece merged with its neighbours

@@ -6,7 +6,8 @@ the search resolution, builds the primitive library for that spacing and turn ra
 expansion rate measuring alone allows. `build` times the edge-table build of a square block of
 --build-tiles tiles around the centre with the backend's builder. With --search-seconds > 0 a timed
 A* search across the window reports the expansion rate actually reached, once measuring every edge
-(`search`) and once with edge tables (`search_tables`).
+(`search`) and once with edge tables (`search_tables`; with --table-after N they come on after N expansions, plan
+step E7; --no-direct skips `search`).
 
 Backends: `serial` builds tables with kernels.build_tiles_serial (one thread), `parallel` with
 kernels.build_tiles on --threads threads (default: workers = auto). `cuda` needs the CUDA builder
@@ -15,7 +16,7 @@ kernels.build_tiles on --threads threads (default: workers = auto). `cuda` needs
 Usage (from the project root):
     .venv/bin/python benchmarks/measure_throughput.py [--tif PATH] [--lat LAT --lon LON]
         [--resolution 2.09] [--radius R (default: the profile's)] [--side-m 2400] [--cells 20000] [--profile advanced]
-        [--backend serial|parallel|cuda] [--threads N] [--build-tiles 16] [--search-seconds 20] [--seed 0]
+        [--backend serial|parallel|cuda] [--threads N] [--build-tiles 16] [--search-seconds 20] [--table-after N] [--no-direct] [--seed 0]
 Writes .trail-planner/benchmarks/measure-<time>.json and prints a summary.
 """
 import argparse
@@ -127,15 +128,16 @@ def time_build(terrain, arrays, constraints, weights, count):
             "valid_pct": round(100*float(out[0].mean()), 2)}
 
 
-def time_search(terrain, constraints, weights, seconds, use_tables):
-    """A* between two valid cells near opposite corners, stopped after `seconds`."""
+def time_search(terrain, constraints, weights, seconds, use_tables, tables_after=None):
+    """A* between two valid cells near opposite corners, stopped after `seconds` (tables from tables_after expansions)."""
     rows, cols = terrain.elevation.shape
     free = np.argwhere(~terrain.blocked)
     pick = lambda r, c: tuple(int(v) for v in free[np.argmin((free[:, 0]-r)**2+(free[:, 1]-c)**2)])
     start, goal = pick(rows*.2, cols*.2), pick(rows*.8, cols*.8)
     search(terrain, start, goal, constraints, weights, time_limit_s=.5, use_tables=use_tables)  # compile outside the timing
     began = time.monotonic()
-    result = search(terrain, start, goal, constraints, weights, time_limit_s=seconds, use_tables=use_tables)
+    result = search(terrain, start, goal, constraints, weights, time_limit_s=seconds, use_tables=use_tables,
+                    tables_after=tables_after if use_tables else None)
     elapsed = time.monotonic()-began
     return {"start": list(start), "goal": list(goal), "status": result.status, "expanded": result.expanded,
             "elapsed_s": round(elapsed, 2), "expansions_per_s": round(result.expanded/elapsed), "edge_tables": result.edge_tables}
@@ -155,6 +157,8 @@ def main():
     parser.add_argument("--threads", type=int, help="threads of the parallel backend (default: workers = auto)")
     parser.add_argument("--build-tiles", type=int, default=16, help=f"tiles ({EDGE_TILE}x{EDGE_TILE} cells) in the timed table build")
     parser.add_argument("--search-seconds", type=float, default=20, help="timed A* search; 0 skips it")
+    parser.add_argument("--table-after", type=int, help="expansions the tables search measures directly first (E7; default 0)")
+    parser.add_argument("--no-direct", action="store_true", help="skip the measured search")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=WORK_DIR/"benchmarks")
     args = parser.parse_args()
@@ -195,8 +199,8 @@ def main():
         "environment": {"cpu_count": os.cpu_count(), "numba": numba.__version__, "threading_layer": kernels.threading_layer(),
                         "threads": threads},
         "library": library, "measure": measure, "build": time_build(terrain, arrays, constraints, weights, args.build_tiles),
-        "search": time_search(terrain, constraints, weights, args.search_seconds, False) if args.search_seconds > 0 else None,
-        "search_tables": time_search(terrain, constraints, weights, args.search_seconds, True) if args.search_seconds > 0 else None,
+        "search": time_search(terrain, constraints, weights, args.search_seconds, False) if args.search_seconds > 0 and not args.no_direct else None,
+        "search_tables": time_search(terrain, constraints, weights, args.search_seconds, True, args.table_after) if args.search_seconds > 0 else None,
     }
     args.output.mkdir(parents=True, exist_ok=True)
     out = args.output/f"measure-{time.strftime('%Y%m%d-%H%M%S')}.json"
