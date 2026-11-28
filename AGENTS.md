@@ -10,7 +10,7 @@ Local trail-alignment planner for 5–30 km informal hiking trails in British Co
 
 ## Commands
 - Setup: `python3 -m venv .venv && .venv/bin/pip install -e '.[test]'`
-- Tests: `.venv/bin/python -m pytest` (232 tests; `testpaths=["tests"]`; `tests/conftest.py` sets `TRAIL_PLANNER_OFFLINE=1` so the suite never touches the network). `tests/test_browser.py` skips unless Playwright's Chromium is installed; on this machine run with `PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-1208/*/chrome-headless-shell)`.
+- Tests: `.venv/bin/python -m pytest` (233 tests; `testpaths=["tests"]`; `tests/conftest.py` sets `TRAIL_PLANNER_OFFLINE=1` so the suite never touches the network). `tests/test_browser.py` skips unless Playwright's Chromium is installed; on this machine run with `PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-1208/*/chrome-headless-shell)`.
 - CLI (`trail-planner` script or `.venv/bin/python -m aco_router`), reads `--config config.ini` (or saved settings JSON) from the cwd:
   - `search [--seconds N] [--output DIR]` → `.trail-planner/latest/` (result.json, settings.json, routes.geojson, routes.gpx)
   - `serve [--port 8765]` → http://127.0.0.1:8765

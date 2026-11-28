@@ -137,8 +137,10 @@ def geometry(coarse, segments, settings):
             "cells": cells, "tier_at": tier_at}
 
 
-def sub_line(geo, lo, hi):
-    keep = (geo["line_along"] >= lo-1e-9) & (geo["line_along"] <= hi+1e-9)
+def sub_line(geo, lo, hi, strict=False):
+    """The dense line between lo and hi (m along it); strict: inside them, as refine_with_retries's line block takes it."""
+    along = geo["line_along"]
+    keep = (along > lo) & (along < hi) if strict else (along >= lo-1e-9) & (along <= hi+1e-9)
     return geo["line"][keep]
 
 
@@ -191,6 +193,7 @@ class Replay:
     def __init__(self, cascade):
         self.cascade = cascade
         self.attempts, self.resolves, self.in_repair = [], [], False
+        self.blocked = None  # the previous re-solve's blocked cells (refine_with_retries's restricted terrain accumulates)
         self.real = {n: getattr(planner, n) for n in ("refine_route", "cascade_route", "solve_route", "repair_loops")}
 
     def __enter__(self):
@@ -222,7 +225,8 @@ class Replay:
             self.resolves.append({"after_attempt": last["attempt"], "refine_left_s": last["deadline"]-began, "solve_s": found.runtime_s,
                                   "status": found.status, "cost": found.metrics["objective_cost"] if found.metrics else None,
                                   "crossings": found.metrics["self_crossings"] if found.metrics else None,
-                                  "blocked_cells_added": int((terrain.blocked & ~last["coarse"]["terrain"].blocked).sum())})
+                                  "blocked_cells_added": int((terrain.blocked & ~(last["coarse"]["terrain"].blocked if self.blocked is None else self.blocked)).sum())})
+            self.blocked = terrain.blocked
         return found, tried
 
     def repair_loops(self, terrain, start, goal, settings, found, *args, **kwargs):
@@ -332,10 +336,9 @@ def probe_region(attempt, captured, route_settings, stretch, run, args):
     inner = [t for j, t in enumerate(geo["tier_at"]) if lo <= along[j] <= hi]
     tier = max(set(inner), key=inner.count)
     tiers = planner.refinable_tiers(metadata, settings)
-    info = metadata["tiers"][tier]
     out = {"attempt": attempt["attempt"], "from_m": lo, "to_m": hi, "pieces": [(p["from_m"], p["to_m"], p.get("search_status") or p.get("status"), proven(p)) for p in run],
-           "dataset": info["label"], "stretch_resolution_m": stretch.get("resolution_m"), "combos": []}
-    if tier not in tiers:
+           "dataset": metadata["tiers"][tier]["label"] if tier >= 0 else None, "stretch_resolution_m": stretch.get("resolution_m"), "combos": []}
+    if tier < 0 or tier not in tiers:
         out["skipped"] = "the region's tier is not refinable"
         return out
     reach_far = max(args.extensions)+planner.REFINE_SEARCH_M
@@ -399,7 +402,8 @@ def probe_region(attempt, captured, route_settings, stretch, run, args):
             found = search_module.search(restricted, start_f, goal_f, limits, weights, construction=settings.construction, corridor=corridor,
                                          start_heading=h_start, goal_heading=h_goal, start_state=geo["states"][u],
                                          goal_state=None if v == last else geo["states"][v], heuristic_weight=args.probe_weight,
-                                         time_limit_s=args.probe_seconds, memory_limit_mb=args.probe_memory)
+                                         time_limit_s=args.probe_seconds, memory_limit_mb=args.probe_memory,
+                                         rss_limit_mb=max(args.memory_limit, args.probe_memory))
             row["steep_search"] = {"status": found.status, "expanded": found.expanded, "runtime_s": found.runtime_s,
                                    "cost": found.metrics["objective_cost"] if found.metrics else None,
                                    "tables": (found.edge_tables or {}).get("used"), "build_s": (found.edge_tables or {}).get("build_s")}
@@ -438,7 +442,7 @@ def block(restricted, terrain, records, geo, mode, settings, start, goal):
     bands = []
     for p in rejected_pieces(records):
         m = band_multiplier(p, mode)
-        inner = sub_line(geo, p["from_m"]+2*terrain.dx, p["to_m"]-2*terrain.dx)
+        inner = sub_line(geo, p["from_m"]+2*terrain.dx, p["to_m"]-2*terrain.dx, strict=True)
         if m:
             mask = planner.corridor_mask(sub_line(geo, p["from_m"], p["to_m"]).tolist(), shape, terrain.dx, terrain.dy, settings.corridor_width_m*m)
             blocked |= mask
@@ -452,7 +456,10 @@ def block(restricted, terrain, records, geo, mode, settings, start, goal):
 
 def band_attempts(captured, attempts, route_settings, settings, mode):
     """The coarse route's re-solves from the replay's attempt 0, blocking per mode, within the replay's deadline."""
-    first = next(a for a in attempts if a["attempt"] == "0")
+    first = next((a for a in attempts if a["attempt"] == "0"), None)
+    if first is None:
+        # refine_with_retries returns after a refined cascade route with nothing rejected or unmeasured.
+        return [{"skipped": "no coarse attempt"}]
     terrain, start, goal, solve = captured["terrain"], captured["start"], captured["goal"], captured["solve"]
     coarse = {"terrain": terrain, "metadata": captured["metadata"], "start": start, "goal": goal, "native_m": captured["native"]}
     deadline = time.monotonic()+(first["deadline"]-first["ended"])
@@ -500,7 +507,7 @@ def cascade_band(captured, attempts, route_settings, settings, mode):
     bands = []
     for p in rejected_pieces(att["records"]):
         m = band_multiplier(p, mode)
-        pts = sub_line(geo, p["from_m"], p["to_m"]) if m else sub_line(geo, p["from_m"]+2*mid["terrain"].dx, p["to_m"]-2*mid["terrain"].dx)
+        pts = sub_line(geo, p["from_m"], p["to_m"]) if m else sub_line(geo, p["from_m"]+2*mid["terrain"].dx, p["to_m"]-2*mid["terrain"].dx, strict=True)
         bands.append({"from_m": p["from_m"], "to_m": p["to_m"], "points": pts, "width": route_settings.corridor_width_m*m})
     if not bands:
         return {"skipped": "the cascade attempt has no rejected piece"}
@@ -579,10 +586,16 @@ def newly_rejected(new_records, new_geo, new_meta, old, width):
     return out
 
 
+def usable(name, route):
+    """refine_with_retries's gate: a cascade attempt (today's or banded) competes only when its refined route validates and
+    does not cross itself; coarse attempts always compete."""
+    return not name.startswith("cascade") or (route["validated"] and not route["metrics"]["self_crossings"])
+
+
 def go_numbers(attempts, bands, cascades, route_settings, settings):
     """E6b: does a band re-solve remove a rejected stretch from the reported route (or the attempt that would win)?
-    E6c: does the banded cascade remove one that E6b alone does not?"""
-    today = [(tuple(refine_score(a["records"], a["route"])), a["attempt"], a) for a in attempts]
+    E6c: does the banded cascade remove one that E6b alone does not? A go also needs the winner to validate."""
+    today = [(tuple(refine_score(a["records"], a["route"])), a["attempt"], a) for a in attempts if usable(a["attempt"], a["route"])]
     winner = min(today, key=lambda t: (t[0], t[1] != "cascade"))
     old = proj_lines(winner[2]["records"], winner[2]["geo"], winner[2]["coarse"]["metadata"])
     out = {"today_winner": winner[1], "today_score": list(winner[0])}
@@ -591,11 +604,12 @@ def go_numbers(attempts, bands, cascades, route_settings, settings):
         # Today's re-solves are what E6b replaces: today's cascade attempt and attempt 0, plus the new attempts.
         pool = [(t[0], t[1], t[2]["records"], t[2]["geo"], t[2]["coarse"]["metadata"]) for t in today if t[1] in ("cascade", "0")]
         for name, x in extra:
-            pool.append((tuple(x["score"]), name, x["_route"][1], x["_geo"], x["_meta"]))
-        best = min(pool, key=lambda t: (t[0], t[1] != "cascade"))
+            if usable(name, x["_route"][0]):
+                pool.append((tuple(x["score"]), name, x["_route"][1], x["_geo"], x["_meta"]))
+        best = min(pool, key=lambda t: (t[0], not t[1].startswith("cascade")))
         fresh = newly_rejected(best[2], best[3], best[4], old, width)
-        return {"winner": best[1], "score": list(best[0]), "rejected_removed": winner[0][1]-best[0][1],
-                "newly_rejected": fresh, "go": best[1] != winner[1] and best[0][0] == 0 and best[0][1] < winner[0][1] and not fresh}
+        return {"winner": best[1], "score": list(best[0]), "rejected_removed": winner[0][1]-best[0][1], "newly_rejected": fresh,
+                "go": best[1] != winner[1] and best[0][0] == 0 and best[0][1] < winner[0][1] and not best[0][2] and not fresh}
     for mode, runs in bands.items():
         extra = [(f"band-{mode}-{r['attempt']}", r) for r in runs if "_route" in r]
         out[f"E6b_{mode}"] = judge(extra)
@@ -607,6 +621,7 @@ def go_numbers(attempts, bands, cascades, route_settings, settings):
         both = judge(extra)
         out[f"E6c_{mode}"] = both | {"e6b_alone_rejected": e6b["score"][1], "extra_s": c.get("cascade_s", 0)+c.get("refine_s", 0),
                                      "go": both["winner"].startswith("cascade-band") and both["score"][1] < e6b["score"][1] and both["score"][0] == 0
+                                     and not both["score"][2]
                                      and c.get("cascade_s", 0) <= settings.time_limit_s and not both["newly_rejected"]}
     return out
 

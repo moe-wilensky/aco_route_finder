@@ -3085,3 +3085,37 @@ def test_a_reach_check_without_a_verdict_leaves_the_searches_as_before(two_tier,
     off = find_routes(settings)
     strip = lambda pieces: [{k: v for k, v in p.items() if k not in ('reach', 'reach_s', 'runtime_s', 'field_s')} for p in pieces]
     assert strip(_refined_pieces(unsure)) == strip(_refined_pieces(off)) and unsure['routes'][0]['cost'] == off['routes'][0]['cost']
+
+
+def _reroute_check():
+    import sys
+    path = str(Path(__file__).resolve().parents[1]/'benchmarks')
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import reroute_check
+    return reroute_check
+
+
+def test_reroute_check_judges_attempts_as_refine_with_retries_does(monkeypatch):
+    """E5 review: a cascade attempt competes only with a validated, uncrossed refined route; a go needs a validated
+    winner; a replay without a coarse attempt (the refined cascade route had nothing rejected) skips the band runs;
+    today's line block takes the line strictly inside the piece's ends."""
+    rc = _reroute_check()
+    monkeypatch.setattr(rc, 'proj_lines', lambda *a: [])
+    monkeypatch.setattr(rc, 'newly_rejected', lambda *a: [])
+    route = lambda validated, cost, crossings=0: {'validated': validated, 'cost': cost, 'metrics': {'self_crossings': crossings}}
+    rejected = [{'status': 'infeasible on finer data', 'pieces': [{'status': 'infeasible'}]}]
+    unmeasured = [{'status': 'kept', 'unmeasured': True}]
+    frame = {'geo': None, 'coarse': {'metadata': None}}
+    attempts = [{'attempt': 'cascade', 'records': [], 'route': route(False, 1.)} | frame,
+                {'attempt': '0', 'records': rejected, 'route': route(True, 2.)} | frame]
+    assert rc.go_numbers(attempts, {}, {}, Settings(), Settings())['today_winner'] == '0'
+    crossed = [{'attempt': 'cascade', 'records': [], 'route': route(True, 1., crossings=1)} | frame, attempts[1]]
+    assert rc.go_numbers(crossed, {}, {}, Settings(), Settings())['today_winner'] == '0'
+    band = lambda validated: {'attempt': 1, 'score': [0, 0, not validated, 3.], '_route': (route(validated, 3.), [], []), '_geo': None, '_meta': None}
+    assert not rc.go_numbers(attempts, {'proven': [band(False)]}, {}, Settings(), Settings())['E6b_proven']['go']
+    assert rc.go_numbers(attempts, {'proven': [band(True)]}, {}, Settings(), Settings())['E6b_proven']['go']
+    assert rc.go_numbers([attempts[1] | {'records': unmeasured}], {}, {}, Settings(), Settings())['today_score'][0] == 1
+    assert rc.band_attempts(None, [{'attempt': 'cascade'}], None, None, 'proven') == [{'skipped': 'no coarse attempt'}]
+    geo = {'line': np.arange(8.).reshape(4, 2), 'line_along': np.array([0., 1., 2., 3.])}
+    assert len(rc.sub_line(geo, 1., 2.)) == 2 and len(rc.sub_line(geo, 1., 2., strict=True)) == 0
