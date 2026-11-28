@@ -38,6 +38,11 @@ E8 → review. E7 comes before E8 because it changes how fast short searches run
 measurement should see that. Part C stays deferred; switching profile on fine-data blockage is
 not built (see "Left out").
 
+**Fourth follow-up (added 2026-11-28, after the E7/E8 stop):** E9 (record what merges and
+discarded routes cost, cap a merge's time, reuse a failed span's verdict across routes if the
+inputs are identical, break `refine_score` ties by rejected length) → E9 acceptance → the
+review over E7, E8 and E9.
+
 ---
 
 ## Why
@@ -1302,6 +1307,77 @@ acceptance:
     re-solve take 667 s instead of 160 s; its piece searches total 532 s against 144 s. The result keeps no
     refinement records for a discarded route, so this run cannot split that between merges and other changes.
 - **Not done (stop rule):** the `/code-review high` over the E7 and E8 commits. No fix was attempted.
+
+---
+
+## E9. Bound the merged re-searches (added 2026-11-28, after the E7/E8 stop)
+
+**Decision.** Keep E7 and E8b. E8b gives the largest route-quality gain of Part E: 15km passes
+the fine check for the first time, and hillside is cheaper and 56% faster. Its cost is failed
+merges, which use their whole share of the time left. The merges split cleanly by outcome
+(E8a and acceptance):
+- **every kept merge** took 7–72 s (search time 11–17 s in acceptance);
+- **every failed merge** took 223–481 s, because its budget is the serial share
+  (span length / (span length + length still to refine)) × time left, and on a route's last
+  refinable stretch (30km's 0–817 m) that is nearly all of it.
+
+On 30km all three routes (ranks 1, 3 and 4) tried the same span, 0–817 m, and each spent
+223–262 s on it. 15km's +500 s lies in the discarded alternative's refinement, which the
+result does not record.
+
+Also record that `merge_attempts[].runtime_s` holds only the last corridor's search time (30km:
+69.7 s of a 225 s try), so it understates a try's cost.
+
+### E9a. Record what a merge and a discarded route cost
+
+- Each `merge_attempts[]` entry gets `elapsed_s`: the wall time of the whole try (every corridor,
+  `piece_field`, the E4b check). Keep `runtime_s` as it is.
+- Each `screen.discarded[]` entry that was refined gets its refinement attempts' summary under
+  `refinement` (the same records `routes[].search.refinement` holds), so a discarded route's
+  time is visible.
+- Re-run 15km-slocan-valley once (600 s, the usual config copy and throughput check) and split
+  its discarded alternative's 667 s into merges, piece searches, re-solves and the rest.
+- Check whether 30km's three tries of span 0–817 m had identical search inputs: fine grid and
+  tier, span cut vertices, headings, start and goal states, and the line the corridor is built
+  from.
+
+### E9b. Cap a merge's time
+
+`budget = min(serial share × time left, REFINE_MERGE_MAX_SHARE × time_limit_s)`. Pick
+`REFINE_MERGE_MAX_SHARE` from {0.05, 0.10, 0.15}: the smallest whose cap at 600 s is at least
+every kept merge's `elapsed_s` in E8a and in the E9a run, with 25% to spare. With today's
+numbers (72 s longest kept) that is 0.15 (90 s); record the choice and the numbers.
+
+### E9c. Reuse a failed span's verdict across routes (only if E9a shows identical inputs)
+
+When a merge with exactly the same search inputs (E9a's list, as a key) already failed in this
+run, the next route's try records `reused: true` with that verdict and does not search. A kept
+merge is never reused as a route (each route re-runs a kept span itself). Tested: identical
+inputs reuse; any input that differs searches.
+
+### E9d. Break a tie on rejected stretches by rejected length
+
+`refine_score` becomes (unmeasured stretches, rejected stretches, **rejected length**, not
+validated, cost), where rejected length is the summed length (m) of the pieces `rejects` is true
+for. In E8a, a refined coarse attempt would have tied with the cascade attempt on rejected
+stretches, and the tie by cost would have reported it with 75 fine-check violations instead of
+14. Fewer metres that break the profile's limits on the fine data are worth more than a lower
+cost. Update `AGENTS.md` and the cascade's docstring where they spell out `refine_score`.
+
+### E9 acceptance
+
+All six cases, 600 s warm, `workers = auto`, the `memory_limit_mb = 12000` config copy, the
+throughput check before each, against E5 acceptance (routes and wall time) and the stopped
+E7/E8 acceptance (to show what the caps recover).
+- Expected: 15km's and hillside's routes as in the E7/E8 acceptance (the kept merges fit the
+  cap); 30km's route unchanged.
+- Wall time: at most ~10% above E5 acceptance where the route is unchanged, at most ~25% above
+  where a merge changed it.
+- No exact piece costlier; no case newly failing the fine check; any route that E9d changes is
+  explained with its `refine_score` before and after.
+
+Then `/code-review high` over the E7, E8 and E9 commits (b904ea2..HEAD), applying confirmed
+correctness fixes, and write "E9 results".
 
 ---
 
