@@ -645,6 +645,11 @@ REFINE_STOP_STATUSES = ("time_limit", "memory_limit", "cancelled")
 # gets at most REFINE_REACH_SHARE of the piece's time left, so the searches keep the rest when it gives no verdict.
 REFINE_REACH_CHECK = True
 REFINE_REACH_SHARE = .5
+# After a stretch's pieces, each rejected piece (rejects) with a refined neighbour in the stretch is searched once more
+# merged with up to REFINE_MERGE_NEIGHBOURS pieces on either side (no more than REFINE_MERGE_SPAN_M beyond it on each
+# side), between the stretch's existing cut vertices further out, replacing them only when it refines (E8b). 0: off.
+REFINE_MERGE_NEIGHBOURS = 2
+REFINE_MERGE_SPAN_M = 1000
 # Status of a piece left at the coarse spacing although the fine data show its coarse line breaking a limit.
 KEPT_BREAKS = "kept coarse (breaks limit on finer data)"
 # coarse_line_on_fine_data of a coarse line that holds on the fine data but ends where no continuation is safe; not a limit break.
@@ -786,10 +791,10 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
                      native_m=majority_native(metadata,tier_at[i:j+1],coarse["native_m"]),resolution_m=metadata["resolution_m"],
                      refined=coarse.get("refined",False),grid="intermediate" if coarse.get("refined") else "coarse")
     def compose(accepted, cursor, extra=(), tail=True):
-        """accepted pieces (ending at vertex cursor), then extra (entry, piece, exit) with coarse gaps, then the coarse rest."""
+        """accepted pieces (ending at vertex cursor), then extra (entry, piece, exit) in route order with coarse gaps, then the coarse rest."""
         pieces = list(accepted)
         position = cursor
-        for entry,piece,exit_ in extra:
+        for entry,piece,exit_ in sorted(extra,key=lambda t:t[0]):
             if entry > position:
                 pieces.append(coarse_piece(position,entry))
             pieces.append(piece); position = exit_
@@ -908,6 +913,10 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
                                        progress,live_for(fine_terrain,meta_f),f"refining {info['label']} stretch {km}",later_m=remaining_length)
             cut_short = merge_pieces(pairs,outcomes,search_piece,keep,lambda u,piece,v: compose(accepted,cursor,new+[(u,piece,v)]),
                                      new,settings,metadata,stretch_end,cancelled)
+        if REFINE_MERGE_NEIGHBOURS and not cut_short:
+            merge_rejected(record,pairs,new,checks,search_piece,along,deadline,remaining_length,cancelled,progress,
+                           lambda u,v,piece: stage(f"{info['label']} merged piece {along[u]/1000:.2f}–{along[v]/1000:.2f} km at {fine_res:.3g} m",
+                                                   to_wgs84([p for s in piece.segments for p in s.points[::4]],meta_f)))
         failed = [o for o in record["pieces"] if o.get("status")!="refined"]
         if cut_short:
             record["unmeasured"] = True
@@ -1046,6 +1055,54 @@ def parallel_pieces(pairs, lengths, search_piece, settings, workers, deadline, s
     phase = lambda done,running: f"{label}: {sum(o is not None for o in outcomes)}/{len(pairs)} pieces searched, {len(running)} running"
     parallel_tasks([list(range(m,len(pairs),workers)) for m in range(workers)],lane,settings,workers,cancelled,progress,live,phase,"piece")
     return outcomes
+
+
+def merge_rejected(record, pairs, new, checks, search_piece, along, deadline, later_m, cancelled, progress, stage):
+    """E8b, after a stretch's pieces (serial loop or merge_pieces): each rejected piece (rejects) with a refined neighbour
+    in the stretch, in route order and at most once each, is searched again merged with up to REFINE_MERGE_NEIGHBOURS
+    pieces on either side (none more than REFINE_MERGE_SPAN_M beyond it), as one piece between the outer cut vertices
+    (search_piece with the stretch's other fine pieces as `new`: barrier and composite), on the serial loop's share of
+    the time left, span length / (span length + later_m). When it refines (its composite passed describe_route) and the
+    stretch then has fewer rejected pieces, it replaces the pieces it spans (its record's merged lists them, and `new`
+    holds it in their place); otherwise they stay as they were. Every try is recorded in record["merge_attempts"]."""
+    cuts = list(pairs)
+    tried = set()
+    while True:
+        pieces = record["pieces"]
+        todo = [i for i,p in enumerate(pieces) if rejects(p) and cuts[i] not in tried
+                and any(0 <= j < len(pieces) and pieces[j].get("status")=="refined" for j in (i-1,i+1))]
+        if not todo or cancelled() or time.monotonic() >= deadline:
+            return
+        i = todo[0]
+        tried.add(cuts[i])
+        lo, hi = max(0,i-REFINE_MERGE_NEIGHBOURS), min(len(pieces)-1,i+REFINE_MERGE_NEIGHBOURS)
+        while lo < i and along[cuts[i][0]]-along[cuts[lo][0]] > REFINE_MERGE_SPAN_M+1e-6:
+            lo += 1
+        while hi > i and along[cuts[hi][1]]-along[cuts[i][1]] > REFINE_MERGE_SPAN_M+1e-6:
+            hi -= 1
+        if lo == hi:
+            continue
+        u, v = cuts[lo][0], cuts[hi][1]
+        others = [t for t in new if not (t[0] >= u and t[2] <= v)]
+        length = along[v]-along[u]
+        budget = max(0.,deadline-time.monotonic())*min(length/max(length+later_m,1e-9),1.)
+        progress({"phase":f"re-searching {along[u]/1000:.2f}–{along[v]/1000:.2f} km as one piece around a rejected piece"})
+        outcome = search_piece(u,v,budget,others)
+        replaced = [{k:p.get(k) for k in ("from_m","to_m","status")} for p in pieces[lo:hi+1]]
+        before = sum(map(rejects,pieces))
+        after = before-sum(map(rejects,pieces[lo:hi+1]))
+        kept = outcome.get("piece") is not None and outcome["status"]=="refined" and after < before
+        record.setdefault("merge_attempts",[]).append({k:outcome.get(k) for k in ("from_m","to_m","status","reason","corridor_multiplier",
+                                                                                   "expanded","runtime_s","reach","weighted")}
+                                                      | {"replaces":replaced,"budget_s":budget,"kept":kept})
+        if not kept:
+            continue
+        piece = outcome["piece"]
+        piece.seam_slope_diff_pct = max(checks[u][1],checks[v][1])
+        record["pieces"][lo:hi+1] = [{k:x for k,x in outcome.items() if k!="piece"}|{"merged":replaced}]
+        cuts[lo:hi+1] = [(u,v)]
+        new[:] = sorted(others+[(u,piece,v)],key=lambda t:t[0])
+        stage(u,v,piece)
 
 
 def merge_pieces(pairs, outcomes, search_piece, keep, composite, new, settings, metadata, stretch_end, cancelled):

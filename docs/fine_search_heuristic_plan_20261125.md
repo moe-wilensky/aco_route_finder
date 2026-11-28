@@ -1223,6 +1223,28 @@ with no stretch newly rejected, within the time the refinement had left.
   merged piece that refines always removes at least one rejected piece, so it always improves; the check is kept
   explicitly.
 
+**E8b built** (`planner.merge_rejected`, `REFINE_MERGE_NEIGHBOURS = 2`, `REFINE_MERGE_SPAN_M = 1000`; `compose` now sorts
+its pieces by entry vertex). The merges run after a stretch's pieces (serial loop and `merge_pieces` alike), not when
+the stretch was cut short, in route order, at most once per rejected piece. The kept span's record lists the pieces
+it replaced (`merged`); every try is in the stretch's `merge_attempts` (`replaces`, `budget_s`, `kept`, status).
+
+Tests (serial and parallel lanes), with a spy that rejects one piece:
+- the piece and one, or two, neighbours on each side become one refined piece between the outer cut vertices; the
+  route validates and passes the fine check;
+- a merged search that fails, and one whose composite fails `describe_route`, leave every record and the route as
+  with the merge off.
+
+Suite 245 passed.
+
+Evidence: E7's sweep replay at 20 k with E8b on (`e8b/`, throughput checked before each):
+- **hillside.** The cascade attempt's merge (2 851–4 644 m) clears its stretch, so the cascade attempt is reported
+  with nothing rejected: 30 176.59 (today 30 428.52, −0.83%). No coarse attempt runs, so refinement takes 52 s
+  instead of 164 s.
+- **15km.** Three merges in turn (17 715–19 686, 19 686–21 146, 21 146–22 617 m) clear the cascade attempt's stretch:
+  0 rejected, 96 605.13 (today 97 480.92, −0.90%). Refinement takes 234 s instead of 327 s.
+- **Searches unchanged.** Every finished search that both replays ran is identical in status, `expanded` and cost
+  (hillside 17, 15km 32). The only new searches are the merged spans.
+
 ---
 
 ## E7/E8 acceptance (only if E7 or E8b was built)

@@ -3164,3 +3164,94 @@ def test_reroute_check_judges_attempts_as_refine_with_retries_does(monkeypatch):
     assert rc.band_attempts(None, [{'attempt': 'cascade'}], None, None, 'proven') == [{'skipped': 'no coarse attempt'}]
     geo = {'line': np.arange(8.).reshape(4, 2), 'line_along': np.array([0., 1., 2., 3.])}
     assert len(rc.sub_line(geo, 1., 2.)) == 2 and len(rc.sub_line(geo, 1., 2., strict=True)) == 0
+
+
+# --- E8b: a rejected piece re-searched merged with its neighbours (planner.merge_rejected) ------------------------
+
+def _merge_attempts(result):
+    """Every stretch's merge_attempts in every refinement attempt, removed from the result."""
+    return [m for a in result['search']['refinement'] for s in a['stretches'] for m in s.pop('merge_attempts', [])]
+
+
+def _reject_piece_at(monkeypatch, at_m=600., also_merged=False):
+    """planner._search_piece, but a piece (not a merged span, unless also_merged) whose ends straddle at_m m along the
+    route is rejected without a search, as an exhausted corridor whose coarse line breaks a limit."""
+    from aco_router import planner
+    real = planner._search_piece
+    def spy(u, v, points, headings, states, line, line_along, along, *rest):
+        lo, hi = float(along[u]), float(along[v])
+        if lo < at_m < hi and (also_merged or hi-lo < 1.5*planner.REFINE_PIECE_M):
+            return {'from_m': lo, 'to_m': hi, 'status': 'corridor_exhausted', 'coarse_line_on_fine_data': 'max grade (forced)',
+                    'reason': 'forced', 'expanded': 0, 'runtime_s': 0.}
+        return real(u, v, points, headings, states, line, line_along, along, *rest)
+    monkeypatch.setattr(planner, '_search_piece', spy)
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_a_rejected_piece_is_re_searched_merged_with_its_neighbours(two_tier, numba_threads, monkeypatch, workers):
+    from aco_router import planner
+    if workers > 1:
+        _parallel_layer()
+    monkeypatch.setattr(planner, 'REFINE_PIECE_M', 250)
+    settings = two_tier(workers=workers, time_limit_s=60)
+    _reject_piece_at(monkeypatch)
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 0)
+    off = find_routes(settings)
+    stretch = _stretch(off)
+    statuses = [p['status'] for p in stretch['pieces']]
+    i = statuses.index(planner.KEPT_BREAKS)
+    assert 0 < i < len(statuses)-1 and statuses.count('refined') == len(statuses)-1 and 'merge_attempts' not in stretch
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 1)
+    on = find_routes(settings)
+    merged = _stretch(on)
+    # The rejected piece and one neighbour on each side became one refined piece between their outer cut vertices.
+    assert merged['status'] == 'refined' and len(merged['pieces']) == len(statuses)-2
+    piece = merged['pieces'][i-1]
+    assert piece['status'] == 'refined' and [p['status'] for p in piece['merged']] == ['refined', planner.KEPT_BREAKS, 'refined']
+    assert (piece['from_m'], piece['to_m']) == (stretch['pieces'][i-1]['from_m'], stretch['pieces'][i+1]['to_m'])
+    assert [(a['kept'], a['status']) for a in merged['merge_attempts']] == [(True, 'refined')] and merged['merge_attempts'][0]['budget_s'] > 0
+    route = on['routes'][0]
+    assert route['validated'] and route['fine_check']['passed'] and [p['grid'] for p in route['pieces']].count('fine') == len(statuses)-2
+    assert len(on['search']['refinement']) == 1 and piece['cost'] == pytest.approx(route['cost'])
+    assert sum(route['cost_terms'].values()) == pytest.approx(route['cost'])
+    # Two neighbours (the default) on each side, as far as the stretch reaches.
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 2)
+    wide = _stretch(find_routes(settings))
+    lo, hi = max(i-2, 0), min(i+2, len(statuses)-1)
+    assert wide['status'] == 'refined' and len(wide['pieces']) == len(statuses)-(hi-lo)
+    assert [p['status'] for p in wide['pieces'][lo]['merged']] == statuses[lo:hi+1]
+
+
+def test_a_merged_re_search_that_fails_leaves_the_pieces_as_they_were(two_tier, numba_threads, monkeypatch):
+    from aco_router import planner
+    monkeypatch.setattr(planner, 'REFINE_PIECE_M', 250)
+    settings = two_tier(workers=1, time_limit_s=60)
+    original = planner._search_piece
+    _reject_piece_at(monkeypatch, also_merged=True)
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 0)
+    off = find_routes(settings)
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 1)
+    failed = find_routes(settings)
+    attempts = _merge_attempts(failed)
+    # One try per rejected piece in each refinement attempt (the forced rejection makes pass 1 re-solve around it).
+    assert len(attempts) == len(failed['search']['refinement']) and len({a['from_m'] for a in attempts}) >= 1
+    assert all((a['kept'], a['status']) == (False, 'corridor_exhausted') and len(a['replaces']) == 3 for a in attempts)
+    assert _refinement_view(failed) == _refinement_view(off)
+    # A merged piece whose composite fails describe_route is not kept either.
+    monkeypatch.setattr(planner, '_search_piece', original)
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 2)
+    _reject_piece_at(monkeypatch)
+    real = planner.describe_route
+    def describe_route(pieces, settings_, frame=None):
+        route = real(pieces, settings_, frame)
+        if not isinstance(pieces, planner.Piece) and any(p.grid == 'fine' and len(p.segments) and
+                                                         np.linalg.norm(p.segments[-1].points[-1]-p.segments[0].points[0])*p.metadata['grid_scale_factor'] > 400
+                                                         for p in pieces):
+            route = route | {'validated': False, 'validation_errors': ['a long fine piece']}
+        return route
+    monkeypatch.setattr(planner, 'describe_route', describe_route)
+    rejected = find_routes(settings)
+    attempts = _merge_attempts(rejected)
+    assert attempts and all((a['kept'], a['status'], a['reason']) == (False, 'validation_failed', 'a long fine piece') for a in attempts)
+    monkeypatch.setattr(planner, 'REFINE_MERGE_NEIGHBOURS', 0)
+    assert _refinement_view(rejected) == _refinement_view(find_routes(settings))
