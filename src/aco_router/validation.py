@@ -286,6 +286,9 @@ def check_route(pieces, settings, reported=None):
     worst_grade = worst_side = 0.
     measured = 0.
     ends = []
+    replay = dict.fromkeys(("weighted_distance_m","charged_ascent_m","charged_descent_m","charged_grade_exposure_m",
+                            "road_walk_m","trail_walk_m","skid_walk_m","bush_walk_m"),0.)
+    runs = []
     for number, piece in enumerate(pieces):
         meta = piece["metadata"]
         if len(piece["coordinates"]) < 2:
@@ -295,6 +298,21 @@ def check_route(pieces, settings, reported=None):
         pk = meta.get("grid_scale_factor", 1.)
         pdx, pdy = abs(t.a)/pk, abs(t.e)/pk
         pr, pc = _pixels(piece["coordinates"], meta)
+        if piece.get("walk") is not None:
+            heights, problem = _bilinear(elevation,blocked,pr,pc)
+            if problem:
+                return errors+[problem]
+            local = []
+            if not _walk_replay(piece["walk"],np.column_stack((pc*pdx,pr*pdy)),heights,replay,local):
+                errors.append("blocked walking feature")
+            if runs and local:
+                seam = heights[0]-ends[-1][1]
+                factor = max(runs[-1][2],local[0][2]) if runs[-1][0]==local[0][0] else 1.
+                replay["charged_ascent_m"] += factor*max(0.,seam)
+                replay["charged_descent_m"] += factor*max(0.,-seam)
+            for run in local:
+                if not runs or runs[-1] != run:
+                    runs.append(run)
         row, col = _densify(pr, pc)
         z, problem = _bilinear(elevation, blocked, row, col)
         if problem:
@@ -340,6 +358,114 @@ def check_route(pieces, settings, reported=None):
         step_m = abs(ends[i][0]-ends[i-1][1])
         if step_m > getattr(settings, "seam_tolerance_m", 0.) + SEAM_TOLERANCE_M:
             errors.append(f"junction {i}: elevation step {step_m:.2f} m exceeds seam_tolerance_m")
+    if runs and reported is not None:
+        for key,value in replay.items():
+            if not math.isclose(value,reported.get(key,-1),rel_tol=1e-5,abs_tol=.001):
+                errors.append(f"walking replay mismatch for {key}")
+        if runs != [(r["id"],r["surface"],r["elevation_factor"]) for r in reported.get("surface_segments",[])]:
+            errors.append("walking feature provenance mismatch")
     if reported is not None and not math.isclose(measured, reported["distance_m"], rel_tol=DISTANCE_TOLERANCE, abs_tol=1e-3):
         errors.append(f"reported distance {reported['distance_m']:.1f} m differs from exported geometry {measured:.1f} m")
     return errors
+
+
+def check_drive(edges, cost, settings, origin, ring):
+    """Replay directed geometry and eligible travel independently of path selection."""
+    from .settings import point_in_polygon
+    distance = total = 0.
+    prev = origin
+    if not edges:
+        return False
+    for edge in edges:
+        fid, surface, cls, _, stop, direction = edge.info
+        raw = edge.source_props
+        if str(raw.get("DIGITAL_ROAD_ATLAS_LINE_ID")) != fid:
+            return False
+        if (str(raw.get("ROAD_CLASS") or "unknown").strip().lower() != cls or
+                str(raw.get("ROAD_SURFACE") or "unknown").strip().lower() != surface or
+                str(raw.get("DIRECTION") or "").lower() != direction or
+                str(raw.get("FEATURE_TYPE")).strip().lower() not in ("road","bridge") or
+                str(raw.get("ACCESS","")).lower() in ("restricted","closed","private")):
+            return False
+        if fid in settings.road_blocked_ids or not np.allclose(prev,edge.points[0],rtol=0,atol=1e-6):
+            return False
+        if cls not in ("local","resource","collector","highway","arterial","unclassified","unknown"):
+            return False
+        if surface not in ("paved","loose","rough","unknown"):
+            return False
+        if surface == "rough" and not settings.allow_rough_roads:
+            return False
+        if (surface == "unknown" or cls in ("unknown","unclassified")) and not settings.allow_unknown_roads:
+            return False
+        a,b = edge.interval
+        if not (0<=a<=1 and 0<=b<=1) or (direction=="forward" and a>=b) or (direction=="reverse" and b>=a):
+            return False
+        if ring and any(not point_in_polygon(x,y,ring) for x,y in edge.points):
+            return False
+        source = edge.source
+        distances = np.r_[0.,np.cumsum(np.hypot(*np.diff(source,axis=0).T))]
+        start,end = sorted((a*distances[-1],b*distances[-1]))
+        interior = source[(distances>start+1e-7)&(distances<end-1e-7)]
+        forward = edge.points if a<b else edge.points[::-1]
+        if not np.array_equal(interior,forward[1:-1]):
+            return False
+        for position,pt in ((start,forward[0]),(end,forward[-1])):
+            expected = [np.interp(position,distances,axis) for axis in source.T]
+            tolerance = .500001 if min(position,distances[-1]-position)<1e-6 else 1e-6
+            if math.dist(expected,pt)>tolerance:
+                return False
+        length = sum(math.dist(a,b) for a,b in zip(edge.points,edge.points[1:]))
+        if not math.isclose(length,edge.length,abs_tol=1e-6):
+            return False
+        distance += length
+        factor = {"collector":1., "arterial":1., "highway":1., "local":settings.road_local_factor}.get(cls,settings.road_resource_factor)
+        total += length*factor*getattr(settings,"road_"+surface+"_rate")
+        prev = edge.points[-1]
+    total += max(0.,distance-settings.road_long_drive_threshold_km*1000)*settings.road_long_drive_rate
+    return stop and cls != "highway" and distance<=1000*settings.road_max_drive_km and math.isclose(total,cost,abs_tol=1e-6)
+
+
+def _walk_replay(index, points, heights, totals, runs):
+    """Independent scalar replay over original export chords, before validator densification."""
+    from .road_walking import HEADER, STRIDE, BIN
+    data = index.data
+    cols = int(data[10])
+    for i,(a,b) in enumerate(zip(points,points[1:])):
+        dx,dy = b-a
+        d = math.hypot(dx,dy)
+        if d < 1e-10:
+            continue
+        n = max(1,math.ceil(d/2-1e-7))
+        dz = heights[i+1]-heights[i]
+        for j in range(n):
+            x,y = a+(b-a)*((j+.5)/n)
+            key = HEADER+max(0,int(y//BIN))*cols+max(0,int(x//BIN))
+            best = math.inf
+            fid,surface,rate,elev = None,"bush",1.,1.
+            for k in range(int(data[key]),int(data[key+1]),STRIDE):
+                u,v,h,w,radius = data[k:k+5]
+                length = math.hypot(h,w)
+                projected = ((x-u)*h+(y-v)*w)/length
+                if data[k+5] and (projected < -1e-8*length or projected > length*(1+1e-8)):
+                    continue
+                along = min(length,max(0.,projected))
+                distance = math.hypot(x-u-along*h/length,y-v-along*w/length)**2
+                if distance > radius**2+1e-7:
+                    continue
+                candidate = index.labels[int(data[k+7])]
+                if not candidate[2]:
+                    return False
+                if abs(dx*h+dy*w) < math.sqrt(.75)*length*d:
+                    continue
+                if distance < best-1e-7 or (abs(distance-best)<=1e-7 and candidate[3:1:-1]>(elev,rate)):
+                    fid,surface,rate,elev = candidate
+                    best = distance
+            kind = surface if surface in ("bush","trail","skid") else "road"
+            if not runs or runs[-1][:2] != (fid,surface):
+                runs.append((fid,surface,elev))
+            totals[kind+"_walk_m"] += d/n
+            totals["weighted_distance_m"] += d*rate/n
+            totals["charged_ascent_m"] += max(dz,0)*elev/n
+            totals["charged_descent_m"] += max(-dz,0)*elev/n
+            totals["charged_grade_exposure_m"] += dz*dz*elev/(d*n)
+    return True

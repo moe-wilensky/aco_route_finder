@@ -218,3 +218,21 @@ def test_map_workflow(server, page, tmp_path):
         time.sleep(.1)
     else:
         raise AssertionError((sorted(expected - set(client)), events[-5:]))
+
+
+def test_road_options(server, page):
+    page.goto(server)
+    playwright_api.expect(page.locator('#start_lat')).not_to_have_value('')
+    page.click('#roadOptions summary >> nth=0')
+    for key in ('use_roads','prefer_road_walking','walk_skid_tracks','walk_mapped_trails'):
+        assert not page.is_checked('#'+key)
+    page.check('#prefer_road_walking')
+    page.check('#walk_skid_tracks')
+    page.fill('#road_blocked_ids','193, 284')
+    values = page.evaluate('settings()')
+    assert values['walk_skid_tracks'] and not values['walk_mapped_trails'] and not values['use_roads']
+    assert values['walk_skid_factor']==.95 and values['walk_trail_factor']==.5
+    assert values['walk_paved_factor']==.5 and values['walk_road_elevation_factor']==0
+    assert values['road_blocked_ids']==['193','284']
+    page.evaluate('applySettings(settings())')
+    assert page.is_checked('#walk_skid_tracks')

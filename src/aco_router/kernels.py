@@ -16,6 +16,7 @@ build_tiles fills them on numba.get_num_threads() threads; it needs a threading 
 """
 import functools
 import math
+from .road_walking import factors  # centreline-aligned substeps only
 import numba
 import numpy as np
 from numba import njit, prange
@@ -271,11 +272,16 @@ def _measure(r, c, e, elevation, blocked, streams, gx, gy, dx, dy, corridor, use
             if g * 100 > limits[MAX_GRADE] - margin + 1e-6:
                 return bad
             max_grade = max(max_grade, g)
-            distance += d
-            ascent += max(dz, 0.)
-            descent += max(-dz, 0.)
+            rate = elevation_rate = 1.
+            if len(limits) > 7:
+                rate, elevation_rate = factors(limits, ox+px[base+i-1], oy+py[base+i-1], ddx, ddy, d)
+                if rate == 0.:
+                    return bad
+            distance += rate*d
+            ascent += elevation_rate*max(dz, 0.)
+            descent += elevation_rate*max(-dz, 0.)
             side_exp += (s + prev_side) / 2 * d
-            grade_exp += g * g * d
+            grade_exp += elevation_rate*g * g * d
             curve += (pk[base + i] + pk[base + i - 1]) / 2 * d
             if wet[i] and not wet[i - 1]:
                 crossings += 1
@@ -426,11 +432,13 @@ def threading_layer():
 
 
 @njit(cache=True, inline="always")
-def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
+def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct, minimum=0.):
     """Mirror of terrain.lower_bound."""
     h = abs(rise)
     gmax = (max_grade_pct + 1e-6) / 100
     length = max(distance, h / gmax) if gmax > 0 else distance
+    if minimum > 0:
+        return minimum*length*(1-1e-9)
     if w_grade > 0 and h > 0:
         length = max(length, h * math.sqrt(w_grade))
         value = length + w_grade * h * h / length
@@ -613,7 +621,7 @@ def astar_chunk(budget, keys, gvals, pkeys, pedges, hf, hg, hk, hs, scalars,
             hval = 0.
             if use_h:
                 hval = lower_bound(math.hypot((nr - goal_r) * dy, (nc - goal_c) * dx), z_goal - elevation[nr, nc],
-                                   weights[W_GRADE], weights[W_ASCENT], weights[W_DESCENT], limits[MAX_GRADE])
+                                   weights[W_GRADE], weights[W_ASCENT], weights[W_DESCENT], limits[MAX_GRADE], limits[7] if len(limits)>7 else 0.)
                 if use_hfield:
                     hval = max(hval, hfield[nr, nc])
                 hval *= hweight

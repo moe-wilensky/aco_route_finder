@@ -24,6 +24,8 @@ def main(argv=None):
         settings = Settings.from_dict(json.loads(path.read_text())) if path.suffix==".json" else Settings.from_ini(path)
         if args.seconds is not None:
             settings.time_limit_s=args.seconds
+            if settings.use_roads:
+                settings.road_time_limit_s=args.seconds
             settings.validate()
         if args.command=="serve":
             import uvicorn

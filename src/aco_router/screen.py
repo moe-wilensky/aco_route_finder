@@ -68,6 +68,7 @@ def _arrays(terrain, limits, weights, margins):
     c = limits
     # _measure tightens non-LiDAR limits by MARGIN: raise both limits by the LiDAR margin and set MARGIN
     # so non-LiDAR ends at limit + non-LiDAR margin - coarse_grade_margin_pct.
+    from .road_walking import pack
     other, lidar = margins
     limit_array = np.array([c.max_grade_pct+lidar, c.sustained_grade_pct, c.max_steep_m, c.recovery_m, 0.,
                             c.max_side_slope_pct+lidar, c.coarse_grade_margin_pct+lidar-other], float)
@@ -75,7 +76,7 @@ def _arrays(terrain, limits, weights, margins):
                              weights.stream_crossing], float)
     return (np.ascontiguousarray(terrain.elevation), np.ascontiguousarray(terrain.blocked), np.ascontiguousarray(terrain.streams),
             np.ascontiguousarray(terrain.gx), np.ascontiguousarray(terrain.gy), np.ascontiguousarray(terrain.lidar),
-            float(terrain.dx), float(terrain.dy), limit_array, weight_array, *straight_library(float(terrain.dx), float(terrain.dy)))
+            float(terrain.dx), float(terrain.dy), pack(terrain, limit_array), weight_array, *straight_library(float(terrain.dx), float(terrain.dy)))
 
 
 def field(terrain, source, limits, weights, reverse=False, mode=kernels.SUM, margins=SCREEN_MARGIN_PCT):
@@ -89,7 +90,11 @@ def field(terrain, source, limits, weights, reverse=False, mode=kernels.SUM, mar
 
 def fields(terrain, start, goal, limits, weights):
     forward, fp = field(terrain, start, limits, weights)
-    backward, bp = field(terrain, goal, limits, weights, reverse=True)
+    cache = getattr(terrain, "reverse_cache", None)
+    if cache is not None and cache[:3] == (goal, limits, weights):
+        backward, bp = cache[3]
+    else:
+        backward, bp = field(terrain, goal, limits, weights, reverse=True)
     return Fields(forward, backward, fp, bp)
 
 

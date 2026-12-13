@@ -78,7 +78,7 @@ const routeName = r => 'Trail alignment' + (r.escalated_from ? ' · ' + profileN
   ' (escalated from ' + profileName(r.escalated_from) + ')' : '');
 // Route cost components, in equivalent metres; keys follow route.cost_terms.
 const termNames = {
-  distance: 'Length',
+  driving: 'Driving', transfer: 'Transfer', distance: 'Length',
   grade: 'Grade',
   ascent: 'Ascent',
   descent: 'Descent',
@@ -142,11 +142,13 @@ const syncTerrainButton = () => {
   $('terrain').textContent = terrainShown() ? 'Hide terrain overlays' : 'Show terrain overlays'
 };
 map.on('overlayadd overlayremove', syncTerrainButton);
+const roadOverlays = Object.fromEntries(['Driving roads','Walking roads','Mapped trails','Skid tracks','Blocked segments','Candidate stops'].map(k=>[k,L.layerGroup()]));
 const availabilityLayer = L.layerGroup();
 L.control.layers(basemaps, {
   'Hillshade (local DEM)': terrainLayers.hillshade,
   'Slope above limits': terrainLayers.slope,
-  'Data availability (measured)': availabilityLayer
+  'Data availability (measured)': availabilityLayer,
+  ...roadOverlays
 }, {
   collapsed: true
 }).addTo(map);
@@ -219,6 +221,23 @@ function buildFields(group, values) {
 
 function applySettings(settings) {
   defaults = structuredClone(settings);
+  $('roadNumbers').replaceChildren();
+  for (const [key,value] of Object.entries(settings)) {
+    if (!/^(road_|walk_|allow_.*roads|use_roads|prefer_road_walking)/.test(key)) continue;
+    if (typeof value === 'number') {
+      const label = text('label',key.replaceAll('_',' '));
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.step = 'any';
+      input.id = key;
+      label.append(input);
+      $('roadNumbers').append(label);
+    }
+    const input = $(key);
+    if (!input) continue;
+    if (typeof value === 'boolean') input.checked = value;
+    else input.value = Array.isArray(value) ? value.join(', ') : value;
+  }
   for (const key of ['start_lat', 'start_lon', 'end_lat', 'end_lon', 'profile', 'resolution_m', 'buffer_m',
       ...resourceKeys, 'calibration_runs', 'calibration_time_s', 'calibration_resolution_m'
     ]) $(key).value = settings[key];
@@ -246,6 +265,14 @@ function settings() {
     ]) value[key] = Number($(key).value);
   for (const key of ['resolution_m', 'buffer_m']) value[key] = autoNumber($(key).value);
   value.profile = $('profile').value;
+  for (const el of $('roadOptions').querySelectorAll('input')) {
+    if (el.id === 'road_stop') {
+      value.road_stop = el.value.trim() ? el.value.split(',').map(Number) : null;
+      continue;
+    }
+    value[el.id] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) :
+      el.id.endsWith('_ids') ? el.value.split(',').map(x=>x.trim()).filter(Boolean) : el.value.trim();
+  }
   value.alternatives = $('alternatives').checked;
   value.time_limit_s = Number($('minutes').value) * 60;
   value.memory_limit_mb = $('memory_limit_mb').value ? Number($('memory_limit_mb').value) : null;
@@ -857,6 +884,7 @@ function renderCalibration(result) {
 function render(result, {exportable = true, color: routeColor, onMap = true} = {}) {
   routesLayer.clearLayers();
   contextLayer.clearLayers();
+  Object.values(roadOverlays).forEach(layer=>layer.clearLayers());
   $('routes').replaceChildren();
   $('warnings').replaceChildren();
   $('summary').replaceChildren();
@@ -865,6 +893,13 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
   if (result.search) {
     const escalated = result.search.profile !== result.settings?.profile ? ' (' + profileName(result.search.profile) + ')' : '';
     $('summary').append(text('span', 'Route: ' + result.status + escalated, 'chip ' + (result.status === 'valid' ? 'ok' : 'warn')))
+  }
+  if (result.road_search) {
+    const info = result.road_search;
+    $('summary').append(text('span',info.tested+' of '+info.sampled+' stops checked · '+info.coverage+' coverage · '+info.termination,'chip warn'));
+    if (info.origin_offset_m != null) $('summary').append(text('span','Road origin offset '+info.origin_offset_m.toFixed(1)+' m','chip'));
+    const baseline = result.walking_baseline;
+    if (baseline) $('summary').append(text('span','Without driving '+(baseline.metrics.distance_m/1000).toFixed(2)+' km · cost '+Math.round(baseline.cost),'chip'));
   }
   for (const warning of result.warnings || []) $('warnings').append(text('p', warning, 'notice'));
   if (result.recommendation) {
@@ -886,13 +921,65 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
     className: 'viable-region'
   }).addTo(contextLayer);
   for (const [name, layer] of Object.entries(result.layers || {})) {
-    if (layer.status === 'available') L.geoJSON(layer, {
+    if (name === 'osm_trails') {
+      if (layer.status === 'available' && layer.features.length) L.geoJSON(layer, {
+        attribution: '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>',
+        filter: feature => !['no','private','closed','restricted','customers','permit','destination','use_sidepath'].includes(
+          feature.properties.tags.foot ?? feature.properties.tags.access),
+        style: {color:'#8547ba',weight:3,opacity:.8}
+      }).addTo(roadOverlays['Mapped trails']);
+      continue;
+    }
+    if (['available','stale'].includes(layer.status)) L.geoJSON(layer, {
+      onEachFeature: (feature, shape) => {
+        const props = feature.properties || {};
+        const id = String(props.DIGITAL_ROAD_ATLAS_LINE_ID ?? '');
+        if (!id || name !== 'roads') return;
+        const policy = props.walk_policy;
+        const overlay = (group,color) => L.geoJSON(feature,{interactive:false,style:{color,weight:3,opacity:.8}}).addTo(roadOverlays[group]);
+        if (props.drivable) overlay('Driving roads','#2265b4');
+        if (props.blocked_drive || policy?.[0]==='blocked') overlay('Blocked segments','#bb3737');
+        if (policy?.[0]==='trail') overlay('Mapped trails','#8547ba');
+        else if (policy?.[0]==='skid') overlay('Skid tracks','#865432');
+        else if (policy?.[1]) overlay('Walking roads','#18834c');
+        shape.bindPopup(() => {
+          const panel = document.createElement('div');
+          panel.append(text('strong',props.ROAD_NAME_FULL || 'Atlas feature '+id),
+            text('p',[id,props.FEATURE_TYPE, props.ROAD_CLASS, props.ROAD_SURFACE].join(' · ')));
+          if (props.drivable != null) panel.append(text('p', (props.drivable?'Vehicle eligible':'Driving excluded')+
+            (props.stop_candidate?' · candidate stop':'')+(policy?' · '+policy[0]+' · distance ×'+policy[1]+' · elevation ×'+policy[2]:' · no walking preference')));
+          for (const [field,label] of [['road_blocked_ids','Block driving'],
+              ['road_walk_no_discount_ids','Remove walking discount'],['road_walk_blocked_ids','Block pedestrian access']]) {
+            const ids = new Set(settings()[field]);
+            const button = text('button',ids.has(id)? 'Undo · '+label:label,'secondary');
+            button.onclick = () => {
+              if (ids.has(id)) ids.delete(id); else ids.add(id);
+              $(field).value = [...ids].join(', ');
+              shape.closePopup();
+            };
+            panel.append(button);
+          }
+          const select = text('button','Select as starting road','secondary');
+          select.onclick = () => { $('road_origin_id').value = id; shape.closePopup(); };
+          const stop = text('button','Try stop here','secondary');
+          stop.onclick = () => {
+            const at = map.layerPointToLatLng(shape.closestLayerPoint(map.latLngToLayerPoint(shape.getPopup().getLatLng())));
+            $('road_stop').value = at.lng.toFixed(7)+', '+at.lat.toFixed(7);
+            shape.closePopup();
+          };
+          panel.append(select,stop);
+          return panel;
+        });
+      },
       style: {
         color: name === 'streams' || name === 'rivers' || name === 'lakes' ? '#4f8ead' : '#9b9787',
         weight: 1,
         fillOpacity: .12
       }
     }).addTo(contextLayer)
+  }
+  for (const [lon,lat] of result.road_search?.candidate_points || []) {
+    L.circleMarker([lat,lon],{radius:3,color:'#3f7186'}).addTo(roadOverlays['Candidate stops']).bindTooltip('Sampled stop · unverified');
   }
   for (const [i, route] of result.routes.entries()) {
     const color = routeColor || colors[i % colors.length];
@@ -902,6 +989,48 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
       color,
       weight: 5
     }).addTo(target);
+    const runs = route.metrics.surface_segments || [];
+    const walkSections = route.walk_sections || [];
+    const sourceLabels = {dra_road:'Digital Road Atlas road',osm_trail:'OpenStreetMap trail',terrain:'Terrain connector'};
+    const travel = [];
+    if (route.transfer) {
+      const drive = route.legs[0];
+      travel.push(L.polyline(drive.coordinates.map(([x,y])=>[y,x]), {color:'#2265b4',weight:5})
+        .addTo(target).bindTooltip('Drive · access and direction unverified'));
+      L.marker([...route.transfer.coordinates].reverse()).addTo(target).bindTooltip('Candidate stop · parking unverified');
+    }
+    if (walkSections.length) {
+      line.setStyle({opacity:0});
+      const palette = {dra_road:'#18834c',osm_trail:'#8547ba',terrain:'#e37622'};
+      let first = 0;
+      for (const section of walkSections) {
+        let last = first+1;
+        while (last < route.coordinates.length-1 && route.metrics.profile[last][0] < section.to_m-1e-7) last++;
+        const points = route.coordinates.slice(first,last+1).map(([lon,lat]) => [lat,lon]);
+        const attribution = section.source === 'osm_trail' ?
+          '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>' : null;
+        travel.push(L.polyline(points,{color:palette[section.source],weight:5,attribution,
+          dashArray:section.source==='terrain'?'6 5':null}).addTo(target).bindTooltip(sourceLabels[section.source]));
+        first = last;
+      }
+    } else if (runs.length) {
+      line.setStyle({opacity:0});
+      const profile = route.metrics.profile;
+      let j = 0;
+      const interpolate = d => {
+        while (j+1 < profile.length-1 && profile[j+1][0] < d) j++;
+        const t = (d-profile[j][0])/(profile[j+1][0]-profile[j][0]);
+        return route.coordinates[j].map((v,k)=>v+t*(route.coordinates[j+1][k]-v)).reverse();
+      };
+      for (const run of runs) {
+        const points = [interpolate(run.start_m)];
+        while (j+1 < profile.length-1 && profile[j+1][0] < run.end_m) points.push([...route.coordinates[++j]].reverse());
+        points.push(interpolate(run.end_m));
+        const colors = {road:'#18834c',trail:'#8547ba',skid:'#865432',bush:'#e37622'};
+        travel.push(L.polyline(points, {color:colors[run.mode],weight:5,dashArray:run.mode==='skid'?'6 5':null})
+          .addTo(target).bindTooltip(text('span',run.surface+' · '+(run.id || 'off network')+' · distance ×'+run.factor+' · elevation ×'+run.elevation_factor)));
+      }
+    }
     for (const [lon, lat] of route.crossings) L.circleMarker([lat, lon], {
       radius: 5,
       color: '#b85427',
@@ -939,10 +1068,28 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
       (route.validation_errors || []).join('; '), 'notice'));
     const dl = document.createElement('dl'),
       m = route.metrics;
+    const elevationIncomplete = m.elevation_unknown_m > 0;
+    if (walkSections.length) {
+      const totals = {};
+      for (const section of walkSections) totals[section.source] =
+        (totals[section.source] || 0)+section.to_m-section.from_m;
+      card.append(text('p', Object.entries(totals).map(([key,meters]) =>
+        sourceLabels[key]+' · '+Math.round(meters)+' m').join(' / '), 'hint'));
+      const warnings = [...new Set(walkSections.flatMap(section => section.warnings))];
+      if (m.elevation_unknown_m > 0) warnings.push(Math.round(m.elevation_unknown_m)+' m without trail elevation measurements.');
+      if (warnings.length) card.append(text('p',warnings.join('. '),'notice'));
+    }
     for (const [label, value] of [
-        ['Distance', (m.distance_m / 1000).toFixed(2) + ' km'],
-        ['Ascent / descent', m.ascent_m.toFixed(0) + ' / ' + m.descent_m.toFixed(0) + ' m'],
-        ['Maximum grade', m.max_grade_pct.toFixed(1) + '%'],
+        ...(route.transfer ? [['Drive',(route.legs[0].distance_m/1000).toFixed(2)+' km'],
+          ...Object.entries(route.legs[0].surfaces_m).map(([k,v])=>['Drive · '+k,Math.round(v)+' m'])] : []),
+        ...(route.walking_saved_m != null ? [['Walking saved',Math.round(route.walking_saved_m)+' m']] : []),
+        ...(runs.length ? ['road','trail','skid','bush'].map(k=>['Walk · '+k,Math.round(m[k+'_walk_m'])+' m'])
+          .concat([['Charged ascent',Math.round(m.charged_ascent_m)+' m'],['Elevation cost saved',Math.round(m.elevation_cost_saved_m)+' eq m'],
+          ['Distance discount',Math.round(m.distance_m-m.weighted_distance_m)+' eq m']]) : []),
+        ['Walking distance', (m.distance_m / 1000).toFixed(2) + ' km'],
+        ['Ascent / descent', m.ascent_m.toFixed(0) + ' / ' + m.descent_m.toFixed(0) + ' m' + (elevationIncomplete ? ' measured' : '')],
+        ['Maximum grade', m.elevation_unknown_m >= m.distance_m && elevationIncomplete ? 'Unavailable' :
+          m.max_grade_pct.toFixed(1) + '%' + (elevationIncomplete ? ' measured' : '')],
         ['Longest steep section', m.max_steep_m.toFixed(0) + ' m'],
         ['Steep sections', (m.steep_sections || []).length],
         ['Minimum turn radius', m.min_turn_radius_m === null ? 'Straight' : m.min_turn_radius_m.toFixed(1) +
@@ -985,13 +1132,14 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
       card.classList.add('active');
       selectedSections = m.steep_sections || [];
       drawProfile(m.profile, color);
-      if (onMap) line.bringToFront()
+      if (onMap) { line.bringToFront(); travel.forEach(p=>p.bringToFront()); }
     };
     card.onclick = select;
     card.onkeydown = e => {
       if (e.key === 'Enter') select()
     };
     line.on('click', select);
+    travel.forEach(p=>p.on('click',select));
     $('routes').append(card);
     if (i === 0) select()
   }
@@ -1043,8 +1191,8 @@ function drawProfile(profile, color) {
       x1 = 10 + (w - 20) * section.end_m / total;
     ctx.fillRect(x0, 20, Math.max(1, x1 - x0), 110)
   }
-  const lo = profile.reduce((v,p) => Math.min(v,p[1]), Infinity),
-    hi = profile.reduce((v,p) => Math.max(v,p[1]), -Infinity),
+  const lo = profile.reduce((v,p) => p[1] === null ? v : Math.min(v,p[1]), Infinity),
+    hi = profile.reduce((v,p) => p[1] === null ? v : Math.max(v,p[1]), -Infinity),
     distance = profile.at(-1)[0] || 1;
   ctx.strokeStyle = color;
   ctx.lineWidth = 2;
@@ -1052,7 +1200,7 @@ function drawProfile(profile, color) {
   profile.forEach(([d, z], i) => {
     const x = 10 + (w - 20) * d / distance,
       y = 125 - 100 * (z - lo) / (hi - lo || 1);
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)
+    if (z !== null) i && profile[i-1][1] !== null ? ctx.lineTo(x, y) : ctx.moveTo(x, y)
   });
   ctx.stroke();
   ctx.strokeStyle = '#bf783d';
@@ -1062,11 +1210,12 @@ function drawProfile(profile, color) {
   profile.forEach(([d, z, g], i) => {
     const x = 10 + (w - 20) * d / distance,
       y = 125 - 100 * g / maxGrade;
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)
+    if (g !== null) i && profile[i-1][2] !== null ? ctx.lineTo(x, y) : ctx.moveTo(x, y)
   });
   ctx.stroke();
-  $('chartLabel').textContent = 'Elevation ' + lo.toFixed(0) + '–' + hi.toFixed(0) +
-    ' m (route color) · absolute grade 0–' + maxGrade.toFixed(1) + '% (orange) · shaded: sustained steep sections · ' +
+  $('chartLabel').textContent = (Number.isFinite(lo) ? 'Elevation ' + lo.toFixed(0) + '–' + hi.toFixed(0) +
+    ' m (route color) · absolute grade 0–' + maxGrade.toFixed(1) + '% (orange) · shaded: sustained steep sections · ' :
+    'Elevation unavailable · ') +
     (distance / 1000).toFixed(2) + ' km';
 }
 $('save').onclick = () => {

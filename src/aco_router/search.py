@@ -8,6 +8,7 @@ import numba
 import numpy as np
 import psutil
 from . import kernels
+from . import road_walking
 from .terrain import straight, bezier, translated, validate_route, lower_bound
 
 # Seconds between live-view snapshots (explored-area counts and the leading partial route).
@@ -337,7 +338,7 @@ def measure_args(terrain, arrays, limits, weights, corridor=None):
             np.ascontiguousarray(terrain.gy),float(terrain.dx),float(terrain.dy),
             np.ascontiguousarray(corridor,dtype=bool) if corridor is not None else np.ones((1,1),bool),corridor is not None,
             arrays["e_dr"],arrays["e_dc"],arrays["e_start"],arrays["e_len"],arrays["px"],arrays["py"],arrays["psin"],arrays["pcos"],arrays["pk"],
-            np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float),
+            road_walking.pack(terrain, np.array([c.max_grade_pct,c.sustained_grade_pct,c.max_steep_m,c.recovery_m,c.min_turn_radius_m,c.max_side_slope_pct,c.coarse_grade_margin_pct],float)),
             np.array([w.grade,w.ascent,w.descent,w.side_slope,w.curvature,w.stream_crossing],float),
             np.ascontiguousarray(terrain.lidar))
 
@@ -449,7 +450,7 @@ def search(terrain, start, goal, limits, weights, *,
     z_goal = float(terrain.elevation[goal])
     hfield = np.ascontiguousarray(h_field,dtype=float) if h_field is not None else np.zeros((1,1))
     h = lambda row,col: heuristic_weight*max(lower_bound(math.hypot((row-goal[0])*terrain.dy,(col-goal[1])*terrain.dx),z_goal-float(terrain.elevation[row,col]),
-                                                         weights.grade,weights.ascent,weights.descent,limits.max_grade_pct),
+                                                         weights.grade,weights.ascent,weights.descent,limits.max_grade_pct,terrain.walk.minimum if terrain.walk else 0.),
                                              float(hfield[row,col]) if h_field is not None else 0.) if heuristic else 0.
     seeds = [start_heading] if construction and start_heading is not None and start_heading >= 0 else range(n_heading)
     s0, r0 = (int(v) for v in start_state)
@@ -625,6 +626,8 @@ def _cropped(terrain, arrays, limits, weights, corridor):
     args = measure_args(terrain,arrays,limits,weights,corridor)
     elevation,blocked,streams,gx,gy,dx,dy,mask,use_mask = args[:9]
     limit_array, weight_array, lidar = args[-3:]
+    if terrain.walk:
+        limit_array[8:10] = c0*dx, r0*dy
     sub = lambda a: np.ascontiguousarray(a[crop])
     elevation, blocked, streams, gx, gy, lidar = map(sub,(elevation,blocked,streams,gx,gy,lidar))
     mask = sub(mask) if use_mask else mask

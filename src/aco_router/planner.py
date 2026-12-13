@@ -14,6 +14,7 @@ from rasterio.transform import Affine
 from .geodata import MRDEM_PRODUCT as MRDEM_LABEL, acquire_data, aligned_buffer, grid_estimate, prepare_dem, search_bounds, terrain_with_layers, to_wgs84, from_wgs84, cache_key, polygon_mask, _png
 from .search import MemoryPool, SearchResult, search, heading_index, decimate, primitive_keys, reachable, set_threads
 from .settings import AUTO, PROFILES, Constraints, harder_profile
+from . import road_walking
 from .terrain import InvalidRoute, Terrain, advance_steep, bezier, lower_bound, straight, resample, translated, evaluate_segment, self_crossings, steep_sections, validate_route
 from . import kernels, screen, validation
 
@@ -359,7 +360,7 @@ def exit_bound(terrain, start, goal, weights, margin=0., max_grade_pct=math.inf)
             point[other] = min(max(s[other]+t*(mirrored[other]-s[other]),0.),extent[other])
             bound = min(bound,float(np.linalg.norm(point-s)+np.linalg.norm(g-point)))
     rise = float(terrain.elevation[goal])-float(terrain.elevation[start])
-    return lower_bound(bound,rise,weights.grade,weights.ascent,weights.descent,max_grade_pct)
+    return lower_bound(bound,rise,weights.grade,weights.ascent,weights.descent,max_grade_pct,terrain.walk.minimum if terrain.walk else 0.)
 
 
 def proving_margin(terrain, start, goal, weights, cost):
@@ -381,8 +382,8 @@ def edge_distance(points, terrain):
 
 def cost_terms(metrics, weights):
     """The route cost split into its length and each weighted penalty (equivalent metres)."""
-    return {"distance":metrics["distance_m"],"grade":weights.grade*metrics["grade_exposure_m"],"ascent":weights.ascent*metrics["ascent_m"],
-            "descent":weights.descent*metrics["descent_m"],"side_slope":weights.side_slope*metrics["side_exposure_m"],
+    return {"distance":metrics.get("weighted_distance_m", metrics["distance_m"]),"grade":weights.grade*metrics.get("charged_grade_exposure_m", metrics["grade_exposure_m"]),"ascent":weights.ascent*metrics.get("charged_ascent_m", metrics["ascent_m"]),
+            "descent":weights.descent*metrics.get("charged_descent_m", metrics["descent_m"]),"side_slope":weights.side_slope*metrics["side_exposure_m"],
             "curvature":weights.curvature*metrics["curvature_rad"],"stream_crossing":weights.stream_crossing*metrics["stream_crossings"]}
 
 
@@ -433,6 +434,7 @@ def combine(pieces, settings, frame):
     profile, frame_points, seams, coordinates, crossings = [], [], [], [], []
     along = 0.
     for i,(piece,m) in enumerate(zip(pieces,parts)):
+        road_walking.accumulate(metrics,m,along)
         coords = to_wgs84(m["points"],piece.metadata)
         points = np.asarray(m["points"],float)+frame_offset(piece.metadata,frame)
         samples = [[d+along,z,g] for d,z,g in m["profile"]]
@@ -440,7 +442,15 @@ def combine(pieces, settings, frame):
         if i:
             step = samples[0][1]-profile[-1][1]
             metrics["ascent_m"] += max(step,0.); metrics["descent_m"] += max(-step,0.)
-            cost += w.ascent*max(step,0.)+w.descent*max(-step,0.)
+            factor = 1.
+            if "surface_segments" in metrics:
+                left = parts[i-1].get("surface_segments", [])
+                right = m.get("surface_segments", [])
+                if left and right and left[-1]["id"] == right[0]["id"]:
+                    factor = max(left[-1]["elevation_factor"],right[0]["elevation_factor"])
+                metrics["charged_ascent_m"] += factor*max(step,0.)
+                metrics["charged_descent_m"] += factor*max(-step,0.)
+            cost += factor*(w.ascent*max(step,0.)+w.descent*max(-step,0.))
             samples, points = samples[1:], points[1:]
         seams.append(step)
         coordinates.append(coords)
@@ -455,6 +465,9 @@ def combine(pieces, settings, frame):
     metrics.update(max_grade_pct=max(m["max_grade_pct"] for m in parts),max_side_slope_pct=max(m["max_side_slope_pct"] for m in parts),
                    max_steep_m=max(m["max_steep_m"] for m in parts),min_turn_radius_m=min(radii) if radii else None,
                    steep_sections=steep_sections(distances,grades,settings.constraints),self_crossings=len(loops),profile=profile)
+    if "surface_segments" in metrics:
+        metrics["elevation_cost_saved_m"] = sum(getattr(w,k)*(metrics[v]-metrics["charged_"+v])
+            for k,v in (("ascent","ascent_m"),("descent","descent_m"),("grade","grade_exposure_m")))
     return metrics,cost,coordinates,crossings,loops,seams,frame_points
 
 
@@ -465,7 +478,7 @@ def describe_route(pieces, settings, frame=None):
     metrics,cost,per_piece,crossings,loops,seams,_ = combine(pieces,settings,frame)
     coordinates = per_piece[0]+[p for coords in per_piece[1:] for p in coords[1:]]
     errors = validation.check_route([{"coordinates":coords,"elevation":p.terrain.elevation,"blocked":p.terrain.blocked,"metadata":p.metadata,
-                                      "source":p.terrain.source,"lidar":p.terrain.lidar} for p,coords in zip(pieces,per_piece)],settings,metrics)
+                                      "source":p.terrain.source,"lidar":p.terrain.lidar,"walk":p.terrain.walk} for p,coords in zip(pieces,per_piece)],settings,metrics)
     # "profile": the hard limits this geometry was validated against.
     route = {"id":cache_key([[round(v,8) for v in p] for p in coordinates])[:12],"profile":settings.profile,"validated":not errors,"coordinates":coordinates,
              "crossings":crossings,"self_crossings":to_wgs84(loops,frame) if loops else [],"metrics":metrics,
@@ -845,7 +858,7 @@ def refine_route(coarse, settings, segments, layers, deadline, cancelled, progre
             record["reason"] = "the fine grid does not fit the memory budget"
             warnings_.append(f"{info['label']} stretch at {km} kept at {metadata['resolution_m']:g} m: {record['reason']}.")
             continue
-        fine_terrain = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon)
+        fine_terrain = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon,settings)
         offset = frame_offset(metadata,meta_f)
         fine_h = upsample_field(h_field,terrain,fine_terrain,offset) if h_field is not None else None
         def choose(candidates):
@@ -970,7 +983,7 @@ def fine_gate(terrain, metadata, settings, layers, blocked, cancelled=lambda:Fal
         except MemoryError:
             record.update(reason="the fine grid does not fit the memory budget",field_s=time.monotonic()-clock)
             continue
-        fine = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon)
+        fine = terrain_with_layers(dem,meta_f,layers,src,settings.search_polygon,settings)
         offset = frame_offset(metadata,meta_f)
         a, b = fine.cell(points[0]+offset), fine.cell(points[-1]+offset)
         record["resolution_m"] = fine_res
@@ -1355,6 +1368,9 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
     progress, publish = _serialised(progress), _serialised(publish)
     settings = replace(settings,memory_limit_mb=settings.memory_limit_mb or psutil.virtual_memory().available*.6/1024**2)
     began = time.monotonic()
+    user_cancelled = cancelled
+    if settings.use_roads:
+        cancelled = lambda: user_cancelled() or time.monotonic() >= began+settings.road_time_limit_s
     threads = set_threads(settings.worker_count())
     refine_requested = requested.resolution_m==AUTO and not min_resolution_m
     phases = ["whole-area screen: relaxed forward/backward cost fields","incumbent: lattice A* in a band around the best relaxed route",
@@ -1404,13 +1420,110 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         dem,metadata,(start,goal),source = prepare_dem(settings,cancelled)
         if cancelled():
             raise InterruptedError("Cancelled")
-        terrain = terrain_with_layers(dem,metadata,layers,source,settings.search_polygon)
+        terrain = terrain_with_layers(dem,metadata,layers,source,settings.search_polygon,settings)
     except FileNotFoundError as exc:
         return result | {"status":"missing_data","error":str(exc)}
     except MemoryError as exc:
         return result | {"status":"memory_limit","error":str(exc),"recommendation":memory_recommendation(settings,native)}
     except InterruptedError:
-        return result | {"status":"cancelled"}
+        return result | {"status":"cancelled" if user_cancelled() else "time_limit"}
+    if settings.use_roads or settings.prefer_road_walking or settings.road_walk_blocked_ids:
+        from .roads import vehicle
+        # Annotate only the result copy, keeping cached source attributes policy-independent.
+        atlas = layers.get("roads",{})
+        enriched = []
+        for feature in atlas.get("features",[]):
+            props = feature.get("properties") or {}
+            driving = vehicle(props,settings)
+            walk = road_walking.policy(props,replace(settings,walk_mapped_trails=False))
+            enriched.append(dict(feature,properties=dict(props,drivable=bool(driving),
+                                 stop_candidate=bool(driving and driving[4]),
+                                 walk_policy=walk,blocked_drive=str(props.get("DIGITAL_ROAD_ATLAS_LINE_ID")) in settings.road_blocked_ids)))
+        if atlas:
+            layers = dict(layers,roads=dict(atlas,features=enriched))
+    if settings.road_walk_blocked_ids and layers.get("roads",{}).get("status")!="available":
+        return result | {"status":"missing_data","error":"Cannot enforce blocked pedestrian IDs without current road coverage"}
+    if settings.prefer_road_walking:
+        layer = layers.get("roads",{})
+        result["walking_coverage"] = dict(status=layer.get("status","unavailable"),
+                                          retrieved_at=layer.get("retrieved_at"),features=len(layer.get("features",[])))
+        result["warnings"].append("Mapped alignments and access are unverified. Walking discounts affect cost only. Check actual ascent and grade.")
+    network = None
+    if settings.walk_mapped_trails and not cancelled():
+        from . import hybrid, osm
+        trails = layers.get("osm_trails")
+        if trails is None:
+            progress({"phase":"loading OpenStreetMap trails"})
+            trails = osm.load(settings, session, cancelled=cancelled)
+        layers = dict(layers, osm_trails=trails)
+        if trails["status"] == "available":
+            network = hybrid.Network(trails, layers.get("roads", {}).get("features", []), metadata,
+                                     settings, terrain, cancelled)
+        result["mapped_trails"] = {"coverage": trails["status"], "ways": len(trails["features"]),
+                                   "reason": trails.get("reason")}
+        if trails["status"] != "available":
+            reason = trails.get("reason") or "No data was returned"
+            result["warnings"].append(f"OpenStreetMap trails unavailable ({reason}). Using the available terrain and road data.")
+        elif not network.has_trails:
+            result["warnings"].append("No eligible OpenStreetMap trails in the search area.")
+    def foot(config, cell, stop=None, abort=cancelled):
+        seed = dict(result, warnings=list(result["warnings"]), routes=[], model=dict(result["model"]))
+        mapped = None
+        if network is not None and network.completed and not abort():
+            progress({"phase":"joining mapped trails across terrain gaps"})
+            origin = stop if stop is not None else (config.start_lon, config.start_lat)
+            endpoints = from_wgs84([origin, (config.end_lon, config.end_lat)], metadata)
+            report = dict(seed["mapped_trails"])
+            seed["mapped_trails"] = report
+            mapped = hybrid.route(network, terrain, metadata, config, *endpoints, abort, report=report)
+            if mapped and not settings.use_roads:
+                publish(seed | {"status":"searching", "routes":[dict(mapped, rank=1, gap_pct=0.)], "layers":layers})
+        out = _foot(config, requested, terrain, metadata, cell, goal, layers, source, native,
+                    seed, began, refine_requested, abort, progress, (lambda _: None) if settings.use_roads else publish,
+                    () if settings.use_roads or mapped else escalate, stop)
+        if mapped is None:
+            return out
+        out["warnings"].append("Mapped trails were searched with sampled terrain connections. The combined search cannot prove optimality.")
+        priority = lambda route: ((route.get("fine_check") or {}).get("passed") is False,
+                                  route["metrics"].get("elevation_unknown_m", 0.) > 0., route["cost"])
+        candidates = sorted([mapped, *[r for r in out["routes"] if r["id"]!=mapped["id"]]], key=priority)
+        best = candidates[0]
+        ceiling = best["cost"]*(1+config.max_cost_increase_pct/100)
+        out["routes"], shapes = [best], []
+        if config.alternatives and len(candidates)>1:
+            shapes.append(screen.route_shape(from_wgs84(best["coordinates"],metadata),terrain))
+            for route in candidates[1:]:
+                if route["cost"] > ceiling+1e-8:
+                    continue
+                shape = screen.route_shape(from_wgs84(route["coordinates"],metadata),terrain)
+                if any(screen.same_corridor(shape,other,config.alternative_separation_m,config.max_overlap_pct)
+                       for other in shapes):
+                    continue
+                shapes.append(shape)
+                out["routes"].append(route)
+        for rank, route in enumerate(out["routes"], 1):
+            route.update(rank=rank, gap_pct=max(0., 100*(route["cost"]-best["cost"])/max(best["cost"], 1e-12)),
+                         optimal=False)
+        if best is mapped:
+            out["warnings"] = [("Terrain-only comparison. "+warning
+                                if warning.startswith(("Under ", "An 8-direction grid search", "No route under"))
+                                else warning) for warning in out["warnings"] if not warning.startswith("Optimality holds")]
+            out.update(status="cancelled" if user_cancelled() else "valid",
+                       search=dict(out.get("search", {}), status="valid", optimal=False, method="mapped_trails"))
+        else:
+            out["search"]["optimal"] = False
+        return out
+    if settings.use_roads:
+        from .mixed import plan
+        return plan(settings, terrain, metadata, goal, start, layers, foot, began, user_cancelled, progress, escalate,
+                    session, acquisition.get("lidar",{}).get("downloaded_bytes",0),
+                    trail_entries=[network.points[node] for node in network.tips if node[0]=="osm"]
+                    if network is not None and network.completed else ())
+    return foot(settings, start)
+
+
+def _foot(settings, requested, terrain, metadata, start, goal, layers, source, native,
+          result, began, refine_requested, cancelled, progress, publish, escalate, stop):
     result.update(metadata=metadata,layers=layers,preparation_s=time.monotonic()-began,status="searching")
     result.setdefault("auto",{})["availability"] = [{"tier":t["index"],"label":t["label"],"native_m":t["native_m"],"lidar":t["lidar"],
                                                      "fraction":float((np.asarray(source)==t["index"]).mean())} for t in metadata["tiers"]
@@ -1418,7 +1531,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
     if result.get("auto",{}).get("dataset") not in (None,"manual"):
         auto = result["auto"]
         result["warnings"].append(f"Automatic terrain: {auto['dataset']} → resolution {settings.resolution_m:g} m, buffer {settings.buffer_m:g} m.")
-    unavailable = [name for name,layer in layers.items() if layer["status"]!="available"]
+    unavailable = [name for name,layer in layers.items() if name!="osm_trails" and layer["status"]!="available"]
     if unavailable:
         result["warnings"].append("Unavailable geographic layers: "+", ".join(unavailable)+". Routes are evaluated only against loaded data.")
     if metadata.get("skipped_sources"):
@@ -1526,15 +1639,23 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
             pieces,refined = refine_with_retries(terrain,metadata,start,goal,route_settings,found,layers,native,settings,corridor_record,own,
                                                  cancelled,progress,stage,local_stage,live_for,coarse_live,publish,solve=entry.get("solve"),
                                                  winning=winning)
+        if len(pieces)==1 and pieces[0].terrain.walk and not cancelled():
+            improved = follow_features(pieces[0],route_settings,cancelled)
+            if improved is not pieces[0]:
+                pieces = [improved]
+                corridor_record["centreline_detour"] = True
+        if stop is not None:
+            from .mixed import connect
+            pieces = connect(pieces, stop, route_settings)
         route = describe_route(pieces,route_settings,metadata)
-        if refined and not route["validated"]:
+        if stop is None and refined and not route["validated"]:
             pieces, refined = [coarse_piece], False
             route = describe_route(pieces,route_settings,metadata)
             warnings_.append("The refined route failed the export check; the coarse route is reported instead.")
         cascade = corridor_record.get("cascade") or {}
         # A used cascade route replaces the rounded 8-direction fallback: a lattice route, so plainly valid (never optimal).
         fallback = found.status=="grid_fallback" and not (cascade.get("used") and refined)
-        route.update(optimal=found.optimal and route["validated"] and not refined,
+        route.update(optimal=found.optimal and route["validated"] and not refined and not corridor_record.get("centreline_detour"),
                      status="valid" if found.status=="grid_fallback" and not fallback else found.status,
                      corridor_id=entry["corridor"]["id"] if entry.get("corridor") else None,search=corridor_record)
         if found.status=="grid_fallback" and not fallback:
@@ -1574,7 +1695,11 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         if i and (cancelled() or not usable(entry["found"])):
             continue
         progress({"phase":f"finishing route {i+1} of {len(candidates)}"})
-        routes.append(finish(entry,winning=i==0))
+        try:
+            routes.append(finish(entry,winning=i==0))
+        except InvalidRoute:
+            if stop is None:
+                raise
     if routes:
         # Rank by validated cost; alternatives must be validated and within the viability threshold of the best.
         routes.sort(key=lambda r:(not r["validated"],r["cost"]))
@@ -1623,7 +1748,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
             # A best route that breaks a limit on the finest data makes the run valid_coarse_only too.
             status = ("valid_coarse_only" if best["status"]=="valid_coarse_only" else "valid") if best["validated"] else "validation_failed"
         bound, edge = exit_bound(terrain,start,goal,route_settings.weights,max_grade_pct=route_settings.constraints.max_grade_pct), edge_distance(found.metrics["points"],terrain)
-        best["area_sufficient"] = bound>=found.metrics["objective_cost"]
+        best["area_sufficient"] = bool(bound>=found.metrics["objective_cost"])
         record.update(exit_lower_bound=bound,edge_distance_m=edge,area_sufficient=best["area_sufficient"])
         if not best["area_sufficient"]:
             margin = proving_margin(terrain,start,goal,settings.weights,found.metrics["objective_cost"])
@@ -1755,6 +1880,60 @@ def round_corners(terrain, start, goal, segments, limits, weights):
         return None
 
 
+def follow_features(piece, settings, cancelled):
+    """Try real centreline detours between nearby vertices on a single-grid hiking alignment.
+
+    These are extra candidates outside the finite lattice. Round all joins and validate
+    the complete route including steep state. Never feed the result back as a proof.
+    """
+    from scipy.spatial import cKDTree
+    from .roads import project
+    terrain = piece.terrain
+    if not terrain.walk or not piece.segments:
+        return piece
+    original = [piece.segments[0].points[0]]+[seg.points[-1] for seg in piece.segments]
+    tree = cKDTree(original)
+    best = validate_route(terrain,piece.segments,piece.start,piece.goal,settings.constraints,settings.weights)
+    winner = piece
+    radius = max(10.,2*max(terrain.dx,terrain.dy))
+    for points in terrain.walk.paths:
+        if cancelled():
+            break
+        distances, indices = tree.query(points,distance_upper_bound=radius)
+        near = indices[np.isfinite(distances)]
+        if len(near)<2:
+            continue
+        a,b = int(near.min()),int(near.max())
+        if b-a < 2:
+            continue
+        line = points[np.r_[True,np.linalg.norm(np.diff(points,axis=0),axis=1)>1e-6]]
+        if len(line)<2:
+            continue
+        _,first,p = project(line,original[a])
+        _,last,q = project(line,original[b])
+        along = np.r_[0.,np.cumsum(np.linalg.norm(np.diff(line,axis=0),axis=1))]
+        inside = line[(along>min(first,last)+1e-6)&(along<max(first,last)-1e-6)]
+        if first>last:
+            inside = inside[::-1]
+        via = [*original[:a+1]]
+        if np.linalg.norm(p-via[-1])>1e-5:
+            via.append(p)
+        via.extend(inside)
+        if np.linalg.norm(q-original[b])>1e-5:
+            via.append(q)
+        via.extend(original[b:])
+        if any(np.linalg.norm(x-y)<1e-6 for x,y in zip(via,via[1:])):
+            continue
+        segments = [straight(x,y,max(terrain.dx,terrain.dy)) for x,y in zip(via,via[1:])]
+        candidate = round_corners(terrain,piece.start,piece.goal,segments,settings.constraints,settings.weights)
+        if not candidate or candidate[1]["self_crossings"] or candidate[1]["objective_cost"]>=best["objective_cost"]-1e-6:
+            continue
+        trial = replace(piece,segments=candidate[0])
+        if describe_route(trial,settings)["validated"]:
+            best,winner = candidate[1],trial
+    return winner
+
+
 def grid_check_warning(check, route_settings, resolution_m):
     profile = route_settings.profile
     if check["status"]=="valid":
@@ -1834,7 +2013,7 @@ def cascade_route(terrain, metadata, start, goal, settings, found, layers, solve
     except InterruptedError:
         return stop("cancelled","cancelled")
     record["resolution_m"] = mid_res
-    mid = terrain_with_layers(dem,meta_m,layers,src,settings.search_polygon)
+    mid = terrain_with_layers(dem,meta_m,layers,src,settings.search_polygon,settings)
     offset = frame_offset(metadata,meta_m)
     start_m, goal_m = mid.cell(line[0]+offset), mid.cell(line[-1]+offset)
     if not (mid.valid_cell(*start_m) and mid.valid_cell(*goal_m)):
@@ -2147,9 +2326,46 @@ def exportable(result):
     return routes
 
 
+def walking_features(route):
+    """Split exported chords at actual match boundaries without changing track continuity."""
+    if route.get("walk_sections"):
+        profile = route["metrics"]["profile"]
+        distances = np.array([sample[0] for sample in profile])
+        for section in route["walk_sections"]:
+            first = np.searchsorted(distances, section["from_m"]-1e-7)
+            last = np.searchsorted(distances, section["to_m"]+1e-7)
+            yield section, [list(point)+([height] if height is not None else [])
+                            for point, (_, height, _) in zip(route["coordinates"][first:last], profile[first:last])]
+        return
+    profile = np.array(route["metrics"]["profile"])
+    xy = np.asarray(route["coordinates"])
+    dist = profile[:,0]
+    for run in route["metrics"].get("surface_segments", []):
+        a,b = run["start_m"],run["end_m"]
+        steps = np.r_[a,dist[np.searchsorted(dist,a+1e-7):np.searchsorted(dist,b-1e-7)],b]
+        points = np.column_stack([np.interp(steps,dist,col) for col in (*xy.T,profile[:,1])])
+        yield run, points.tolist()
+
+
 def geojson(result):
     features = []
     for route in exportable(result):
+        if route.get("transfer"):
+            leg = route["legs"][0]
+            features.append(dict(type="Feature", geometry=dict(type="LineString",coordinates=leg["coordinates"]),
+                                 properties=dict(route_id=route["id"],**{k:v for k,v in leg.items() if k!="coordinates"})))
+            features.append(dict(type="Feature", geometry=dict(type="Point",coordinates=route["transfer"]["coordinates"]),
+                                 properties=dict(mode="stop",parking_verified=False,route_id=route["id"])))
+            if route["mode"] == "drive":
+                continue
+        if route.get("walk_sections") or route["metrics"].get("surface_segments"):
+            for run,coords in walking_features(route):
+                if run.get("source")=="osm_trail":
+                    from .osm import ATTRIBUTION, COPYRIGHT
+                    run = dict(run, attribution=ATTRIBUTION, copyright=COPYRIGHT)
+                features.append(dict(type="Feature",geometry=dict(type="LineString",coordinates=coords),
+                                     properties=dict(run,route_id=route["id"],rank=route.get("rank"),cost=route["cost"])))
+            continue
         coordinates = [p+[route["metrics"]["profile"][i][1]] for i,p in enumerate(route["coordinates"])]
         geometry = {"type":"LineString","coordinates":coordinates} if len(coordinates)>1 else {"type":"Point","coordinates":coordinates[0]}
         features.append({"type":"Feature","geometry":geometry,"properties":{"id":route["id"],"metrics":{k:v for k,v in route["metrics"].items() if k!="profile"},
@@ -2160,11 +2376,41 @@ def geojson(result):
 def gpx(result):
     root = ET.Element("gpx",version="1.1",creator="Trail Planner",xmlns="http://www.topografix.com/GPX/1/1")
     for route in exportable(result):
+        if route.get("transfer"):
+            lon,lat = route["transfer"]["coordinates"]
+            wp = ET.SubElement(root,"wpt",lat=str(lat),lon=str(lon))
+            ET.SubElement(wp,"name").text = f"Candidate stop {route['rank']} (parking unverified)"
+    for route in exportable(result):
+        if route.get("transfer"):
+            drive = ET.SubElement(root,"trk")
+            ET.SubElement(drive,"name").text = f"Drive {route['rank']} (unverified)"
+            ET.SubElement(drive,"desc").text = "Access and parking unverified. Check directions and road conditions."
+            segment = ET.SubElement(drive,"trkseg")
+            for lon,lat in route["legs"][0]["coordinates"]:
+                ET.SubElement(segment,"trkpt",lat=str(lat),lon=str(lon))
+            if route["mode"]=="drive":
+                continue
         trk = ET.SubElement(root,"trk")
         rank = route.get("rank")
         ET.SubElement(trk,"name").text = ("Trail alignment" if not rank or rank==1 else f"Alternative {rank-1} (+{route['gap_pct']:.1f}% cost)")+(
             f" ({route['profile']})" if route.get("escalated_from") else "")
-        ET.SubElement(trk,"desc").text = "Validated against the recorded terrain model. "+"; ".join(result.get("warnings",[]))
+        if route.get("walk_sections"):
+            from .osm import ATTRIBUTION, COPYRIGHT
+            ET.SubElement(trk,"desc").text = "Existing trails and terrain-validated connectors. "+ATTRIBUTION+" "+COPYRIGHT
+        else:
+            ET.SubElement(trk,"desc").text = "Validated against the recorded terrain model. "+"; ".join(result.get("warnings",[]))
+        if route.get("walk_sections") or route["metrics"].get("surface_segments"):
+            for run,coords in walking_features(route):
+                seg = ET.SubElement(trk,"trkseg")
+                for j,(lon,lat,*height) in enumerate(coords):
+                    pt = ET.SubElement(seg,"trkpt",lat=str(lat),lon=str(lon))
+                    if height:
+                        ET.SubElement(pt,"ele").text = str(height[0])
+                    if not j:
+                        ET.SubElement(pt,"name").text = run.get("source", run.get("surface"))
+                        if run.get("warnings"):
+                            ET.SubElement(pt,"desc").text = ". ".join(run["warnings"])
+            continue
         seg = ET.SubElement(trk,"trkseg")
         for (lon,lat),(_,height,_) in zip(route["coordinates"],route["metrics"]["profile"]):
             pt = ET.SubElement(seg,"trkpt",lat=str(lat),lon=str(lon))

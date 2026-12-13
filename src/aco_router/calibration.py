@@ -59,7 +59,8 @@ def variant_settings(settings, variant):
     values = dict(variant["values"])
     if "weights" in values:
         values["weights"] = Weights(**values["weights"])
-    return replace(settings, time_limit_s=settings.calibration_time_s, alternatives=False, **values).validate()
+    return replace(settings, use_roads=False, prefer_road_walking=False, walk_mapped_trails=False,
+                   road_walk_blocked_ids=[], time_limit_s=settings.calibration_time_s, alternatives=False, **values).validate()
 
 
 def calibrate(settings, kind, *, cancelled=lambda: False, progress=lambda x: None, publish=lambda x: None, session=None):

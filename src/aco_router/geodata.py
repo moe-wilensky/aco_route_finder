@@ -591,22 +591,39 @@ def acquire_data(settings, *, cancelled=lambda:False, progress=lambda x:None, se
             warnings_.append(f"National 30 m DEM download failed ({exc}); uncovered cells stay unknown (impassable).")
     progress({"phase":"downloading layers"})
     layers = load_layers(resolved,session,cancelled)
+    if resolved.walk_mapped_trails and not cancelled():
+        from . import osm
+        progress({"phase":"loading OpenStreetMap trails"})
+        layers["osm_trails"] = osm.load(resolved, session, cancelled=cancelled)
     return resolved,layers,info
 
 
-def load_layers(settings, session=None, cancelled=lambda:False, fetch=True):
+def load_layers(settings, session=None, cancelled=lambda:False, fetch=True, *, road_bounds=None,
+                refresh=False, budget=None):
     """BC water and context layers for the search bounds: cached, otherwise fetched (fetch=False: cache only)."""
     session = session or default_session()
-    bounds = search_bounds(settings)[2]
+    bounds = road_bounds or search_bounds(settings)[2]
     result = {}
     for name, typename in LAYERS.items():
+        if road_bounds and name != "roads":
+            continue
         path = Path(settings.work_dir)/"layers"/(cache_key([typename,bounds])+".json")
+        cached = None
         if path.exists():
-            result[name] = json.loads(path.read_text()); continue
+            try:
+                cached = json.loads(path.read_text())
+                if not isinstance(cached,dict) or not isinstance(cached.get("features"),list):
+                    cached = None
+            except (ValueError,OSError):
+                cached = None
+        if cached and not (name == "roads" and (refresh or settings.road_refresh) and fetch):
+            result[name] = cached
+            continue
         if not fetch:
             result[name] = {"status":"unavailable","reason":"Not cached yet; layers are fetched when a search starts","features":[]}
             continue
         features,offset = [],0
+        pages = set()
         try:
             while True:
                 if cancelled():
@@ -614,15 +631,26 @@ def load_layers(settings, session=None, cancelled=lambda:False, fetch=True):
                 params = {"service":"WFS","version":"2.0.0","request":"GetFeature","typeNames":typename,"outputFormat":"application/json","srsName":"EPSG:4326","bbox":",".join(map(str,bounds))+",EPSG:4326","count":1000,"startIndex":offset,"sortBy":"OBJECTID"}  # paging needs a stable order
                 response = session.get(WFS,params=params,timeout=30)
                 response.raise_for_status()
+                if budget is not None:
+                    budget[0] -= len(getattr(response,"content",b""))
+                    if budget[0]<0:
+                        raise ValueError("Road download budget reached")
                 data = response.json()
                 if data.get("type")!="FeatureCollection":
                     raise ValueError("Invalid feature response")
                 batch = data["features"]
+                if name=="roads" and batch and batch[0].get("properties",{}).get("OBJECTID") is not None:
+                    first = batch[0]["properties"]["OBJECTID"]
+                    if first in pages:
+                        raise ValueError("Repeated road page")
+                    pages.add(first)
                 features.extend(batch)
                 offset += len(batch)
                 matched = data.get("numberMatched",data.get("totalFeatures"))
                 if matched not in (None,"unknown") and offset>=int(matched):
                     break
+                if not batch and matched not in (None,"unknown") and offset<int(matched):
+                    raise ValueError("Truncated geographic layer")
                 if not batch or (matched in (None,"unknown") and len(batch)<1000):
                     break
                 if offset>=50000:
@@ -630,7 +658,8 @@ def load_layers(settings, session=None, cancelled=lambda:False, fetch=True):
             result[name] = {"status":"available","source":WFS,"layer":typename,"retrieved_at":time.time(),"type":"FeatureCollection","features":features}
             atomic_json(path,result[name])
         except (requests.RequestException,ValueError,KeyError) as exc:
-            result[name] = {"status":"unavailable","reason":str(exc),"features":[]}
+            result[name] = (dict(cached, status="stale",reason=str(exc)) if cached else
+                            {"status":"unavailable","reason":str(exc),"features":[]})
     return result
 
 
@@ -820,7 +849,11 @@ def from_wgs84(coordinates,metadata):
     origin = transform*(.5,.5)
     k = metadata.get("grid_scale_factor",1.)
     lon,lat = np.asarray(coordinates,float)[:,:2].T
-    x,y = Transformer.from_crs(4326,metadata["crs"],always_xy=True).transform(lon,lat)
+    transformer = Transformer.from_crs(4326,metadata["crs"],always_xy=True)
+    if len(lon)==1:
+        x,y = transformer.transform(float(lon[0]),float(lat[0]))
+    else:
+        x,y = transformer.transform(lon,lat)
     return np.column_stack([(np.asarray(x)-origin[0])/k,(origin[1]-np.asarray(y))/k])
 
 
@@ -833,7 +866,7 @@ def polygon_mask(polygon, metadata, shape):
     return rasterize([geometry],out_shape=tuple(shape),transform=rasterio.Affine(*metadata["transform"]),dtype="uint8").astype(bool)
 
 
-def terrain_with_layers(dem,metadata,layers,source=None,polygon=None):
+def terrain_with_layers(dem,metadata,layers,source=None,polygon=None,walking=None):
     """Terrain with mapped water as barriers; outside a drawn polygon is blocked too.
 
     source (tier index per cell, from prepare_dem) keeps slopes within one dataset and marks
@@ -852,9 +885,14 @@ def terrain_with_layers(dem,metadata,layers,source=None,polygon=None):
         flags = np.array([t["lidar"] for t in metadata["tiers"]]+[False])
         lidar = flags[np.asarray(source)]  # index -1 (no data) reads the trailing False
     k = metadata.get("grid_scale_factor",1.)
-    return Terrain(dem,abs(transform.a)/k,abs(transform.e)/k,blocked,masks["streams"],
+    terrain = Terrain(dem,abs(transform.a)/k,abs(transform.e)/k,blocked,masks["streams"],
                    source=None if source is None or not SAME_DATASET_SLOPES else np.asarray(source),lidar=lidar,
                    datasets=None if source is None else np.asarray(source))
+    if walking and (walking.prefer_road_walking or walking.road_walk_blocked_ids):
+        from .road_walking import build
+        features = layers.get("roads", {}).get("features", [])
+        terrain.walk = build(features, metadata, terrain, replace(walking, walk_mapped_trails=False))
+    return terrain
 
 
 def to_wgs84(points,metadata):
@@ -1032,3 +1070,33 @@ def terrain_images(settings, max_pixels=1000):
     steep[0][severe], steep[1][severe], steep[2][severe], steep[3][severe] = 160, 30, 30, 170
     return {"resolution_m": preview.resolution_m, "max_grade_pct": c.max_grade_pct, "max_side_slope_pct": c.max_side_slope_pct,
             "hillshade": _png(hillshade, transform, metadata["crs"]), "slope": _png(steep, transform, metadata["crs"])}
+
+
+def road_tiles(settings, initial, session, cancelled, allowance, margin, seen):
+    """Retrieve just roads in 10 km projected tiles, retaining full source geometry."""
+    crs,(w,s,e,n),_ = search_bounds(settings)
+    failures = []
+    def fetch(box,depth):
+        if cancelled():
+            raise InterruptedError
+        if allowance[0]<=0:
+            failures.append("download limit")
+            return
+        bbox = transform_bounds(crs,4326,*box,densify_pts=21)
+        layer = load_layers(settings,session,cancelled,fetch=not getattr(session,"offline",False),road_bounds=bbox,budget=allowance)["roads"]
+        if layer["status"]!="available":
+            reason = layer.get("reason","unavailable")
+            if depth<4 and "Feature limit" in reason:
+                a,b,c,d = box
+                for x in (a,(a+c)/2):
+                    for y in (b,(b+d)/2):
+                        fetch((x,y,x+(c-a)/2,y+(d-b)/2),depth+1)
+                return
+            failures.append(reason)
+        initial.extend(layer["features"])
+    for x in range(math.floor((w-margin)/10000),math.ceil((e+margin)/10000)):
+        for y in range(math.floor((s-margin)/10000),math.ceil((n+margin)/10000)):
+            if (x,y) not in seen:
+                seen.add((x,y))
+                fetch((x*10000,y*10000,(x+1)*10000,(y+1)*10000),0)
+    return failures

@@ -11,6 +11,25 @@
 <div id="areaPanel"><h3>Search area (optional)</h3><div class="buttons"><button id="drawRectangle" class="secondary">Draw rectangle</button><button id="drawPolygon" class="secondary">Draw polygon</button><button id="clearArea" class="secondary" disabled>Clear area</button></div><p id="areaText" class="hint">No area drawn: the search buffer around the endpoints applies. Draw the area the route must stay inside.</p></div>
 <label>Hiking profile<select id="profile"><option value="easy">Easy</option><option value="beginner">Beginner</option><option value="reasonably_fit">Reasonably fit</option><option value="advanced">Advanced</option></select></label><p class="hint">Editable starting presets, not ability certifications. A route with no solution retries under the next harder profile. Field assessment is required.</p>
 <div class="coordinates"><label>Terrain resolution (m or auto)<input id="resolution_m" type="text" inputmode="decimal" placeholder="auto"></label><label>Search budget (minutes)<input id="minutes" type="number" min="0.01" step="any"></label><label>Search buffer (m or auto)<input id="buffer_m" type="text" inputmode="decimal" placeholder="auto"></label><label>Alternatives within (% of best cost)<input id="max_cost_increase_pct" type="number" min="0" step="any"></label></div><label class="check"><input id="alternatives" type="checkbox" checked> Search every distinct viable corridor and list alternatives</label>
+<details id="roadOptions"><summary>Roads and trails · experimental</summary>
+<label class="check"><input type="checkbox" id="use_roads"> Use roads for driving</label>
+<label class="check"><input type="checkbox" id="allow_rough_roads"> Allow rough driving</label>
+<label class="check"><input type="checkbox" id="allow_unknown_roads"> Allow unknown driving (exploratory)</label>
+<label class="check"><input type="checkbox" id="prefer_road_walking"> Prefer walking on roads</label>
+<label class="check"><input type="checkbox" id="walk_mapped_trails"> Use mapped trails (OpenStreetMap)</label>
+<label class="check"><input type="checkbox" id="walk_skid_tracks"> Include skid tracks · 95% distance</label>
+<label class="check"><input type="checkbox" id="walk_overgrown_roads"> Include overgrown roads</label>
+<label class="check"><input type="checkbox" id="walk_seasonal_roads"> Include seasonal roads</label>
+<label class="check"><input type="checkbox" id="walk_unknown_roads"> Include unknown roads</label>
+<p class="hint">Mapped trails can exceed the selected profile. Terrain connectors must meet it. Skid tracks require road walking preference. Verify access, direction and parking.</p>
+<label class="check"><input type="checkbox" id="road_refresh"> Refresh road cache on search</label>
+<label>Starting road ID (optional)<input id="road_origin_id"></label>
+<label>Preferred stop (longitude, latitude)<input id="road_stop" placeholder="Optional"></label>
+<label>Block driving IDs<input id="road_blocked_ids" placeholder="Comma-separated"></label>
+<label>Remove walking preference IDs<input id="road_walk_no_discount_ids"></label>
+<label>Block walking IDs<input id="road_walk_blocked_ids"></label>
+<details><summary>Costs and limits</summary><div class="coordinates" id="roadNumbers"></div></details>
+</details>
 <details><summary>Grade and construction limits</summary><div id="constraints" class="coordinates"></div><p class="hint">Grade is rise ÷ horizontal distance. Steep sections require a full recovery section before the allowance resets.</p></details>
 <details><summary>Cost weights</summary><div id="weights" class="coordinates"></div><p class="hint">Each weight is how many extra metres of trail the planner accepts to avoid that cost. Grade penalises steepness squared: a grade weight of 150 favours about 8% climbs.</p></details>
 <details><summary>Search resources</summary><label>Memory limit (MB, blank = automatic)<input id="memory_limit_mb" type="number" min="1"></label><div class="coordinates"><label>Refinement window (m)<input id="corridor_width_m" type="number" min="1"></label><label>Corridor overlap (%)<input id="max_overlap_pct" type="number" min="1" max="100" step="any"></label><label>Corridor separation (m)<input id="alternative_separation_m" type="number" min="1" step="any"></label></div><p class="hint">Two routes are one corridor when the overlap share of each lies within the separation of the other. Each corridor and the final proof get the full search budget.</p></details>

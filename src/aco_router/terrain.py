@@ -1,6 +1,7 @@
 """Metric terrain sampling and independent, full-geometry route validation."""
 from dataclasses import dataclass
 import math
+from . import road_walking
 import numpy as np
 from .settings import Weights
 
@@ -80,6 +81,7 @@ class Terrain:
     lidar: np.ndarray | None = None
     # Dataset (mosaic tier) index per cell, -1 = none; used to find stretches on finer data. None = unknown.
     datasets: np.ndarray | None = None
+    walk: object = None
 
     def __post_init__(self):
         self.elevation = np.asarray(self.elevation, dtype=np.float32)
@@ -108,6 +110,7 @@ class Terrain:
         """Same terrain with a different barrier mask (search-only restrictions); slopes are reused."""
         copy = object.__new__(Terrain)
         copy.__dict__.update(self.__dict__)
+        copy.reverse_cache = None
         copy.blocked = np.asarray(blocked, bool) | ~np.isfinite(self.elevation)
         return copy
 
@@ -202,6 +205,7 @@ def evaluate_segment(terrain, segment, limits):
     wet = terrain.streams[rr,cc]
     crossings = np.flatnonzero(wet[1:] & ~wet[:-1])+1
     return {
+        **(road_walking.measure(terrain.walk, segment.points, distances, dz) if terrain.walk else {}),
         "distance_m": float(distances.sum()),
         "ascent_m": float(np.maximum(dz,0).sum()),
         "descent_m": float(np.maximum(-dz,0).sum()),
@@ -315,7 +319,7 @@ def self_crossings(points):
 BOUND_SHRINK = 1-1e-9
 
 
-def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
+def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct, minimum=0.):
     """Admissible, consistent lower bound on objective_cost for any route covering a horizontal
     distance `distance` (straight-line, metres) with net rise `rise`.
 
@@ -327,6 +331,8 @@ def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
     h = abs(rise)
     gmax = (max_grade_pct+1e-6)/100
     length = max(distance, h/gmax) if gmax > 0 else distance
+    if minimum > 0:
+        return minimum*length*(1-1e-9)
     if w_grade > 0 and h > 0:
         length = max(length, h*math.sqrt(w_grade))
         value = length + w_grade*h*h/length
@@ -338,8 +344,8 @@ def lower_bound(distance, rise, w_grade, w_ascent, w_descent, max_grade_pct):
 
 def objective_cost(m, weights):
     """Length plus every weighted penalty; kernels.astar_chunk adds the terms in this order."""
-    cost = m["distance_m"]
-    cost += weights.grade*m["grade_exposure_m"] + weights.ascent*m["ascent_m"] + weights.descent*m["descent_m"]
+    cost = m.get("weighted_distance_m", m["distance_m"])
+    cost += weights.grade*m.get("charged_grade_exposure_m", m["grade_exposure_m"]) + weights.ascent*m.get("charged_ascent_m", m["ascent_m"]) + weights.descent*m.get("charged_descent_m", m["descent_m"])
     cost += weights.side_slope*m["side_exposure_m"] + weights.curvature*m["curvature_rad"] + weights.stream_crossing*m["stream_crossings"]
     return cost
 
@@ -375,6 +381,7 @@ def validate_route(terrain, segments, start, goal, limits, weights=None, start_s
         m = evaluate_segment(terrain,segment,limits)
         steep,recovery,peak = advance_steep(m,limits,steep,recovery)
         offset = total["distance_m"]
+        road_walking.accumulate(total, m, offset)
         along = np.r_[0,np.cumsum(m["distances"])]+offset
         profile.extend([[float(d),float(z),float(g*100)] for d,z,g in zip(along[1:],m["elevations"][1:],m["grades"])])
         if not points:

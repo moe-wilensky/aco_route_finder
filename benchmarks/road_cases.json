@@ -1,0 +1,57 @@
+{
+  "note": "Unreviewed seed trips. Verify origin, feature coverage and independent networks before collecting preference labels.",
+  "cases": [
+    {
+      "name": "5km-slocan-valley",
+      "network": "slocan",
+      "profile": "reasonably_fit",
+      "start_lat": 49.69941,
+      "start_lon": -117.48959,
+      "end_lat": 49.6597,
+      "end_lon": -117.52072,
+      "buffer_m": 2500,
+      "resolution_m": 25
+    },
+    {
+      "name": "15km-slocan-valley",
+      "network": "slocan",
+      "profile": "reasonably_fit",
+      "start_lat": 49.56525,
+      "start_lon": -117.41115,
+      "end_lat": 49.68723,
+      "end_lon": -117.49952,
+      "buffer_m": 2500,
+      "resolution_m": 25
+    },
+    {
+      "name": "slocan-drive",
+      "network": "slocan",
+      "start_lon": -117.4920094,
+      "start_lat": 49.70045064,
+      "end_lon": -117.49602141843104,
+      "end_lat": 49.69336811017966,
+      "road_origin_id": "2532095",
+      "profile": "beginner",
+      "resolution_m": 25,
+      "buffer_m": 500,
+      "source_case": "5km-slocan-valley",
+      "alternatives": false,
+      "road_max_expansion_km": 0
+    },
+    {
+      "name": "slocan-drive-walk",
+      "network": "slocan",
+      "start_lon": -117.4920094,
+      "start_lat": 49.70045064,
+      "end_lon": -117.49423539839427,
+      "end_lat": 49.69499477083074,
+      "road_origin_id": "2532095",
+      "profile": "beginner",
+      "resolution_m": 25,
+      "buffer_m": 500,
+      "source_case": "5km-slocan-valley",
+      "alternatives": false,
+      "road_max_expansion_km": 0
+    }
+  ]
+}

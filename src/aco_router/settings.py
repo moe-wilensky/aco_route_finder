@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, field, fields
 import configparser
 import math
+import json
 from pathlib import Path
 import psutil
 
@@ -152,6 +153,44 @@ class Settings:
     # CPU threads for searches; auto = logical CPUs - 1, 1 = serial. Also how many corridor bands and refinement
     # pieces run at once (planner.corridor_workers) and how memory_limit_mb is shared between them (worker_memory).
     workers: int | str = AUTO
+    road_origin_id: str = ""
+    road_stop: list[float] | None = None
+    road_refresh: bool = False
+    use_roads: bool = False
+    prefer_road_walking: bool = False
+    walk_mapped_trails: bool = False
+    walk_skid_tracks: bool = False
+    walk_unknown_roads: bool = False
+    walk_seasonal_roads: bool = False
+    walk_overgrown_roads: bool = False
+    allow_rough_roads: bool = False
+    allow_unknown_roads: bool = False
+    road_snap_m: float = 15.0
+    road_max_drive_km: float = 60.0
+    road_max_expansion_km: float = 30.0
+    road_time_limit_s: float = 1800.0
+    road_transfer_cost_m: float = 100.0
+    road_paved_rate: float = 0.06
+    road_loose_rate: float = 0.12
+    road_rough_rate: float = 0.3
+    road_unknown_rate: float = 0.45
+    road_local_factor: float = 1.1
+    road_resource_factor: float = 1.25
+    road_long_drive_threshold_km: float = 0.0
+    road_long_drive_rate: float = 0.0
+    walk_paved_factor: float = 0.5
+    walk_loose_factor: float = 0.5
+    walk_rough_factor: float = 0.5
+    walk_trail_factor: float = 0.5
+    walk_skid_factor: float = 0.95
+    walk_unknown_factor: float = 0.9
+    walk_seasonal_factor: float = 0.9
+    walk_overgrown_factor: float = 0.95
+    walk_road_elevation_factor: float = 0.0
+    road_blocked_ids: list[str] = field(default_factory=list)
+    road_walk_no_discount_ids: list[str] = field(default_factory=list)
+    road_walk_blocked_ids: list[str] = field(default_factory=list)
+
 
     def __post_init__(self):
         if self.constraints is None:
@@ -162,9 +201,31 @@ class Settings:
             self.bounds = polygon_bounds(self.search_polygon)
 
     def validate(self):
-        for key in ("construction", "live_view", "alternatives"):
+        for key in ("construction", "live_view", "alternatives", "road_refresh", 'use_roads', 'prefer_road_walking', 'walk_mapped_trails', 'walk_skid_tracks', 'walk_unknown_roads', 'walk_seasonal_roads', 'walk_overgrown_roads', 'allow_rough_roads', 'allow_unknown_roads'):
             if not isinstance(getattr(self,key),bool):
                 raise ValueError(f"{key} must be a boolean")
+        if self.road_stop is not None:
+            if (not isinstance(self.road_stop,list) or len(self.road_stop)!=2 or
+                    any(type(v) not in (float,int) or not math.isfinite(v) or abs(v)>lim
+                        for v,lim in zip(self.road_stop,(180,90)))):
+                raise ValueError("road_stop must be [longitude, latitude]")
+        if not isinstance(self.road_origin_id, str):
+            raise ValueError("Invalid origin ID")
+        for key, value in vars(self).items():
+            if not key.startswith(("walk_", "road_")):
+                continue
+            if key.endswith("_ids"):
+                if not isinstance(value, list) or not all(isinstance(i, str) and i.strip() for i in value):
+                    raise ValueError(f"{key} requires a list of string IDs")
+            elif type(getattr(type(self), key, None)) is float:
+                zero = key in ("road_transfer_cost_m", "road_long_drive_threshold_km", "road_long_drive_rate",
+                               "walk_road_elevation_factor", "road_max_expansion_km")
+                if type(value) not in (int, float) or value < 0 or (not zero and value == 0) or (key.startswith("walk_") and value > 1):
+                    raise ValueError(f"Invalid {key}")
+        if not self.road_paved_rate <= self.road_loose_rate <= self.road_rough_rate <= self.road_unknown_rate:
+            raise ValueError("Road rates must increase with difficulty")
+        if bool(self.road_long_drive_threshold_km) != bool(self.road_long_drive_rate):
+            raise ValueError("Set both long drive threshold and rate")
         for key in ("resolution_m", "buffer_m"):
             value = getattr(self,key)
             if value != AUTO and (isinstance(value,(str,bool)) or not isinstance(value,(int,float)) or not value > 0):
@@ -274,7 +335,7 @@ class Settings:
             raise ValueError(f"Configuration not found: {path}")
         if set(ini.sections()) & {"ACO", "aco_parameters", "optimization", "Constraints", "DEM"}:
             raise ValueError("Obsolete ACO configuration. Use config.ini.template for the trail planner; ACO parameters are not supported.")
-        allowed = {"route", "planner", "constraints", "weights"}
+        allowed = {"roads", "route", "planner", "constraints", "weights"}
         if set(ini.sections()) - allowed:
             raise ValueError("Unknown configuration section")
         base = cls().to_dict()
@@ -290,6 +351,8 @@ class Settings:
                 default = defaults[key]
                 if isinstance(default, bool):
                     target[key] = ini[section].getboolean(key)
+                elif key.endswith("_ids") or key=="road_stop":
+                    target[key] = json.loads(value)
                 elif key == "bounds":
                     target[key] = [float(s) for s in value.split(",")]
                 elif key == "search_polygon":
