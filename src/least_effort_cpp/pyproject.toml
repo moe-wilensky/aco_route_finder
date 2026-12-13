@@ -1,0 +1,14 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "least-effort-native"
+version = "0.0.1"
+description = "Native core of the experimental least-effort journey engine"
+requires-python = ">=3.11"
+
+[tool.scikit-build]
+cmake.version = ">=3.26"
+cmake.build-type = "Release"
+wheel.packages = []
