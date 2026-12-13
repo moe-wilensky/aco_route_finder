@@ -1,0 +1,185 @@
+{
+ "note": "Permanent least-effort benchmark journeys (docs/bc_least_effort_routing_plan_v2.md, 'Permanent benchmarks'). Keep inputs fixed across revisions. 'journey' fixes the road and trail switches (least_effort.benchmark.JOURNEYS); 'settings' are aco_router overrides applied on top of the run's config (profile defaults replace its [constraints]); status 'todo' marks a category without a case yet.",
+ "cases": [
+  {
+   "name": "5km-slocan-valley",
+   "status": "ready",
+   "category": "slocan",
+   "journey": "walk",
+   "source": "benchmarks/cases.json",
+   "distance_km": 5,
+   "profile": "reasonably_fit",
+   "start_lat": 49.69941,
+   "start_lon": -117.48959,
+   "end_lat": 49.6597,
+   "end_lon": -117.52072,
+   "notes": "Slocan valley near Slocan Park; three LidarBC 1 m DEM tiles (~381 MB) overlay CDED. Shortest check: 5.3 km, 5 stream crossings."
+  },
+  {
+   "name": "15km-slocan-valley",
+   "status": "ready",
+   "category": "slocan",
+   "journey": "walk",
+   "source": "benchmarks/cases.json",
+   "distance_km": 15,
+   "profile": "reasonably_fit",
+   "start_lat": 49.56525,
+   "start_lon": -117.41115,
+   "end_lat": 49.68723,
+   "end_lon": -117.49952,
+   "notes": "Lower Slocan valley north-west towards Slocan Park. Shortest check: 23.3 km, proven optimal in 11 s."
+  },
+  {
+   "name": "30km-north-west",
+   "status": "ready",
+   "category": "long_walk",
+   "journey": "walk",
+   "source": "benchmarks/cases.json",
+   "distance_km": 30,
+   "profile": "reasonably_fit",
+   "start_lat": 49.95275,
+   "start_lon": -117.88282,
+   "end_lat": 49.68208,
+   "end_lon": -117.9039,
+   "notes": "North-south across 082F/13 west half. Shortest check: 33.5 km, proven optimal in 13 s."
+  },
+  {
+   "name": "hillside-polygon",
+   "status": "ready",
+   "category": "steep_terrain",
+   "journey": "walk",
+   "source": "benchmarks/cases.json",
+   "distance_km": 1.4,
+   "profile": "advanced",
+   "start_lat": 49.766048,
+   "start_lon": -117.474396,
+   "end_lat": 49.769512,
+   "end_lon": -117.493771,
+   "settings": {
+    "search_polygon": [
+     [
+      -117.50003814871891,
+      49.7709451416487
+     ],
+     [
+      -117.49923706142,
+      49.77574221700771
+     ],
+     [
+      -117.48812198726229,
+      49.7757699139279
+     ],
+     [
+      -117.4794960030704,
+      49.77446814156701
+     ],
+     [
+      -117.47395992366366,
+      49.76845737744122
+     ],
+     [
+      -117.47188568289857,
+      49.763743270116976
+     ],
+     [
+      -117.47497558768373,
+      49.759975408902505
+     ],
+     [
+      -117.48064041312318,
+      49.75875473504417
+     ],
+     [
+      -117.49205589469057,
+      49.75864390837396
+     ],
+     [
+      -117.49986648734196,
+      49.76091580448435
+     ],
+     [
+      -117.50056743709138,
+      49.76687567125382
+     ]
+    ]
+   },
+   "notes": "Drawn 2 x 1.9 km polygon from jobs 64a5b217/94c3ad89: 585 m climb in 1.4 km, half the area steeper than 40%, 97% LiDAR. Lattice routes crossed themselves; auto picked 1 m LiDAR and timed out."
+  },
+  {
+   "name": "slocan-drive",
+   "status": "ready",
+   "category": "slocan",
+   "journey": "drive_walk",
+   "source": "benchmarks/road_cases.json",
+   "profile": "beginner",
+   "start_lat": 49.70045064,
+   "start_lon": -117.4920094,
+   "end_lat": 49.69336811017966,
+   "end_lon": -117.49602141843104,
+   "settings": {
+    "road_origin_id": "2532095",
+    "resolution_m": 25,
+    "buffer_m": 500,
+    "alternatives": false,
+    "road_max_expansion_km": 0
+   },
+   "notes": "Seed trip from road_cases.json (network slocan, area of 5km-slocan-valley): drive from road 2532095, then walk; journey drive_walk runs as road_calibration.py's 'combined' variant (least_effort.benchmark.JOURNEYS)."
+  },
+  {
+   "name": "slocan-drive-walk",
+   "status": "ready",
+   "category": "slocan",
+   "journey": "drive_walk",
+   "source": "benchmarks/road_cases.json",
+   "profile": "beginner",
+   "start_lat": 49.70045064,
+   "start_lon": -117.4920094,
+   "end_lat": 49.69499477083074,
+   "end_lon": -117.49423539839427,
+   "settings": {
+    "road_origin_id": "2532095",
+    "resolution_m": 25,
+    "buffer_m": 500,
+    "alternatives": false,
+    "road_max_expansion_km": 0
+   },
+   "notes": "Seed trip from road_cases.json (network slocan, area of 5km-slocan-valley): drive from road 2532095, then walk; journey drive_walk runs as road_calibration.py's 'combined' variant (least_effort.benchmark.JOURNEYS)."
+  },
+  {
+   "name": "flat-throughput",
+   "status": "todo",
+   "category": "flat_throughput",
+   "notes": "Large flat area for raw search throughput (cells/s); no case chosen yet."
+  },
+  {
+   "name": "dense-logging-roads",
+   "status": "todo",
+   "category": "dense_logging_roads",
+   "notes": "Area with a dense mesh of resource and abandoned logging roads; no case chosen yet."
+  },
+  {
+   "name": "remote-wilderness",
+   "status": "todo",
+   "category": "remote_wilderness",
+   "notes": "Journey far from any road or trail; no case chosen yet."
+  },
+  {
+   "name": "mixed-lidar-coverage",
+   "status": "todo",
+   "category": "mixed_lidar_coverage",
+   "notes": "Journey crossing LiDAR and non-LiDAR data; candidate: 7km-lidar-edge in benchmarks/cases.json."
+  },
+  {
+   "name": "dense-vegetation",
+   "status": "todo",
+   "category": "dense_vegetation",
+   "notes": "Journey where vegetation decides the route; needs vegetation data (Phase 5)."
+  },
+  {
+   "name": "gpx-reference",
+   "status": "todo",
+   "category": "gpx_reference",
+   "notes": "Known GPX journeys to compare feasibility and effort rankings against; no GPX collected yet."
+  }
+ ]
+}
