@@ -100,12 +100,12 @@ def distinct(a,b,meta,s,terrain):
 
 
 def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress, escalate, session, downloaded,
-         trail_entries=()):
+         trail_entries=(), mapped_trails=False):
     deadline = began+s.road_time_limit_s
     done = lambda: cancelled() or time.monotonic()>=deadline
     data = layers.get("roads",{})
     report = dict(complete=False, coverage=data.get("status","unavailable"), tested=0, pruned=0,
-                  rejected=0, outside=0, sampled=0, attempts=[], origin_offset_m=None)
+                  rejected=0, outside=0, unreachable=0, sampled=0, attempts=[], origin_offset_m=None)
     original = s.profile
     notes = ["Experimental sampled driving search. Road access, condition and parking are unverified. "
              "Assume two-way travel where direction is unavailable."]
@@ -121,6 +121,7 @@ def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress
     options = {}
     while True:
         progress({"phase":"walking comparator","profile":s.profile})
+        report["unreachable"] = 0
         if network is None and features and not done():
             # Do not spend only the comparator share when no driving origin is possible.
             try:
@@ -173,6 +174,7 @@ def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress
                 if s.walk_mapped_trails:
                     minimum = min(minimum,s.walk_trail_factor)
                 candidates = []
+                skipped, selected_skipped = 0, False
                 for node,(cost,_) in options.items():
                     xy = network[1][node]
                     cell = terrain.cell(xy)
@@ -180,10 +182,21 @@ def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress
                     if not direct and not terrain.valid_cell(*cell):
                         report["outside"] += 1
                         continue
+                    if not direct and not mapped_trails and not np.isfinite(reverse[0][cell]):
+                        # The relaxed backward field loosens every limit, so a stop it cannot join to the goal has
+                        # no walking route either (the screen's own "no route" test). Mapped trails may exceed the
+                        # profile (advisory), so with them every stop is still tried.
+                        skipped += 1
+                        selected_skipped |= network[3][node] < 0
+                        continue
                     lower = cost+s.road_transfer_cost_m+minimum*math.hypot(xy[0]-goal[1]*terrain.dx,xy[1]-goal[0]*terrain.dy)
                     score = cost+(0. if direct else reverse[0][cell])
                     candidates.append((score,lower,node,cell,direct))
-                # Round-robin across 500 m regions, retaining missing relaxed estimates.
+                report["unreachable"] = skipped  # this profile's pass, like sampled and outside
+                if skipped and not candidates:
+                    notes.append(f"None of the {skipped} parking spots found can reach the destination on foot under "
+                                 f"{s.profile}; no walking search was run from them.")
+                # Round-robin across 500 m regions.
                 groups = {}
                 for candidate in sorted(candidates):
                     key = tuple(network[1][candidate[2]]//500)
@@ -194,7 +207,9 @@ def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress
                 report["remaining"] = len(queue)
                 if queue:
                     report["candidate_points"] = to_wgs84([network[1][c[2]] for _,_,c in queue[:1000]],meta)
-                if s.road_stop and not any(stage<0 for stage,_,_ in queue):
+                if selected_skipped:
+                    notes.append(f"The selected stop cannot reach the destination on foot under {s.profile}.")
+                elif s.road_stop and not any(stage<0 for stage,_,_ in queue):
                     notes.append("Selected stop was not reachable on an eligible road within 5 m.")
                 for j,(_,_,(_,lower,node,cell,direct)) in enumerate(queue):
                     if done():
@@ -248,7 +263,8 @@ def plan(s, terrain, meta, goal, start, layers, foot, began, cancelled, progress
         except (InterruptedError,MemoryError) as exc:
             notes.append(str(exc) or "Driving search interrupted")
             report["interrupted"] = True
-        report["attempts"].append(dict(profile=s.profile,baseline=baseline["status"],validated=len(results)))
+        report["attempts"].append(dict(profile=s.profile,baseline=baseline["status"],validated=len(results),
+                                       unreachable=report["unreachable"]))
         harder = harder_profile(s.profile)
         if results or done() or not harder or baseline["status"] not in escalate or report.get("interrupted"):
             break

@@ -719,6 +719,37 @@ def ramp_settings(tmp_path):
                                    constraints={'min_turn_radius_m': 0}, weights=asdict(DISTANCE)))
 
 
+@pytest.fixture
+def cliff_settings(tmp_path):
+    # Flat ground with the destination on top of a 300 m block: no profile can climb onto it.
+    data = tmp_path/'dem'; data.mkdir()
+    z = np.full((30, 30), 100.)
+    z[3:8, 12:17] = 400.
+    write_tif(data/'cliff.tif', z)
+    slon, slat = lonlat(450000+145, 5500000-255); elon, elat = lonlat(450000+145, 5500000-55)
+    return Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data), work_dir=str(tmp_path/'work'),
+                                   resolution_m=10, buffer_m=80, time_limit_s=20, construction=False, profile='advanced',
+                                   constraints=asdict(profile_limits('advanced')), weights=asdict(DISTANCE), workers=1))
+
+
+def test_no_route_names_the_nearest_reachable_point(cliff_settings):
+    result = find_routes(cliff_settings)
+    assert result['status'] == 'infeasible' and not result['routes']
+    near = result['search']['profile_attempts'][-1]['diagnosis']['nearest_reachable']
+    # Off the block (half-width 25 m) but next to it, on the flat ground.
+    assert 20 < near['distance_m'] < 60 and near['elevation_m'] == pytest.approx(100)
+    lon, lat = near['coordinates']
+    assert any('closest point the screen reaches' in w and f"{near['distance_m']:.0f} m" in w and f"({lat:.5f}, {lon:.5f})" in w
+               for w in result['warnings'])
+    # The reported point is the reported cell's centre (rows run along y, columns along x).
+    _, meta, _, _ = prepare_dem(cliff_settings)
+    r, c = near['cell']
+    cell_m = 10/meta['grid_scale_factor']  # the search grid's spacing in local ground metres
+    assert from_wgs84([[lon, lat]], meta)[0] == pytest.approx([c*cell_m, r*cell_m], abs=1e-3)
+    moved = find_routes(replace(cliff_settings, end_lon=lon, end_lat=lat))
+    assert moved['status'] == 'valid' and moved['routes'][0]['validated']
+
+
 def test_no_route_escalates_to_next_profile(ramp_settings):
     result = find_routes(ramp_settings)
     assert result['status'] == 'valid'

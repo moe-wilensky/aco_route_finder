@@ -117,7 +117,8 @@ def screen_and_solve(terrain, start, goal, settings, cancelled, progress, candid
     f = screen.fields(terrain,start,goal,settings.constraints,settings.weights)
     record["fields_s"] = time.monotonic()-began
     if not np.isfinite(f.forward[goal]):
-        record.update(status="infeasible",diagnosis=screen.diagnose(terrain,start,goal,settings.constraints,settings.weights))
+        record.update(status="infeasible",diagnosis=screen.diagnose(terrain,start,goal,settings.constraints,settings.weights)|
+                      {"nearest_reachable":screen.nearest_reachable(f.forward,goal,terrain)})
         return [], record
     h_field = screen.heuristic_field(f)
     best_points = screen.to_points(screen.trace(f.forward_parent,goal)[::-1],terrain)
@@ -1454,7 +1455,7 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         trails = layers.get("osm_trails")
         if trails is None:
             progress({"phase":"loading OpenStreetMap trails"})
-            trails = osm.load(settings, session, cancelled=cancelled)
+            trails = osm.load(settings, session, cancelled=cancelled, progress=progress)
         layers = dict(layers, osm_trails=trails)
         if trails["status"] == "available":
             network = hybrid.Network(trails, layers.get("roads", {}).get("features", []), metadata,
@@ -1518,8 +1519,18 @@ def find_routes(settings, *, cancelled=lambda:False, progress=lambda x:None, pub
         return plan(settings, terrain, metadata, goal, start, layers, foot, began, user_cancelled, progress, escalate,
                     session, acquisition.get("lidar",{}).get("downloaded_bytes",0),
                     trail_entries=[network.points[node] for node in network.tips if node[0]=="osm"]
-                    if network is not None and network.completed else ())
+                    if network is not None and network.completed else (),
+                    mapped_trails=network is not None and bool(network.completed))
     return foot(settings, start)
+
+
+def located(diagnosis, terrain, metadata):
+    """The infeasibility diagnosis with its nearest reachable cell's WGS84 [lon, lat] added."""
+    near = (diagnosis or {}).get("nearest_reachable")
+    if near and "coordinates" not in near:
+        r,c = near["cell"]
+        near["coordinates"] = [float(v) for v in to_wgs84([[c*terrain.dx,r*terrain.dy]],metadata)[0]]
+    return diagnosis
 
 
 def _foot(settings, requested, terrain, metadata, start, goal, layers, source, native,
@@ -1582,7 +1593,7 @@ def _foot(settings, requested, terrain, metadata, start, goal, layers, source, n
         found = primary["found"] if primary else SearchResult(screened["status"])
         tried.append({"profile":route_settings.profile,"status":found.status,"expanded":sum(e["found"].expanded for e in solved),
                       "runtime_s":screened.get("total_s"),"loop_repairs":sum(e["repairs"] for e in solved),"corridors":len(solved),
-                      "diagnosis":screened.get("diagnosis")})
+                      "diagnosis":located(screened.get("diagnosis"),terrain,metadata)})
         harder = harder_profile(route_settings.profile)
         if found.metrics is not None or found.status not in escalate or blocked_endpoint or harder is None or cancelled():
             break
@@ -1602,6 +1613,12 @@ def _foot(settings, requested, terrain, metadata, start, goal, layers, source, n
             f"the gentlest possible route needs a maximum grade of at least {needed:.1f}% (limit {route_settings.constraints.max_grade_pct:g}%)."
             if needed is not None else "barriers or side slopes separate them at every grade."
             if not diagnosis["reachable_without_side_slope_limit"] else "the side-slope limit separates them."))
+        near = diagnosis.get("nearest_reachable")
+        if near:
+            result["warnings"].append(f"The closest point the screen reaches from the start under {route_settings.profile} is "
+                                      f"{near['distance_m']:.0f} m from the destination, at {near['elevation_m']:.0f} m elevation "
+                                      f"({near['coordinates'][1]:.5f}, {near['coordinates'][0]:.5f}): moving the destination there"
+                                      +(", or a harder profile," if harder_profile(route_settings.profile) else "")+" may give a route.")
     record = {"profile":route_settings.profile,"status":found.status,"optimal":found.optimal,"expanded":found.expanded,"runtime_s":found.runtime_s,
               "peak_memory_mb":found.peak_memory_mb,"lower_bound":found.lower_bound,"corridor_attempts":primary["attempts"] if primary else [],
               "profile_attempts":tried}

@@ -1,6 +1,8 @@
 """Offline OSM routing and terrain connector integration."""
 from dataclasses import replace
 import json
+import math
+import threading
 from time import monotonic
 from xml.etree import ElementTree
 
@@ -141,35 +143,135 @@ def test_connector_search_detours_and_stays_inside(local_settings):
     assert hybrid.gap(limited, meta, local_settings, start, end, lambda:False, monotonic()+10) is None
 
 
-def test_osm_cache_and_provider_failure(local_settings, monkeypatch):
-    class Response:
-        def __enter__(self):
-            return self
+def write_pbf(path, settings, *, way_tags=None, gate=None):
+    """A tiny real extract: one path across the search area (nodes 1-3), one road (4-5), a tagged node, a
+    north-south footway through the middle (6-7) and a path well outside the search area (8-9)."""
+    import osmium
+    from osmium.osm.mutable import Node, Way
+    west, south, east, north = geodata.search_bounds(settings)[2]
+    mid = (south+north)/2
+    xs = [west+(east-west)*f for f in (.2, .5, .8)]
+    header = osmium.io.Header()  # Geofabrik extracts carry their area and replication time
+    header.add_box(osmium.osm.Box(osmium.osm.Location(west-.01, south-.01), osmium.osm.Location(east+.01, north+.01)))
+    header.set("osmosis_replication_timestamp", "2026-12-12T21:21:58Z")
+    with osmium.SimpleWriter(str(path), 4096*1024, header) as writer:
+        for i, x in enumerate(xs, 1):
+            writer.add_node(Node(id=i, location=(x, mid), tags=gate if i == 2 and gate else {}))
+        writer.add_node(Node(id=4, location=(xs[0], south+(north-south)*.1)))
+        writer.add_node(Node(id=5, location=(xs[2], south+(north-south)*.1)))
+        writer.add_node(Node(id=6, location=(xs[1], mid-.002)))
+        writer.add_node(Node(id=7, location=(xs[1], mid+.002)))
+        writer.add_node(Node(id=8, location=(east+.005, north+.005)))
+        writer.add_node(Node(id=9, location=(east+.008, north+.008)))
+        writer.add_way(Way(id=10, nodes=[1, 2, 3], tags=way_tags or {"highway": "path"}))
+        writer.add_way(Way(id=11, nodes=[4, 5], tags={"highway": "primary"}))
+        writer.add_way(Way(id=12, nodes=[6, 7], tags={"highway": "footway"}))
+        writer.add_way(Way(id=13, nodes=[8, 9], tags={"highway": "path"}))
+    return path.read_bytes()
 
-        def __exit__(self, *args):
-            return None
 
-        def raise_for_status(self):
-            return None
+def box_poly(settings, margin=.01):
+    west, south, east, north = geodata.search_bounds(settings)[2]
+    ring = [(west-margin, south-margin), (east+margin, south-margin), (east+margin, north+margin), (west-margin, north+margin)]
+    return "test\n1\n" + "".join(f"   {x:.7E}   {y:.7E}\n" for x, y in ring) + "END\nEND\n"
 
-        def iter_content(self, **kwargs):
-            yield b'{"elements":[]}'
 
-    class Provider:
-        calls = 0
+class Extract:
+    """Fake Geofabrik: the boundary polygon and the extract (counted, streamed in small chunks)."""
+    def __init__(self, data, poly, size=None):
+        self.data, self.poly, self.size, self.calls = data, poly, size, 0
 
-        def get(self, *args, **kwargs):
-            self.calls += 1
-            assert args[0] == osm.ENDPOINT
-            return Response()
+    def get(self, url, **kwargs):
+        server = self
+        if url == osm.POLY_URL:
+            class Poly:
+                text = server.poly
 
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return None
+
+                def raise_for_status(self):
+                    return None
+            return Poly()
+        assert url == osm.EXTRACT_URL and kwargs.get("stream")
+        self.calls += 1
+
+        class Response:
+            headers = {"content-length": str(server.size if server.size is not None else len(server.data))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                for i in range(0, len(server.data), 7):
+                    yield server.data[i:i+7]
+        return Response()
+
+
+def test_osm_extract_is_downloaded_once_and_indexed(local_settings, monkeypatch, tmp_path):
     monkeypatch.delenv("TRAIL_PLANNER_OFFLINE", raising=False)
-    provider = Provider()
-    assert osm.load(local_settings, provider)["status"] == "available"
+    server = Extract(write_pbf(tmp_path/"x.osm.pbf", local_settings, gate={"barrier": "gate", "access": "private"}),
+                     box_poly(local_settings))
+    layer = osm.load(local_settings, server)
+    assert layer["status"] == "available" and server.calls == 1, layer.get("reason")
+    # Only pedestrian ways touching the area, with full geometry and node IDs; the private gate blocks its node.
+    assert sorted(f["id"] for f in layer["features"]) == ["osm:way:10", "osm:way:12"]
+    assert layer["features"][0]["properties"]["nodes"] == [1, 2, 3]
+    assert len(layer["features"][0]["geometry"]["coordinates"]) == 3
+    assert layer["blocked_nodes"] == [2] and layer["osm_timestamp"] == "2026-12-12T21:21:58Z"
+    assert not list((tmp_path/"work").rglob("*.pbf")) and not list((tmp_path/"work").rglob("*.part"))
+    # Another area inside the extract needs no download, even offline.
     monkeypatch.setenv("TRAIL_PLANNER_OFFLINE", "1")
-    assert osm.load(local_settings, provider)["status"] == "available"
-    assert provider.calls == 1
-    moved = replace(local_settings, buffer_m=local_settings.buffer_m+200)
-    assert osm.load(moved, provider)["status"] == "unavailable"
-    assert provider.calls == 1
+    moved = replace(local_settings, buffer_m=local_settings.buffer_m+20)
+    assert osm.load(moved, server)["status"] == "available" and server.calls == 1
+    # An area beyond the extract's boundary is unavailable, not empty.
+    far = replace(local_settings, buffer_m=local_settings.buffer_m+5000)
+    assert "beyond" in osm.load(far, server)["reason"]
 
+
+def test_osm_extract_coverage_follows_its_boundary_not_its_box(local_settings, monkeypatch, tmp_path):
+    # A triangle whose bounding box holds the search area while the triangle itself leaves a corner of it out.
+    west, south, east, north = geodata.search_bounds(local_settings)[2]
+    w, s, e, n = west-.01, south-.01, east+.01, north+.01
+    ring = [(w, s), (e, s), (w, n)]  # the hypotenuse cuts off the area's north-east corner
+    poly = "test\n1\n" + "".join(f"   {x:.7E}   {y:.7E}\n" for x, y in ring) + "END\nEND\n"
+    monkeypatch.delenv("TRAIL_PLANNER_OFFLINE", raising=False)
+    layer = osm.load(local_settings, Extract(write_pbf(tmp_path/"x.osm.pbf", local_settings), poly))
+    assert layer["status"] == "unavailable" and "beyond" in layer["reason"]
+    assert osm.manifest(local_settings) is not None
+
+
+def test_osm_extract_offline_over_budget_and_cancelled(local_settings, monkeypatch, tmp_path):
+    data = write_pbf(tmp_path/"x.osm.pbf", local_settings)
+    server = Extract(data, box_poly(local_settings))
+    assert osm.load(local_settings, server)["status"] == "unavailable" and server.calls == 0  # conftest: offline
+    monkeypatch.delenv("TRAIL_PLANNER_OFFLINE", raising=False)
+    big = Extract(data, box_poly(local_settings), size=10**12)
+    layer = osm.load(local_settings, big)
+    assert layer["status"] == "unavailable" and "max_download_gb" in layer["reason"]
+    began = monotonic()
+    layer = osm.load(local_settings, server, cancelled=lambda: monotonic()-began > 0 and server.calls > 0)
+    assert layer["status"] == "unavailable" and "interrupted" in layer["reason"]
+    # Nothing half-built is read later.
+    assert osm.manifest(local_settings) is None and not list((tmp_path/"work").rglob("*.part"))
+    assert osm.load(local_settings, server)["status"] == "available"
+
+
+def test_osm_ways_across_tile_lines_are_read_once(local_settings, monkeypatch, tmp_path):
+    # A search area straddling a 0.1 degree tile line: both ways lie in a tile either side of it.
+    west, south, east, north = geodata.search_bounds(local_settings)[2]
+    line = round((south+north)/2, 1)
+    settings = replace(local_settings, bounds=[west, line-.003, east, line+.003])
+    assert len({math.floor(v/osm.TILE_DEG) for v in geodata.search_bounds(settings)[2][1::2]}) == 2
+    monkeypatch.delenv("TRAIL_PLANNER_OFFLINE", raising=False)
+    layer = osm.load(settings, Extract(write_pbf(tmp_path/"x.osm.pbf", settings), box_poly(settings)))
+    assert sorted(f["id"] for f in layer["features"]) == ["osm:way:10", "osm:way:12"], layer.get("reason")

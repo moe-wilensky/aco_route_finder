@@ -97,6 +97,7 @@ def graph(features, meta, s, cancelled, spacing=100., margin=None, trail_entries
     start, goal = from_wgs84([(s.start_lon,s.start_lat),(s.end_lon,s.end_lat)], meta)
     ring = domain(s, meta, margin)
     paths, snaps, seen = [], [], set()
+    nearest = (math.inf, None)  # eligible road closest to the start, for the off-network message
     source = [(vehicle(p,s),line,p) for p,line in projected_lines(features,meta,s)]
     trail_ends = list(trail_entries) + [point for info,line,props in source if not info and
                   (policy(props,s) or (None,))[0] in ("trail","skid") for point in (line[0],line[-1])]
@@ -116,14 +117,31 @@ def graph(features, meta, s, cancelled, spacing=100., margin=None, trail_entries
         if len(pts)<2:
             continue
         err,d,xy = project(pts,start)
-        if err <= s.road_snap_m and (not ring or point_in_polygon(*xy,ring)):
-            if not s.road_origin_id or info[0] == s.road_origin_id:
+        if (not ring or point_in_polygon(*xy,ring)) and (not s.road_origin_id or info[0] == s.road_origin_id):
+            nearest = min(nearest,(err,info[0]))
+            if err <= s.road_snap_m:
                 snaps.append((err,len(paths),d,xy))
         paths.append((pts, info, props))
     if not snaps:
-        return None, "Start is off the eligible network. Set an on-road origin."
+        if nearest[1] is None:
+            return None, "Start is off the eligible network. Set an on-road origin."
+        return None, (f"Start is off the eligible network: the nearest eligible road (atlas line {nearest[1]}) is "
+                      f"{nearest[0]:.0f} m away, beyond road_snap_m = {s.road_snap_m:g} m. Move the start onto that road "
+                      "or raise road_snap_m.")
     err,k,d0,xy = min(snaps)
-    if any(np.linalg.norm(other-xy)>.5 for _,_,_,other in snaps):
+    # Roads in reach that meet at an endpoint within road_snap_m of the start are one place (a junction beside
+    # the start): the nearest is used. Others, such as parallel carriageways or roads across a river, need a choice.
+    group = {i:i for _,i,_,_ in snaps}
+    def root(i):
+        while group[i] != i:
+            i = group[i]
+        return i
+    ends = {i:[p for p in (paths[i][0][0],paths[i][0][-1]) if np.linalg.norm(p-start) <= s.road_snap_m] for i in group}
+    for i in group:
+        for j in group:
+            if i < j and any(np.linalg.norm(p-q) <= .5 for p in ends[i] for q in ends[j]):
+                group[root(j)] = root(i)
+    if any(np.linalg.norm(other-xy)>.5 and root(i)!=root(k) for _,i,_,other in snaps):
         return None, "Ambiguous starting road. Select an atlas line ID from "+", ".join(paths[i][1][0] for _,i,_,_ in snaps)
     endpoints = np.array([pt for pts,_,_ in paths for pt in (pts[0],pts[-1])])
     tree = cKDTree(endpoints)

@@ -237,6 +237,18 @@ def diagnose(terrain, start, goal, limits, weights):
             "reachable_without_side_slope_limit": bool(np.isfinite(no_side[goal]))}
 
 
+def nearest_reachable(forward, goal, terrain):
+    """The cell of the relaxed forward field closest (straight line) to goal: where the screen can still get to
+    when it cannot reach the goal. The relaxed limits are loosened, so a route there is likely, not proven."""
+    rows, cols = np.nonzero(np.isfinite(forward))
+    if not len(rows):
+        return None
+    distance = np.hypot((rows-goal[0])*terrain.dy, (cols-goal[1])*terrain.dx)
+    i = int(distance.argmin())
+    cell = (int(rows[i]), int(cols[i]))
+    return {"cell": list(cell), "distance_m": float(distance[i]), "elevation_m": float(terrain.elevation[cell])}
+
+
 # Requested limits, not loosened: what a lattice route under the profile must meet.
 EXACT_MARGINS = (0., 0.)
 _DIRECTION = {(int(dr), int(dc)): d for d, (dr, dc) in enumerate(kernels.DIRS16)}

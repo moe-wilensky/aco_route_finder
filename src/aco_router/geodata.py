@@ -594,7 +594,7 @@ def acquire_data(settings, *, cancelled=lambda:False, progress=lambda x:None, se
     if resolved.walk_mapped_trails and not cancelled():
         from . import osm
         progress({"phase":"loading OpenStreetMap trails"})
-        layers["osm_trails"] = osm.load(resolved, session, cancelled=cancelled)
+        layers["osm_trails"] = osm.load(resolved, session, cancelled=cancelled, progress=progress)
     return resolved,layers,info
 
 

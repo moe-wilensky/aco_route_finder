@@ -165,7 +165,7 @@ class Settings:
     walk_overgrown_roads: bool = False
     allow_rough_roads: bool = False
     allow_unknown_roads: bool = False
-    road_snap_m: float = 15.0
+    road_snap_m: float = 50.0
     road_max_drive_km: float = 60.0
     road_max_expansion_km: float = 30.0
     road_time_limit_s: float = 1800.0

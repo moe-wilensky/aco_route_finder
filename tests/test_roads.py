@@ -2,7 +2,7 @@
 from dataclasses import replace
 import numpy as np
 import pytest
-from test_planner import local_settings
+from test_planner import local_settings, cliff_settings
 from aco_router import planner, geodata, road_walking, roads, screen, validation
 from aco_router.terrain import Terrain, straight, evaluate_segment, objective_cost, InvalidRoute
 from aco_router.search import search, lattice_field
@@ -221,6 +221,29 @@ def test_ambiguous_origin_and_selected_stop(scene):
     assert path(selected[0])[0].length == pytest.approx(33)
 
 
+def test_roads_meeting_beside_the_start_are_not_ambiguous(scene):
+    s,t,meta = scene
+    start = geodata.from_wgs84([[s.start_lon,s.start_lat]],meta)[0]
+    junction = start+[10,-20]
+    fs = [line(geodata.to_wgs84([junction,junction+[0,150]],meta),"1"),
+          line(geodata.to_wgs84([junction,junction+[-150,0]],meta),"2"),
+          line(geodata.to_wgs84([junction,junction+[100,-100]],meta),"3")]
+    graph,error = roads.graph(fs,meta,replace(s,road_snap_m=50),lambda:False)
+    assert not error
+    # The nearest road (line 1, 10 m east of the start) is used.
+    assert graph[-1] == pytest.approx(10, abs=.01)
+
+
+def test_off_network_start_names_the_nearest_road(scene):
+    s,t,meta = scene
+    start = geodata.from_wgs84([[s.start_lon,s.start_lat]],meta)[0]
+    fs = [line(geodata.to_wgs84([start+[0,20],start+[100,20]],meta),"42")]
+    graph,error = roads.graph(fs,meta,replace(s,road_snap_m=15),lambda:False)
+    assert graph is None and "atlas line 42" in error and "20 m away" in error and "road_snap_m = 15 m" in error
+    graph,error = roads.graph(fs,meta,replace(s,road_snap_m=25),lambda:False)
+    assert graph is not None and not error
+
+
 def test_rejects_truncated_and_repeated_pages(local_settings):
     from test_planner import Reply
     class Session:
@@ -268,3 +291,21 @@ def test_alternate_drive_to_same_stop(local_settings, monkeypatch):
     assert drives[0]["cost"]<drives[1]["cost"]
     assert drives[0]["transfer"]==drives[1]["transfer"]
     assert [r["legs"][0]["edges"][0]["id"] for r in drives]==["1","2"]
+
+
+def test_parking_spots_that_cannot_reach_the_goal_are_skipped(cliff_settings,monkeypatch):
+    s = replace(cliff_settings,use_roads=True,road_time_limit_s=60)
+    _,meta,_,_ = geodata.prepare_dem(s)
+    a = geodata.from_wgs84([[s.start_lon,s.start_lat]],meta)[0]
+    features = [line(geodata.to_wgs84([a,a-[0,120]],meta),surface="paved")]
+    monkeypatch.setattr(geodata,"load_layers",lambda *a,**kw:{"roads":dict(features=features,status="available")})
+    result = planner.find_routes(s)
+    report = result["road_search"]
+    assert not result["routes"]
+    assert report["unreachable"] > 0 and report["tested"] == 0, report
+    assert any("parking spots found can reach the destination" in w for w in result["warnings"])
+    assert any("closest point the screen reaches" in w for w in result["warnings"])
+    stop = geodata.to_wgs84([a-[0,60]],meta)[0]
+    selected = planner.find_routes(replace(s,road_stop=list(stop)))
+    assert any("selected stop cannot reach the destination" in w for w in selected["warnings"])
+    assert not any("not reachable on an eligible road" in w for w in selected["warnings"])
