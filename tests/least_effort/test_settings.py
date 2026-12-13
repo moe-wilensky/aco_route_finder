@@ -17,6 +17,15 @@ def test_unknown_sections_and_keys_are_rejected():
 @pytest.mark.parametrize("values", [
     {"effort": {"reference_pace_m_per_min": 0}},
     {"effort": {"max_uphill_grade_pct": 120}},
+    {"effort": {"max_downhill_grade_pct": 46}},  # beyond Minetti's fit
+    {"effort": {"cross_slope_curve": "10:1, 20:2"}},  # must start at 0
+    {"effort": {"cross_slope_curve": "0:1, 20:2, 20:3"}},
+    {"effort": {"cross_slope_curve": "0:1, 20:0.9"}},
+    {"effort": {"cross_slope_curve": "0:1, 20:2, 40:1.5"}},
+    {"effort": {"cross_slope_curve": "0:1, 20"}},
+    {"effort": {"cross_slope_curve": "0:1, 20:inf"}},
+    {"effort": {"cross_slope_curve": "0:1, nan:1.5, 50:2"}},
+    {"effort": {"cross_slope_curve": "0:1, inf:2"}},
     {"effort": {"off_network_factor": 0.5}},
     {"search": {"time_limit_s": 0}},
     {"search": {"memory_limit_mb": -1}},
@@ -32,3 +41,10 @@ def test_values_override_defaults():
     s = Settings.from_dict({"effort": {"reference_pace_m_per_min": "75"}})
     assert s.effort.reference_pace_m_per_min == 75
     assert s.search.time_limit_s == Settings().search.time_limit_s
+
+
+def test_cross_slope_curve_reads_from_ini_text_and_round_trips():
+    s = Settings.from_dict({"effort": {"cross_slope_curve": "0:1, 25:1.2,60:2.5"}})
+    assert s.effort.cross_slope_curve == ((0., 1.), (25., 1.2), (60., 2.5))
+    assert Settings.from_dict(s.to_dict()) == s
+    assert Settings.from_ini("least_effort.ini").effort.cross_slope_curve == Settings().effort.cross_slope_curve

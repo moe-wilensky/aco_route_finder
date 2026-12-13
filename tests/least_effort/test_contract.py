@@ -61,6 +61,11 @@ def test_network_accepts_valid_and_empty_input():
 def test_effort_params_take_grades_as_fractions():
     p = EffortParams.from_settings(Settings.from_dict({"effort": {"max_uphill_grade_pct": 40}}))
     assert p.max_uphill_grade == pytest.approx(0.4)
+    curve = EffortParams.from_settings(Settings.from_dict({"effort": {"cross_slope_curve": "0:1, 50:2"}}))
+    assert curve.cross_slopes.tolist() == [0., 0.5] and curve.cross_slope_factors.tolist() == [1., 2.]
+    assert curve.cross_slopes.dtype == curve.cross_slope_factors.dtype == np.float64
+    with pytest.raises(ValueError, match="equally long"):
+        EffortParams(80., .4, .4, 1.5, [0., .5], [1.])
     assert p.reference_pace_m_per_min == Settings().effort.reference_pace_m_per_min
 
 

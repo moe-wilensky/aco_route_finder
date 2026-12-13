@@ -7,26 +7,49 @@ import math
 from dataclasses import asdict, dataclass, field, fields
 
 DEFAULT_CONFIG = "least_effort.ini"
+# Minetti et al. 2002's cost of walking is fitted for grades within +-45%; limits beyond it would extrapolate.
+MAX_GRADE_PCT = 45.
+
+
+def parse_curve(value):
+    """A piecewise-linear curve: "x:y, x:y, ..." (as in the ini) or pairs; returns a tuple of float pairs."""
+    if isinstance(value, str):
+        value = [part.split(":") for part in value.split(",") if part.strip()]
+    try:
+        return tuple((float(x), float(y)) for x, y in value)
+    except (TypeError, ValueError):
+        raise ValueError(f"not a curve of x:y pairs: {value!r}") from None
 
 
 @dataclass
 class Effort:
     # Level walking pace that one equivalent minute is normalised against.
     reference_pace_m_per_min: float = 80.
-    # Along-route grade limits (%); steeper movements are infeasible.
+    # Along-route grade limits (%, at most MAX_GRADE_PCT); steeper movements are infeasible.
     max_uphill_grade_pct: float = 45.
     max_downhill_grade_pct: float = 45.
     # Surface factor for cells off any mapped network until vegetation data are used.
     off_network_factor: float = 1.5
+    # Effort factor by cross slope (%), "slope:factor" pairs from 0, linear between them, the last
+    # factor beyond (calibration hypothesis).
+    cross_slope_curve: tuple = ((0., 1.), (15., 1.), (30., 1.15), (50., 1.5), (70., 2.), (100., 3.))
 
     def validate(self):
         if not 0 < self.reference_pace_m_per_min < math.inf:
             raise ValueError("reference_pace_m_per_min must be positive")
         for name in ("max_uphill_grade_pct", "max_downhill_grade_pct"):
-            if not 0 < getattr(self, name) <= 100:
-                raise ValueError(f"{name} must be in (0, 100]")
+            if not 0 < getattr(self, name) <= MAX_GRADE_PCT:
+                raise ValueError(f"{name} must be in (0, {MAX_GRADE_PCT:g}] (the range of Minetti's fit)")
         if not 1 <= self.off_network_factor < math.inf:
             raise ValueError("off_network_factor must be at least 1")
+        self.cross_slope_curve = parse_curve(self.cross_slope_curve)
+        slopes = [x for x, _ in self.cross_slope_curve]
+        factors = [y for _, y in self.cross_slope_curve]
+        if (not slopes or not all(math.isfinite(x) for x in slopes) or slopes[0] != 0
+                or any(b <= a for a, b in zip(slopes, slopes[1:]))):
+            raise ValueError("cross_slope_curve slopes must be finite, start at 0 and increase")
+        if not all(1 <= f < math.inf for f in factors) or any(b < a for a, b in zip(factors, factors[1:])):
+            raise ValueError("cross_slope_curve factors must be finite, at least 1 and never decrease")
 
 
 @dataclass
@@ -70,7 +93,7 @@ class Settings:
             extra = set(given) - known
             if extra:
                 raise ValueError(f"Unknown setting: {name}.{sorted(extra)[0]}")
-            parts[name] = model(**{k: float(v) for k, v in given.items()})
+            parts[name] = model(**{k: parse_curve(v) if k.endswith("_curve") else float(v) for k, v in given.items()})
         return cls(**parts).validate()
 
     @classmethod

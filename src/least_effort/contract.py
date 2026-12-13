@@ -115,16 +115,27 @@ class Endpoints:
 
 @dataclass
 class EffortParams:
+    """Grades and cross slopes as fractions (rise / horizontal run); the cross-slope curve as float64
+    arrays of increasing slopes from 0 and their factors."""
     reference_pace_m_per_min: float
     max_uphill_grade: float
     max_downhill_grade: float
     off_network_factor: float
+    cross_slopes: np.ndarray
+    cross_slope_factors: np.ndarray
+
+    def __post_init__(self):
+        self.cross_slopes = _array(self.cross_slopes, np.float64, 1, "cross_slopes")
+        self.cross_slope_factors = _array(self.cross_slope_factors, np.float64, 1, "cross_slope_factors")
+        if len(self.cross_slopes) != len(self.cross_slope_factors) or not len(self.cross_slopes):
+            raise ValueError("cross_slopes and cross_slope_factors must be equally long and not empty")
 
     @classmethod
     def from_settings(cls, settings: Settings):
         e = settings.effort
+        curve = np.array(e.cross_slope_curve, np.float64)
         return cls(e.reference_pace_m_per_min, e.max_uphill_grade_pct / 100, e.max_downhill_grade_pct / 100,
-                   e.off_network_factor)
+                   e.off_network_factor, curve[:, 0] / 100, curve[:, 1])
 
 
 @dataclass
