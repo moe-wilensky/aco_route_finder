@@ -3,6 +3,11 @@ reference_pace_m_per_min = 80
 max_uphill_grade_pct = 45
 max_downhill_grade_pct = 45
 off_network_factor = 1.5
+# mapped roads and trails by surface class (calibration hypotheses)
+good_road_factor = 1
+maintained_trail_factor = 1.05
+rough_trail_factor = 1.2
+abandoned_road_factor = 1.25
 # cross slope %:factor, linear between points, the last factor beyond
 cross_slope_curve = 0:1, 15:1, 30:1.15, 50:1.5, 70:2, 100:3
 
@@ -11,3 +16,7 @@ time_limit_s = 60
 memory_limit_mb = 0
 # cells a search may settle; 0: no limit
 max_expansions = 0
+
+[network]
+# moving-average window (m along the line) smoothing a road's or trail's DEM profile; 0: none
+grade_smoothing_m = 30

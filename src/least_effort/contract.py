@@ -12,13 +12,16 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .settings import MAX_GRADE_PCT, Settings
+from .settings import MAX_GRADE_PCT, SURFACE_FACTORS, Effort, Settings
 
 OPEN, BARRIER, UNKNOWN = 0, 1, 2
 # optimal: proven graph optimum; limit: stopped by time or memory; infeasible: every permitted option
 # exhausted with adequate coverage; incomplete_coverage: the answer depends on data not loaded (Phase 1:
 # no walk exists on the grid as loaded, but cells without elevation might hold one).
 STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
+# Surface classes of mapped roads and trails (Network.edge_surface indexes this; factors in settings.SURFACE_FACTORS).
+SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
+BRIDGE, TUNNEL = 1, 2  # Network.edge_flags bits
 
 
 def _array(value, dtype, ndim, name):
@@ -90,11 +93,22 @@ class TerrainGrid:
 
 @dataclass
 class Network:
-    """A directed line network: node positions and edges between them (Phase 2 adds attributes)."""
+    """A pedestrian line network on a TerrainGrid (built by `least_effort.network.build`).
+
+    nodes: (V, 2) float64 positions in the grid's CRS; node_z: (V,) float64 feature heights (smoothed DEM
+    profile, NaN where missing). edges: (E, 2) node indices, undirected (walked both ways), each lying in one
+    closed grid cell; edge_surface: class index into SURFACES; edge_flags: BRIDGE and/or TUNNEL bits;
+    edge_sources: index into source_ids (-1: none). connectors: (C, 3) int32 rows of (node, row, col), a
+    movement between a node where a line enters a cell and that cell's centre (none on bridges or tunnels).
+    """
     nodes: np.ndarray
     edges: np.ndarray
     source_ids: list = field(default_factory=list)
     edge_sources: np.ndarray | None = None
+    node_z: np.ndarray | None = None
+    edge_surface: np.ndarray | None = None
+    edge_flags: np.ndarray | None = None
+    connectors: np.ndarray | None = None
 
     def __post_init__(self):
         nodes = np.asarray(self.nodes, dtype=np.float64)
@@ -104,12 +118,39 @@ class Network:
             raise ValueError(f"nodes must have shape (n, 2), not {nodes.shape}")
         self.nodes = np.ascontiguousarray(nodes)
         self.edges = _integers(self.edges, "edges (node indices)", 0, len(self.nodes), columns=2)
+        if np.any(self.edges[:, 0] == self.edges[:, 1]):
+            raise ValueError("an edge joins a node to itself")
+        self.source_ids = [str(s) for s in self.source_ids]
+        n = len(self.edges)
         if self.edge_sources is None:
-            self.edge_sources = np.full(len(self.edges), -1, np.int32)
+            self.edge_sources = np.full(n, -1, np.int32)
         # -1: no source.
         self.edge_sources = _integers(self.edge_sources, "edge_sources (source id indices)", -1, len(self.source_ids))
-        if len(self.edge_sources) != len(self.edges):
-            raise ValueError("edge_sources must have one entry per edge")
+        self.node_z = np.full(len(self.nodes), np.nan) if self.node_z is None else _array(self.node_z, np.float64, 1, "node_z")
+        if len(self.node_z) != len(self.nodes):
+            raise ValueError("node_z must have one entry per node")
+        surface = np.zeros(n) if self.edge_surface is None else self.edge_surface
+        self.edge_surface = _integers(surface, "edge_surface (SURFACES indices)", 0, len(SURFACES)).astype(np.int8)
+        flags = np.zeros(n) if self.edge_flags is None else self.edge_flags
+        self.edge_flags = _integers(flags, "edge_flags (BRIDGE | TUNNEL)", 0, (BRIDGE | TUNNEL) + 1).astype(np.uint8)
+        for name in ("edge_sources", "edge_surface", "edge_flags"):
+            if len(getattr(self, name)) != n:
+                raise ValueError(f"{name} must have one entry per edge")
+        connectors = np.zeros((0, 3)) if self.connectors is None else self.connectors
+        self.connectors = _integers(connectors, "connectors (node, row, col)", 0, 2**31 - 1, columns=3)
+        if len(self.connectors) and self.connectors[:, 0].max() >= len(self.nodes):
+            raise ValueError("connectors must name existing nodes")
+
+    def save(self, path):
+        np.savez_compressed(path, nodes=self.nodes, edges=self.edges, source_ids=np.array(self.source_ids, dtype=str),
+                            edge_sources=self.edge_sources, node_z=self.node_z, edge_surface=self.edge_surface,
+                            edge_flags=self.edge_flags, connectors=self.connectors)
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as data:
+            return cls(data["nodes"], data["edges"], data["source_ids"].tolist(), data["edge_sources"], data["node_z"],
+                       data["edge_surface"], data["edge_flags"], data["connectors"])
 
 
 @dataclass
@@ -128,13 +169,15 @@ class Endpoints:
 @dataclass
 class EffortParams:
     """Grades and cross slopes as fractions (rise / horizontal run); the cross-slope curve as float64
-    arrays of increasing slopes from 0 and their factors."""
+    arrays of increasing slopes from 0 and their factors; surface_factors per SURFACES class (default: the
+    settings' defaults)."""
     reference_pace_m_per_min: float
     max_uphill_grade: float
     max_downhill_grade: float
     off_network_factor: float
     cross_slopes: np.ndarray
     cross_slope_factors: np.ndarray
+    surface_factors: np.ndarray | None = None
 
     def __post_init__(self):
         # Minetti's C(i) is fitted within +-45% and turns negative below about -64%: a negative step
@@ -146,13 +189,18 @@ class EffortParams:
         self.cross_slope_factors = _array(self.cross_slope_factors, np.float64, 1, "cross_slope_factors")
         if len(self.cross_slopes) != len(self.cross_slope_factors) or not len(self.cross_slopes):
             raise ValueError("cross_slopes and cross_slope_factors must be equally long and not empty")
+        if self.surface_factors is None:
+            self.surface_factors = [getattr(Effort, name) for name in SURFACE_FACTORS]
+        self.surface_factors = _array(self.surface_factors, np.float64, 1, "surface_factors")
+        if len(self.surface_factors) != len(SURFACES) or not np.all((self.surface_factors >= 1) & np.isfinite(self.surface_factors)):
+            raise ValueError(f"surface_factors must hold {len(SURFACES)} finite factors of at least 1")
 
     @classmethod
     def from_settings(cls, settings: Settings):
         e = settings.effort
         curve = np.array(e.cross_slope_curve, np.float64)
         return cls(e.reference_pace_m_per_min, e.max_uphill_grade_pct / 100, e.max_downhill_grade_pct / 100,
-                   e.off_network_factor, curve[:, 0] / 100, curve[:, 1])
+                   e.off_network_factor, curve[:, 0] / 100, curve[:, 1], [getattr(e, name) for name in SURFACE_FACTORS])
 
 
 @dataclass

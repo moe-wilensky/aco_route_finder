@@ -74,3 +74,94 @@ def test_wgs84_points_land_in_the_grid_crs(tmp_path):
     (sx, sy), (ex, ey) = geodata.to_grid_xy(grid, [[s.start_lon, s.start_lat], [s.end_lon, s.end_lat]])
     assert (sx, sy) == (pytest.approx(450_255, abs=1e-3), pytest.approx(5_499_745, abs=1e-3))
     assert [grid.cell(sx, sy), grid.cell(ex, ey)] == info["endpoints"]
+
+
+def _sources(area, osm=True, polygon=None):
+    from fixtures import X0, Y0
+    y = Y0 - 255
+    area.write_roads([({"DIGITAL_ROAD_ATLAS_LINE_ID": 1, "FEATURE_TYPE": "Road", "ROAD_CLASS": "local", "ROAD_SURFACE": "paved"},
+                       [(X0 + 100, y), (X0 + 800, y)]),
+                      ({"DIGITAL_ROAD_ATLAS_LINE_ID": 2, "FEATURE_TYPE": "Road", "ROAD_CLASS": "driveway", "ROAD_SURFACE": "rough"},
+                       [(X0 + 300, y), (X0 + 300, y + 100)]),
+                      ({"FEATURE_TYPE": "Road", "ROAD_CLASS": "local", "ROAD_SURFACE": "paved"},  # no atlas line id
+                       [(X0 + 400, y), (X0 + 400, y + 100)])])
+    if osm:
+        area.write_osm([(10, {"highway": "path"}, [101, 102], [(X0 + 600, Y0 - 100), (X0 + 600, y)]),
+                        (11, {"highway": "path", "foot": "private"}, [103, 104], [(X0 + 700, Y0 - 100), (X0 + 700, y)])],
+                       polygon=polygon)
+
+
+def test_network_from_the_road_atlas_and_openstreetmap(tmp_path):
+    from least_effort.settings import Network as NetworkSettings
+    area = local_area(tmp_path)
+    area.write_layers(lakes=[], rivers=[])
+    _sources(area)
+    grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    assert sorted(net.source_ids) == ["dra:1", "osm:way:10"]  # driveway, id-less line and private way dropped
+    assert info["complete"] and not info["cache_hit"]
+    assert info["sources"]["dra"] | {"retrieved_at": None} == {"status": "available", "reason": None, "retrieved_at": None,
+                                                              "features": 3, "used": 1}
+    assert info["sources"]["osm"]["used"] == 1 and info["sources"]["osm"]["features"] == 2
+    assert info["km_by_surface"]["good_road"] == pytest.approx(.7, abs=.02)  # within 0.1% grid scale
+    assert info["km_by_surface"]["maintained_trail"] == pytest.approx(.155, abs=.005)
+    road, path = (set(net.edges[net.edge_sources == net.source_ids.index(s)].ravel()) for s in ("dra:1", "osm:way:10"))
+    assert len(road & path) == 1  # the path ends on the road (within JOIN_M after 7-decimal rounding): a T junction
+    x, y = net.nodes.T
+    np.testing.assert_allclose(net.node_z, plane(x, y), atol=1e-3)  # a plane keeps its heights along straight lines
+    again, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    assert info["cache_hit"]
+    np.testing.assert_array_equal(again.edges, net.edges)
+    np.testing.assert_array_equal(again.node_z, net.node_z)
+    _, smoother = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings(grade_smoothing_m=60))
+    assert smoother["cache_key"] != info["cache_key"]
+
+
+def test_a_new_road_layer_rebuilds_the_network(tmp_path):
+    from fixtures import X0, Y0
+    from least_effort.settings import Network as NetworkSettings
+    area = local_area(tmp_path)
+    area.write_layers(lakes=[], rivers=[])
+    _sources(area)
+    grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    _, before = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    area.write_roads([({"DIGITAL_ROAD_ATLAS_LINE_ID": 5, "FEATURE_TYPE": "Bridge", "ROAD_CLASS": "resource",
+                        "ROAD_SURFACE": "rough"}, [(X0 + 100, Y0 - 300), (X0 + 200, Y0 - 300)])], retrieved_at=5.)
+    net, after = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    assert after["cache_key"] != before["cache_key"] and not after["cache_hit"]
+    assert "dra:5" in net.source_ids and after["bridge_km"] == pytest.approx(.1, abs=.002)
+
+
+@pytest.mark.parametrize("missing, reason", [("roads", "Not cached"), ("osm", "not been downloaded"),
+                                             ("osm_area", "extends beyond")])
+def test_a_missing_source_leaves_the_network_incomplete(tmp_path, missing, reason):
+    from fixtures import lonlat, X0, Y0
+    from least_effort.settings import Network as NetworkSettings
+    area = local_area(tmp_path)
+    area.write_layers(lakes=[], rivers=[])
+    far = [list(lonlat(X0 + dx, Y0 + 50_000 + dy)) for dx, dy in ((0, 0), (1000, 0), (1000, 1000), (0, 1000))]
+    _sources(area, osm=missing != "osm", polygon=far if missing == "osm_area" else None)
+    if missing == "roads":
+        from aco_router import geodata as aco
+        for path in (tmp_path / "work" / "layers").glob("*.json"):
+            if aco.LAYERS["roads"] in path.read_text():
+                path.unlink()
+    grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    source = info["sources"]["dra" if missing == "roads" else "osm"]
+    assert not info["complete"] and source["status"] == "unavailable" and reason in source["reason"]
+    assert source["used"] == 0 and len(net.edges) > 0  # the other source still builds
+
+
+def test_network_edges_stay_inside_a_search_polygon(tmp_path):
+    from least_effort.settings import Network as NetworkSettings
+    area = local_area(tmp_path)
+    w, s_, e, n = aco_geodata.search_bounds(area.settings)[2]
+    area.settings = replace(area.settings, search_polygon=[[w, s_], [e, s_], [w, n]])  # the south-west half
+    area.write_layers(lakes=[], rivers=[])
+    _sources(area, osm=False)
+    grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
+    cells = [grid.cell(*((net.nodes[a] + net.nodes[b]) / 2)) for a, b in net.edges]
+    assert cells and all(grid.mask[c] != BARRIER for c in cells)  # outside the polygon is BARRIER in the grid
+    assert info["water_crossings"] == 0 and .2 < info["km_by_surface"]["good_road"] < .65  # the 700 m road is cut

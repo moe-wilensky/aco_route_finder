@@ -187,16 +187,49 @@ class Area:
     settings: object  # aco_router Settings
     lake: list  # projected ring of the lake
 
-    def write_layers(self, **features):
-        """Cache water layers for the area (name -> list of projected rings) as load_layers stores them."""
+    def _write_layer(self, name, features, status="available", retrieved_at=1.):
         from aco_router import geodata
         bounds = geodata.search_bounds(self.settings)[2]
+        path = Path(self.settings.work_dir) / "layers" / (geodata.cache_key([geodata.LAYERS[name], bounds]) + ".json")
+        geodata.atomic_json(path, {"status": status, "layer": geodata.LAYERS[name], "retrieved_at": retrieved_at,
+                                   "type": "FeatureCollection", "features": features})
+
+    def write_layers(self, **features):
+        """Cache water layers for the area (name -> list of projected rings) as load_layers stores them."""
         for name, rings in features.items():
-            path = Path(self.settings.work_dir) / "layers" / (geodata.cache_key([geodata.LAYERS[name], bounds]) + ".json")
             geometry = [{"type": "Polygon", "coordinates": [[list(lonlat(x, y)) for x, y in ring]]} for ring in rings]
-            geodata.atomic_json(path, {"status": "available", "layer": geodata.LAYERS[name], "retrieved_at": 1.,
-                                       "type": "FeatureCollection",
-                                       "features": [{"type": "Feature", "geometry": g, "properties": {}} for g in geometry]})
+            self._write_layer(name, [{"type": "Feature", "geometry": g, "properties": {}} for g in geometry])
+
+    def write_roads(self, roads, retrieved_at=1.):
+        """Cache the Digital Road Atlas layer: (properties, projected points) pairs as LineStrings."""
+        self._write_layer("roads", [{"type": "Feature", "properties": props,
+                                     "geometry": {"type": "LineString", "coordinates": [list(lonlat(x, y)) for x, y in points]}}
+                                    for props, points in roads], retrieved_at=retrieved_at)
+
+    def write_osm(self, ways, blocked=(), polygon=None):
+        """An OpenStreetMap index (manifest and tiles) as osm.build_index writes it. ways: (way id, tags, node ids,
+        projected points); blocked: node ids tagged barrier=wall; polygon: the extract boundary ([lon, lat] ring,
+        default a box well round the area)."""
+        from aco_router import geodata, osm
+        root = osm.index_dir(self.settings)
+        root.mkdir(parents=True, exist_ok=True)
+        tiles = {}
+        for way_id, tags, nodes, points in ways:
+            geometry = [[round(v, 7) for v in lonlat(x, y)] for x, y in points]
+            lons, lats = [g[0] for g in geometry], [g[1] for g in geometry]
+            box = (min(lons), min(lats), max(lons), max(lats))
+            record = dict(id=way_id, tags=tags, nodes=list(nodes), geometry=geometry, box=box,
+                          tagged={str(n): {"barrier": "wall"} for n in nodes if n in blocked})
+            for key in osm._tiles(*box):
+                tiles.setdefault(key, []).append(record)
+        for (x, y), records in tiles.items():
+            geodata.atomic_json(root / f"{x}_{y}.json", records)
+        if polygon is None:
+            lon, lat = lonlat(X0, Y0)
+            polygon = [[lon - 1, lat - 1], [lon + 1, lat - 1], [lon + 1, lat + 1], [lon - 1, lat + 1]]
+        geodata.atomic_json(root / "manifest.json", dict(version=osm.INDEX_VERSION, source=osm.EXTRACT_URL, name=osm.EXTRACT_NAME,
+                                                         polygon=[[polygon, False]], ways=len(ways), tiles=len(tiles),
+                                                         osm_timestamp="2026-12-01T00:00:00Z", built_at=2.))
 
 
 def local_area(tmp_path):

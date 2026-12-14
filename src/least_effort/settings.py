@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, field, fields
 DEFAULT_CONFIG = "least_effort.ini"
 # Minetti et al. 2002's cost of walking is fitted for grades within +-45%; limits beyond it would extrapolate.
 MAX_GRADE_PCT = 45.
+# Effort keys of the network surface classes, in contract.SURFACES order.
+SURFACE_FACTORS = ("good_road_factor", "maintained_trail_factor", "rough_trail_factor", "abandoned_road_factor")
 
 
 def parse_curve(value):
@@ -30,6 +32,11 @@ class Effort:
     max_downhill_grade_pct: float = 45.
     # Surface factor for cells off any mapped network until vegetation data are used.
     off_network_factor: float = 1.5
+    # Surface factors of mapped roads and trails by class (contract.SURFACES; calibration hypotheses).
+    good_road_factor: float = 1.
+    maintained_trail_factor: float = 1.05
+    rough_trail_factor: float = 1.2
+    abandoned_road_factor: float = 1.25
     # Effort factor by cross slope (%), "slope:factor" pairs from 0, linear between them, the last
     # factor beyond (calibration hypothesis).
     cross_slope_curve: tuple = ((0., 1.), (15., 1.), (30., 1.15), (50., 1.5), (70., 2.), (100., 3.))
@@ -40,8 +47,9 @@ class Effort:
         for name in ("max_uphill_grade_pct", "max_downhill_grade_pct"):
             if not 0 < getattr(self, name) <= MAX_GRADE_PCT:
                 raise ValueError(f"{name} must be in (0, {MAX_GRADE_PCT:g}] (the range of Minetti's fit)")
-        if not 1 <= self.off_network_factor < math.inf:
-            raise ValueError("off_network_factor must be at least 1")
+        for name in ("off_network_factor",) + SURFACE_FACTORS:
+            if not 1 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be at least 1")
         self.cross_slope_curve = parse_curve(self.cross_slope_curve)
         slopes = [x for x, _ in self.cross_slope_curve]
         factors = [y for _, y in self.cross_slope_curve]
@@ -70,17 +78,29 @@ class Search:
         self.max_expansions = int(self.max_expansions)
 
 
-SECTIONS = {"effort": Effort, "search": Search}
+@dataclass
+class Network:
+    # Window (m, along the line) of the moving average that smooths a road's or trail's DEM profile; 0: none.
+    grade_smoothing_m: float = 30.
+
+    def validate(self):
+        if not 0 <= self.grade_smoothing_m < math.inf:
+            raise ValueError("grade_smoothing_m must not be negative")
+
+
+SECTIONS = {"effort": Effort, "search": Search, "network": Network}
 
 
 @dataclass
 class Settings:
     effort: Effort = field(default_factory=Effort)
     search: Search = field(default_factory=Search)
+    network: Network = field(default_factory=Network)
 
     def validate(self):
         self.effort.validate()
         self.search.validate()
+        self.network.validate()
         return self
 
     def to_dict(self):

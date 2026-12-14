@@ -12,6 +12,13 @@ UTM by default). Steps are measured in those metres; ground metres differ by the
 Grids are cached as `.npz` under `<work_dir>/least-effort/terrain/<key>/`, keyed by the DEM's cache
 key (its sources, bounds, CRS, resolution, mosaic version), the water layers used, the polygon and
 TERRAIN_VERSION.
+
+`prepare_network` builds the pedestrian `Network` on such a grid (`least_effort.network.build`) from the
+cached BC Digital Road Atlas layer (`load_layers(fetch=False)["roads"]`) and the indexed OpenStreetMap
+extract (`osm.load(fetch=False)`, ways `osm.permitted` allows), cached as `.npz` under
+`<work_dir>/least-effort/network/<key>/`, keyed by the grid's key, the sources' area, the polygon, the road
+layer, the OSM index (or why it is unavailable), grade_smoothing_m and NETWORK_VERSION. Surface factors are
+not in the key: edges store their class. Edges in cells outside a `search_polygon` are dropped.
 """
 import json
 from dataclasses import replace
@@ -22,6 +29,8 @@ import numpy as np
 from .contract import BARRIER, OPEN, UNKNOWN, TerrainGrid
 
 TERRAIN_VERSION = 1
+# Bump when network.build or the classification changes, so cached networks are rebuilt.
+NETWORK_VERSION = 1
 WATER = ("lakes", "rivers")
 KNOWN = ("available", "stale")  # stale: cached copy kept after a failed refresh
 
@@ -88,6 +97,83 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
         grid.save(root / "grid.npz")
         geodata.atomic_json(root / "info.json", info)
     return grid, info | {"endpoints": [tuple(map(int, cell)) for cell in endpoints], "cache_hit": hit}
+
+
+def _network_lines(roads, trails, crs):
+    """network.Line objects (in crs) of the walkable DRA lines and OSM ways; with the count used per source."""
+    from pyproj import Transformer
+
+    from aco_router import osm
+    from aco_router.road_walking import attributes, lines
+
+    from . import network
+    found = []  # (source_id, lon/lat coordinates, classification, node ids)
+    for props, coords in lines(roads.get("features") or []):
+        kind = network.classify_dra(*attributes(props), props.get("ACCESS"))
+        line_id = str(props.get("DIGITAL_ROAD_ATLAS_LINE_ID") or "")
+        if kind and line_id:
+            found.append((f"dra:{line_id}", coords, kind, None))
+    dra = len(found)
+    for feature in trails.get("features") or []:
+        props = feature.get("properties") or {}
+        tags = props.get("tags") or {}
+        coords = np.asarray((feature.get("geometry") or {}).get("coordinates") or [], float)
+        kind = network.classify_osm(tags) if osm.permitted(tags) else None
+        if kind and coords.ndim == 2 and len(coords) >= 2 and len(props.get("nodes") or []) == len(coords):
+            found.append((str(feature.get("id")), coords[:, :2], kind, list(props["nodes"])))
+    if not found:
+        return [], {"dra": 0, "osm": 0}
+    points = np.concatenate([coords for _, coords, _, _ in found])
+    x, y = Transformer.from_crs(4326, crs, always_xy=True).transform(points[:, 0], points[:, 1])
+    xy = np.column_stack([x, y])
+    out, at = [], 0
+    for source_id, coords, (surface, bridge, tunnel), ids in found:
+        out.append(network.Line(source_id, xy[at:at + len(coords)], surface, bridge, tunnel, ids))
+        at += len(coords)
+    return out, {"dra": dra, "osm": len(found) - dra}
+
+
+def prepare_network(settings, grid, grid_info, network_settings, layer_settings=None):
+    """(Network, info) of the mapped roads and trails on a grid from prepare_grid (grid_info: its info).
+
+    Sources are read for layer_settings' area (default: settings'), as prepare_grid reads water. info:
+    `network.info` counts plus `sources` (`dra`, `osm`: status, reason, retrieved_at / osm_timestamp,
+    features, used), `complete` (both sources loaded), `grade_smoothing_m`, `cache_key`, `cache_hit`.
+    """
+    from aco_router import geodata, osm
+
+    from . import network
+    from .contract import Network
+    area = layer_settings or settings
+    roads = geodata.load_layers(area, fetch=False).get("roads", {})
+    trails = osm.load(area, fetch=False)
+    sources = {"dra": {"status": roads.get("status", "unavailable"), "reason": roads.get("reason"),
+                       "retrieved_at": roads.get("retrieved_at"), "features": len(roads.get("features") or [])},
+               "osm": {"status": trails.get("status", "unavailable"), "reason": trails.get("reason"),
+                       "osm_timestamp": trails.get("osm_timestamp"), "features": len(trails.get("features") or [])}}
+    smoothing = float(network_settings.grade_smoothing_m)
+    key = geodata.cache_key([grid_info["cache_key"], geodata.search_bounds(area)[2], settings.search_polygon, _layer_key(roads),
+                             [trails.get("status"), trails.get("reason"), trails.get("retrieved_at"),
+                              trails.get("osm_timestamp"), osm.INDEX_VERSION], smoothing, NETWORK_VERSION])
+    root = Path(settings.work_dir) / "least-effort" / "network" / key
+    hit = (root / "network.npz").exists() and (root / "info.json").exists()
+    if hit:
+        return Network.load(root / "network.npz"), json.loads((root / "info.json").read_text()) | {"cache_hit": True}
+    lines, used = _network_lines(roads, trails, grid.crs)
+    outside = None
+    if settings.search_polygon:  # as prepare_grid: cells outside the drawn area
+        metadata = {"crs": grid.crs, "transform": [grid.cell_m, 0., grid.origin_x, 0., -grid.cell_m, grid.origin_y]}
+        outside = ~geodata.polygon_mask(settings.search_polygon, metadata, grid.shape)
+    built = network.build(lines, grid, smoothing, trails.get("blocked_nodes") or (), outside)
+    for name in sources:
+        sources[name]["used"] = used[name]
+    info = network.info(built, grid, outside) | {
+        "sources": sources, "complete": all(v["status"] in KNOWN for v in sources.values()),
+        "grade_smoothing_m": smoothing, "cache_key": key, "network_version": NETWORK_VERSION}
+    root.mkdir(parents=True, exist_ok=True)
+    built.save(root / "network.npz")
+    geodata.atomic_json(root / "info.json", info)
+    return built, info | {"cache_hit": False}
 
 
 def to_grid_xy(grid, lonlat):

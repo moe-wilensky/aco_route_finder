@@ -27,6 +27,11 @@ def test_unknown_sections_and_keys_are_rejected():
     {"effort": {"cross_slope_curve": "0:1, nan:1.5, 50:2"}},
     {"effort": {"cross_slope_curve": "0:1, inf:2"}},
     {"effort": {"off_network_factor": 0.5}},
+    {"effort": {"good_road_factor": 0.99}},
+    {"effort": {"abandoned_road_factor": "inf"}},
+    {"network": {"grade_smoothing_m": -1}},
+    {"network": {"grade_smoothing_m": "nan"}},
+    {"network": {"junction_m": 1}},
     {"search": {"time_limit_s": 0}},
     {"search": {"memory_limit_mb": -1}},
     {"search": {"max_expansions": -1}},
@@ -51,3 +56,9 @@ def test_cross_slope_curve_reads_from_ini_text_and_round_trips():
     assert s.effort.cross_slope_curve == ((0., 1.), (25., 1.2), (60., 2.5))
     assert Settings.from_dict(s.to_dict()) == s
     assert Settings.from_ini("least_effort.ini").effort.cross_slope_curve == Settings().effort.cross_slope_curve
+
+
+def test_network_section_reads_from_ini():
+    s = Settings.from_ini("least_effort.ini")
+    assert s.network.grade_smoothing_m == 30 and s.effort.abandoned_road_factor == 1.25
+    assert Settings.from_dict({"network": {"grade_smoothing_m": "0"}}).network.grade_smoothing_m == 0

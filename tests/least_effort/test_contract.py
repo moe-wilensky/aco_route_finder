@@ -45,6 +45,14 @@ def test_cell_and_centre_agree():
     (dict(edges=[[0, 1]], source_ids=["a"], edge_sources=[-7]), "source id"),
     (dict(edges=[[0, 1, 1]]), "shape"),
     (dict(nodes=[[0, 0, 9], [1, 1, 9]], edges=[[0, 1]]), "shape"),
+    (dict(edges=[[1, 1]]), "itself"),
+    (dict(edges=[[0, 1]], node_z=[1.]), "node_z"),
+    (dict(edges=[[0, 1]], edge_surface=[4]), "SURFACES"),
+    (dict(edges=[[0, 1]], edge_surface=[0, 0]), "edge_surface"),
+    (dict(edges=[[0, 1]], edge_flags=[4]), "BRIDGE"),
+    (dict(edges=[[0, 1]], connectors=[[2, 0, 0]]), "existing nodes"),
+    (dict(edges=[[0, 1]], connectors=[[0, -1, 0]]), "connectors"),
+    (dict(edges=[[0, 1]], connectors=[[0, 0]]), "shape"),
 ])
 def test_network_contract_errors(kw, message):
     with pytest.raises(ValueError, match=message):
@@ -54,8 +62,26 @@ def test_network_contract_errors(kw, message):
 def test_network_accepts_valid_and_empty_input():
     n = Network(nodes=[[0, 0], [1, 1]], edges=[[0, 1]], source_ids=["dra:1"], edge_sources=[0])
     assert n.edges.dtype == np.int32 and n.edge_sources.tolist() == [0]
+    assert np.isnan(n.node_z).all() and n.edge_surface.tolist() == [0] and n.edge_flags.tolist() == [0]
+    assert n.connectors.shape == (0, 3) and n.connectors.dtype == np.int32
     empty = Network(nodes=[], edges=[])
     assert empty.nodes.shape == (0, 2) and empty.edges.shape == (0, 2) and empty.edge_sources.shape == (0,)
+    assert empty.node_z.shape == (0,) and empty.connectors.shape == (0, 3)
+
+
+def test_network_saves_and_loads_when_empty(tmp_path):
+    Network(nodes=[], edges=[]).save(tmp_path / "n.npz")
+    back = Network.load(tmp_path / "n.npz")
+    assert back.source_ids == [] and back.edges.shape == (0, 2) and back.connectors.shape == (0, 3)
+
+
+def test_surface_factors_come_from_settings():
+    p = EffortParams.from_settings(Settings.from_dict({"effort": {"rough_trail_factor": 1.4}}))
+    assert p.surface_factors.tolist() == [1., 1.05, 1.4, 1.25] and p.surface_factors.dtype == np.float64
+    assert EffortParams(80., .4, .4, 1.5, [0.], [1.]).surface_factors.tolist() == [1., 1.05, 1.2, 1.25]
+    for factors in ([1., 1.], [1., .9, 1., 1.], [1., 1., np.inf, 1.]):
+        with pytest.raises(ValueError, match="surface_factors"):
+            EffortParams(80., .4, .4, 1.5, [0.], [1.], factors)
 
 
 def test_effort_params_take_grades_as_fractions():
