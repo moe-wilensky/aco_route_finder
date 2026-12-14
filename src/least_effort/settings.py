@@ -11,6 +11,35 @@ DEFAULT_CONFIG = "least_effort.ini"
 MAX_GRADE_PCT = 45.
 # Effort keys of the network surface classes, in contract.SURFACES order.
 SURFACE_FACTORS = ("good_road_factor", "maintained_trail_factor", "rough_trail_factor", "abandoned_road_factor")
+# Vehicle road classes and surfaces (contract.VehicleNetwork's edge_class and edge_surface index these; DRA
+# classes map onto them in vehicle.classify_dra_vehicle). poor: seasonal, overgrown or unknown surfaces.
+ROAD_CLASSES = ("highway", "arterial", "collector", "local", "ramp", "lane", "service", "resource", "recreation",
+                "unknown")
+ROAD_SURFACES = ("paved", "loose", "rough", "poor")
+POLICIES = ("primary", "conservative")
+
+
+def parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "yes", "true", "on"):
+        return True
+    if text in ("0", "no", "false", "off"):
+        return False
+    raise ValueError(f"not a boolean: {value!r}")
+
+
+def parse_table(value):
+    """A table of named values: "name:value, ..." (as in the ini), pairs or a dict; returns a dict of floats."""
+    if isinstance(value, dict):
+        value = value.items()
+    elif isinstance(value, str):
+        value = [part.split(":") for part in value.split(",") if part.strip()]
+    try:
+        return {str(name).strip(): float(v) for name, v in value}
+    except (TypeError, ValueError):
+        raise ValueError(f"not a table of name:value pairs: {value!r}") from None
 
 
 def parse_curve(value):
@@ -88,7 +117,74 @@ class Network:
             raise ValueError("grade_smoothing_m must not be negative")
 
 
-SECTIONS = {"effort": Effort, "search": Search, "network": Network}
+PAVED_KMH = {"highway": 90., "arterial": 70., "collector": 60., "local": 50., "ramp": 50., "lane": 30.,
+             "service": 30., "resource": 60., "recreation": 20., "unknown": 50.}
+LOOSE_KMH = {name: 40. for name in ROAD_CLASSES} | {"lane": 20., "service": 20., "recreation": 20.}
+ROUGH_KMH = {name: 20. for name in ROAD_CLASSES}
+POOR_KMH = {name: 10. for name in ROAD_CLASSES}
+
+
+@dataclass
+class Drive:
+    """Driving (calibration hypotheses). Speeds (km/h) per road class for each surface; effort is a fraction of
+    the travel time by surface; parking_min is charged at every driving finish."""
+    enabled: bool = True
+    # The car starts on the nearest drivable road within origin_snap_m of the origin (else no driving); a
+    # destination within destination_snap_m of a mapped line is moved onto it.
+    origin_snap_m: float = 50.
+    destination_snap_m: float = 10.
+    # Hard caps on the drive; 0: none.
+    max_drive_km: float = 60.
+    max_drive_min: float = 0.
+    parking_min: float = 5.
+    paved_speed_kmh: dict = field(default_factory=lambda: dict(PAVED_KMH))
+    loose_speed_kmh: dict = field(default_factory=lambda: dict(LOOSE_KMH))
+    rough_speed_kmh: dict = field(default_factory=lambda: dict(ROUGH_KMH))
+    poor_speed_kmh: dict = field(default_factory=lambda: dict(POOR_KMH))
+    paved_effort: float = .10
+    loose_effort: float = .15
+    rough_effort: float = .20
+    poor_effort: float = .20
+    # OSM attributes move onto DRA lines within osm_match_m; parking points within parking_match_m of a road
+    # where a car may stop.
+    osm_match_m: float = 15.
+    parking_match_m: float = 50.
+    # Roads are loaded over the walk grid's box plus road_margin_m, growing up to max_road_margin_m.
+    road_margin_m: float = 10000.
+    max_road_margin_m: float = 60000.
+
+    def validate(self):
+        self.enabled = parse_bool(self.enabled)
+        for name in ("origin_snap_m", "destination_snap_m", "max_drive_km", "max_drive_min", "parking_min",
+                     "osm_match_m", "parking_match_m", "road_margin_m", "max_road_margin_m"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and not negative")
+        if self.max_road_margin_m < self.road_margin_m:
+            raise ValueError("max_road_margin_m must be at least road_margin_m")
+        for surface in ROAD_SURFACES:
+            name = f"{surface}_speed_kmh"
+            table = parse_table(getattr(self, name))
+            if set(table) != set(ROAD_CLASSES):
+                raise ValueError(f"{name} must give a speed for each road class: {', '.join(ROAD_CLASSES)}")
+            if not all(0 < v < math.inf for v in table.values()):
+                raise ValueError(f"{name} speeds must be positive")
+            setattr(self, name, {c: table[c] for c in ROAD_CLASSES})
+            effort_name = f"{surface}_effort"
+            if not 0 <= getattr(self, effort_name) < math.inf:
+                raise ValueError(f"{effort_name} must be finite and not negative")
+
+
+SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive}
+
+
+def _parse(key, value):
+    if key.endswith("_curve"):
+        return parse_curve(value)
+    if key.endswith("_kmh"):
+        return parse_table(value)
+    if key == "enabled":
+        return parse_bool(value)
+    return float(value)
 
 
 @dataclass
@@ -96,11 +192,13 @@ class Settings:
     effort: Effort = field(default_factory=Effort)
     search: Search = field(default_factory=Search)
     network: Network = field(default_factory=Network)
+    drive: Drive = field(default_factory=Drive)
 
     def validate(self):
         self.effort.validate()
         self.search.validate()
         self.network.validate()
+        self.drive.validate()
         return self
 
     def to_dict(self):
@@ -118,7 +216,7 @@ class Settings:
             extra = set(given) - known
             if extra:
                 raise ValueError(f"Unknown setting: {name}.{sorted(extra)[0]}")
-            parts[name] = model(**{k: parse_curve(v) if k.endswith("_curve") else float(v) for k, v in given.items()})
+            parts[name] = model(**{k: _parse(k, v) for k, v in given.items()})
         return cls(**parts).validate()
 
     @classmethod

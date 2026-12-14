@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass, field
 
 from . import effort
-from .contract import BARRIER, SURFACES, UNKNOWN
+from .contract import BARRIER, DIRECTION_ASSUMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
 
 NEIGHBOURS = {(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)} - {(0, 0)}
 
@@ -509,4 +509,66 @@ def replay_line(grid, points, params, spacing_m=None):
         out.barrier_samples += int(grid.mask[first] == BARRIER)
         out.unknown_samples += int(grid.mask[first] == UNKNOWN)
     out.feasible = not (out.infeasible_pieces or out.barrier_samples)
+    return out
+
+
+# --- Drives over a VehicleNetwork ---
+
+@dataclass
+class DriveReplay:
+    """A drive replayed edge by edge: effort_min (equivalent minutes), minutes and metres summed in path order,
+    vertices visited, metres on edges flagged uncertain or direction-assumed. On an infeasible drive effort_min
+    is infinite and failed_step indexes the edge that failed (None: before the first)."""
+    feasible: bool
+    edges: list
+    vertices: list = field(default_factory=list)
+    effort_min: float = 0.
+    minutes: float = 0.
+    metres: float = 0.
+    uncertain_m: float = 0.
+    direction_assumed_m: float = 0.
+    reason: str | None = None
+    failed_step: int | None = None
+
+
+def replay_drive(vehicle, edges, params, policy="primary", start=None):
+    """Replay a drive along directed edges of `vehicle` (indices, in order; each must leave the vertex the one
+    before arrived at, the first `start` when given): each edge's length from its end points (math.hypot), its
+    minutes = length x 0.06 / speed (params.speed_kmh by class and surface) and effort = minutes x
+    params.effort[surface], summed in path order; the conservative policy may not use an edge flagged uncertain;
+    the running minutes and metres may not pass params' caps (0: none)."""
+    edges = [int(e) for e in edges]
+    out = DriveReplay(feasible=True, edges=edges, vertices=[] if start is None else [int(start)])
+
+    def fail(step, reason):
+        out.feasible, out.reason, out.failed_step, out.effort_min = False, reason, step, math.inf
+        return out
+
+    if policy not in POLICIES:
+        raise ValueError(f"unknown policy {policy!r}")
+    for k, e in enumerate(edges):
+        if not 0 <= e < len(vehicle.edges):
+            return fail(k, f"edge {e} is not in the vehicle network")
+        a, b = (int(v) for v in vehicle.edges[e])
+        if out.vertices and out.vertices[-1] != a:
+            return fail(k, f"edge {e} leaves vertex {a}, not {out.vertices[-1]} (one-way or not adjoining)")
+        if not out.vertices:
+            out.vertices.append(a)
+        flags = int(vehicle.edge_flags[e])
+        if policy == "conservative" and flags & UNCERTAIN:
+            return fail(k, f"edge {e} is uncertain: the conservative policy does not use it")
+        (xa, ya), (xb, yb) = vehicle.nodes[a], vehicle.nodes[b]
+        length = math.hypot(xb - xa, yb - ya)
+        surface = int(vehicle.edge_surface[e])
+        minutes = length * 0.06 / float(params.speed_kmh[int(vehicle.edge_class[e]), surface])
+        out.effort_min += minutes * float(params.effort[surface])
+        out.minutes += minutes
+        out.metres += length
+        out.uncertain_m += length if flags & UNCERTAIN else 0.
+        out.direction_assumed_m += length if flags & DIRECTION_ASSUMED else 0.
+        out.vertices.append(b)
+        if params.max_drive_min and out.minutes > params.max_drive_min:
+            return fail(k, f"the drive passes max_drive_min ({out.minutes:.3f} > {params.max_drive_min:g})")
+        if params.max_drive_m and out.metres > params.max_drive_m:
+            return fail(k, f"the drive passes max_drive_km ({out.metres / 1000:.3f} > {params.max_drive_m / 1000:g})")
     return out

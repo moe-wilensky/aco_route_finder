@@ -4,6 +4,7 @@ Each fixture is a `Case`: the grid, source and goal cells, whether a path exists
 default effort settings (45% grade limits) and, for some without one, whether missing elevation may hide it.
 NETWORK_FIXTURES add a pedestrian network built by `least_effort.network.build` from synthetic lines.
 """
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -493,3 +494,191 @@ def local_area(tmp_path):
                                        work_dir=str(tmp_path / "work"), resolution_m=10, buffer_m=200))
     lake = [(X0 + 400, Y0 - 150), (X0 + 500, Y0 - 150), (X0 + 500, Y0 - 350), (X0 + 400, Y0 - 350)]
     return Area(settings, lake)
+
+
+# --- Vehicle networks (3a). Lengths are whole metres along axis-parallel lines, so every edge's length,
+# minutes and effort are the same doubles for the native search, J0 and replay; caps lie between drives'
+# totals. Default DriveParams: paved local 50 km/h at 0.10, loose resource 40 km/h at 0.15, rough 20 at 0.20. ---
+
+from least_effort import vehicle as vehicles  # noqa: E402
+from least_effort.contract import DriveParams, VehicleNetwork  # noqa: E402
+from least_effort.settings import Settings  # noqa: E402
+
+
+@dataclass
+class DriveCase:
+    vehicle: VehicleNetwork
+    start: int
+    params: DriveParams
+    points: dict  # name -> vertex
+    grid: TerrainGrid = None
+    ped: object = None  # contract.Network
+
+
+def drive_params(**caps):
+    """Default settings' tables with caps (max_drive_min, max_drive_m)."""
+    params = DriveParams.from_settings(Settings())
+    params.max_drive_m, params.max_drive_min = 0., 0.
+    for name, value in caps.items():
+        setattr(params, name, float(value))
+    return params
+
+
+def far_grid():
+    """A one-cell walk grid far from the roads: no cell-boundary vertices, no stops."""
+    return TerrainGrid(np.zeros((1, 1)), np.zeros((1, 1)), CELL, 1e6, 1e6, "EPSG:3005")
+
+
+AREA = (-1e7, -1e7, 1e7, 1e7)
+
+
+def road_line(source, points, road_class="local", surface="paved", kind="road", access=""):
+    return vehicles.RoadLine(source, np.asarray(points, float),
+                             vehicles.classify_dra_vehicle(kind, road_class, surface, access))
+
+
+def vertex_at(vehicle, xy):
+    """The vertex at a point (the first of several, e.g. a closed gate's two)."""
+    gaps = np.hypot(*(vehicle.nodes - np.asarray(xy, float)).T)
+    v = int(np.argmin(gaps))
+    assert gaps[v] < 1e-6, f"no vertex at {xy}"
+    return v
+
+
+def vertices_at(vehicle, xy):
+    return [int(v) for v in np.flatnonzero(np.hypot(*(vehicle.nodes - np.asarray(xy, float)).T) < 1e-6)]
+
+
+def _case(lines, start, points, osm=None, params=None, grid_=None, ped=None):
+    g = grid_ or far_grid()
+    built, _ = vehicles.build(lines, AREA, g, ped, osm)
+    return DriveCase(built, vertex_at(built, start), params or drive_params(),
+                     {name: vertex_at(built, xy) for name, xy in points.items()}, g, ped)
+
+
+# Two drives from S (0, 0) to J (1000, 0): A paved local over 3000 m (3.6 min, effort 0.36: cheap but slow),
+# B loose resource over 2000 m (3.0 min, effort 0.45: dear but fast); J -> P (2000, 0) paved, 1000 m.
+def _two_drives():
+    return [road_line("dra:A", [(0, 0), (0, 1000), (1000, 1000), (1000, 0)]),
+            road_line("dra:B", [(0, 0), (0, -500), (1000, -500), (1000, 0)], "resource", "loose"),
+            road_line("dra:JP", [(1000, 0), (2000, 0)])]
+
+
+def competing_drives(max_drive_min=0.):
+    """No cap: A to J is cheapest. max_drive_min 3.3: only B arrives in time. 2.5: J is out of reach."""
+    return _case(_two_drives(), (0, 0), {"J": (1000, 0), "P": (2000, 0), "A": (0, 1000), "B": (0, -500)},
+                 params=drive_params(max_drive_min=max_drive_min))
+
+
+def junction_budget(max_drive_m=3500.):
+    """With max_drive_km 3.5, A reaches J cheaper (3000 m) but has 500 m left; only B (2000 m) has the 1000 m to
+    P: P is reached via B while J's best arrival stays A's. Caps off (0): A alone serves J and P."""
+    return _case(_two_drives(), (0, 0), {"J": (1000, 0), "P": (2000, 0), "A": (0, 1000), "B": (0, -500)},
+                 params=drive_params(max_drive_m=max_drive_m))
+
+
+def _osm_way(points, **tags):
+    return vehicles.OsmWay(np.asarray(points, float), tags)
+
+
+def access_policies():
+    """S (0, 0) to P (4000, 0). A closed gate (2000, 0) on the direct road; a rough resource shortcut S -> M
+    (0, 100) and an unknown gate (2000, 100) on the road M -> P (primary: 0.552); a confirmed detour by y = -3000
+    (10 km, 1.2). Primary takes the shortcut and the unknown gate, conservative the detour, neither the closed
+    gate; both may drive up to it."""
+    lines = [road_line("dra:direct", [(0, 0), (4000, 0)]),
+             road_line("dra:shortcut", [(0, 0), (0, 100)], "resource", "rough"),
+             road_line("dra:gated", [(0, 100), (4000, 100), (4000, 0)]),
+             road_line("dra:detour", [(0, 0), (0, -3000), (4000, -3000), (4000, 0)])]
+    osm = vehicles.OsmData(
+        [_osm_way([(0, 0), (4000, 0)], highway="unclassified"), _osm_way([(0, 100), (4000, 100)], highway="unclassified")],
+        [vehicles.OsmBarrier((2000, 0), {"barrier": "gate", "access": "no"}, (0,)),
+         vehicles.OsmBarrier((2000, 100), {"barrier": "gate"}, (1,))])
+    return _case(lines, (0, 0), {"P": (4000, 0), "M": (0, 100), "closed": (2000, 0), "unknown": (2000, 100)}, osm)
+
+
+def one_way():
+    """Two roads between S (0, 0) and P (1000, 0): the short one (y = 0) follows an OSM oneway way digitised
+    S -> P; the long one (by y = 500, 2000 m) has no OSM way: two-way, direction assumed. A third road P -> Q
+    (2000, 0) is digitised P -> Q but its OSM way runs Q -> P with oneway=yes: one-way Q -> P."""
+    lines = [road_line("dra:short", [(0, 0), (1000, 0)]),
+             road_line("dra:long", [(0, 0), (0, 500), (1000, 500), (1000, 0)]),
+             road_line("dra:back", [(1000, 0), (2000, 0)])]
+    osm = vehicles.OsmData([_osm_way([(0, 3), (1000, 3)], highway="tertiary", oneway="yes"),
+                            _osm_way([(2000, -2), (1000, -2)], highway="tertiary", oneway="yes")])
+    return _case(lines, (1000, 0), {"S": (0, 0), "P": (1000, 0), "Q": (2000, 0)}, osm)
+
+
+def osm_transfer():
+    """A main road (0, 0) -> (1000, 0) and a side road leaving it at (500, 0) northwards. The side road's OSM way
+    lies 12 m east of it, so its gate (access=no) 10 m from the main road is nearer the main road; but the way
+    leaves the main road within the gate's window, so the gate closes the side road, not the main one. An
+    oneway OSM way at 40 degrees across the main road sets no direction."""
+    lines = [road_line("dra:main", [(0, 0), (1000, 0)]), road_line("dra:side", [(500, 0), (500, 400)])]
+    slant = np.array([(0, 0), (math.cos(math.radians(40)), math.sin(math.radians(40)))]) * 600 + (300, -200)
+    osm = vehicles.OsmData([_osm_way([(512, 0), (512, 400)], highway="track"),
+                            _osm_way(slant, highway="tertiary", oneway="yes")],
+                           [vehicles.OsmBarrier((512, 10), {"barrier": "gate", "access": "no"}, (0,))])
+    return _case(lines, (0, 0), {"E": (1000, 0), "junction": (500, 0), "N": (500, 400), "gate": (500, 10)}, osm)
+
+
+def gate_on_the_main_road():
+    """osm_transfer's gate moved onto a way along the main road: within the window the way follows the main
+    road, so the gate closes it."""
+    lines = [road_line("dra:main", [(0, 0), (1000, 0)]), road_line("dra:side", [(500, 0), (500, 400)])]
+    osm = vehicles.OsmData([_osm_way([(0, 8), (1000, 8)], highway="tertiary")],
+                           [vehicles.OsmBarrier((520, 8), {"barrier": "gate", "access": "no"}, (0,))])
+    return _case(lines, (0, 0), {"E": (1000, 0), "N": (500, 400)}, osm)
+
+
+def parking_grid():
+    """A 30 x 30 flat grid (x 0..300, y 0..-300)."""
+    return grid(np.zeros((30, 30)))
+
+
+def parking_classes():
+    """Lines across a 300 m grid, each with its pedestrian twin: a highway (y = -15), a bridge (y = -45), a
+    tunnel (y = -75; walkers have no twin, so no stops), a loose resource road (y = -105: confirmed stops), a
+    rough local road (y = -135: uncertain stops), and a documented parking point 15 m off the rough road at
+    x = 155 (inserted, confirmed after attach)."""
+    specs = [("dra:hwy", -15, "highway", "paved", "road"), ("dra:bridge", -45, "local", "paved", "bridge"),
+             ("dra:tunnel", -75, "local", "paved", "tunnel"), ("dra:fsr", -105, "resource", "loose", "road"),
+             ("dra:rough", -135, "local", "rough", "road")]
+    g = parking_grid()
+    lines, walk = [], []
+    for source, y, cls, surface, kind in specs:
+        points = [(-500, y), (800, y)]
+        lines.append(road_line(source, points, cls, surface, kind))
+        ped_kind = networks.classify_dra(kind, cls, surface)
+        if ped_kind is not None:
+            walk.append(networks.Line(source, np.asarray(points, float), ped_kind[0], bridge=ped_kind[1]))
+    ped = networks.build(walk, g, SMOOTHING_M)
+    osm = vehicles.OsmData(parking=[(155, -150)])
+    built, _ = vehicles.build(lines, AREA, g, ped, osm)
+    return DriveCase(built, vertex_at(built, (-500, -105)), drive_params(), {"parking": vertex_at(built, (155, -135))},
+                     g, ped)
+
+
+def origin_snap():
+    """Two parallel roads: dra:near at y = 0 and dra:far at y = 50, from x 0 to 1000."""
+    return _case([road_line("dra:near", [(0, 0), (1000, 0)]), road_line("dra:far", [(0, 50), (1000, 50)])],
+                 (0, 0), {})
+
+
+def equal_effort():
+    """Effort fractions 0 under max_drive_km 5: two roads S (0, 0) -> T (1000, 0) of equal effort, a straight poor
+    one (1000 m, 6 min) and a paved highway by y = 500 (2000 m, 1.33 min): the faster arrival is reported."""
+    params = drive_params(max_drive_m=5000)
+    params.effort = np.zeros_like(params.effort)
+    return _case([road_line("dra:slow", [(0, 0), (1000, 0)], "local", "seasonal"),
+                  road_line("dra:fast", [(0, 0), (0, 500), (1000, 500), (1000, 0)], "highway")],
+                 (0, 0), {"T": (1000, 0)}, params=params)
+
+
+VEHICLE_FIXTURES = {
+    "competing_drives": competing_drives, "competing_drives_cap": lambda: competing_drives(3.3),
+    "competing_drives_below": lambda: competing_drives(2.5), "junction_budget": junction_budget,
+    "junction_budget_uncapped": lambda: junction_budget(0.), "access_policies": access_policies, "one_way": one_way,
+    "osm_transfer": osm_transfer, "gate_on_the_main_road": gate_on_the_main_road, "parking_classes": parking_classes, "origin_snap": origin_snap,
+    "equal_effort": equal_effort,
+}

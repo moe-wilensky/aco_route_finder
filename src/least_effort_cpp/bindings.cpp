@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
 #include "least_effort/routing.hpp"
@@ -174,4 +175,78 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true);
+
+    m.def(
+        "drive",
+        [](const Array<double>& nodes, const Array<std::int32_t>& edges, const Array<double>& length_m,
+           const Array<std::int8_t>& edge_class, const Array<std::int8_t>& edge_surface,
+           const Array<std::uint8_t>& edge_flags, const Array<double>& speed_kmh, const Curve& effort,
+           std::size_t start, const std::string& policy, double max_drive_min, double max_drive_m,
+           double time_limit_s, std::size_t max_expansions, std::size_t memory_limit_bytes, long target) {
+            least_effort::VehicleView vehicle;
+            vehicle.node_count = rows(nodes, 2, "nodes");
+            vehicle.edge_count = rows(edges, 2, "edges");
+            if (rows(length_m, 0, "length_m") != vehicle.edge_count || rows(edge_class, 0, "edge_class") != vehicle.edge_count ||
+                rows(edge_surface, 0, "edge_surface") != vehicle.edge_count ||
+                rows(edge_flags, 0, "edge_flags") != vehicle.edge_count)
+                throw std::invalid_argument("length_m, edge_class, edge_surface and edge_flags need one entry per edge");
+            vehicle.nodes = nodes.data();
+            vehicle.edges = edges.data();
+            vehicle.length_m = length_m.data();
+            vehicle.edge_class = edge_class.data();
+            vehicle.edge_surface = edge_surface.data();
+            vehicle.edge_flags = edge_flags.data();
+            if (speed_kmh.ndim() != 2) throw std::invalid_argument("speed_kmh must be 2-D (classes, surfaces)");
+            least_effort::DriveParams params;
+            params.classes = static_cast<std::size_t>(speed_kmh.shape(0));
+            params.surfaces = static_cast<std::size_t>(speed_kmh.shape(1));
+            params.speed_kmh.assign(speed_kmh.data(), speed_kmh.data() + speed_kmh.size());
+            params.effort = vector(effort);
+            least_effort::Policy mode;
+            if (policy == "primary") mode = least_effort::Policy::kPrimary;
+            else if (policy == "conservative") mode = least_effort::Policy::kConservative;
+            else throw std::invalid_argument("policy must be primary or conservative");
+            if (target >= static_cast<long>(vehicle.node_count)) throw std::invalid_argument("target lies outside the nodes");
+            least_effort::DriveCaps caps{max_drive_min, max_drive_m};
+            least_effort::Limits limits;
+            limits.time_limit_s = time_limit_s;
+            limits.max_expansions = max_expansions;
+            limits.memory_limit_bytes = memory_limit_bytes;
+            least_effort::DriveResult r;
+            std::vector<std::int32_t> path;
+            {
+                py::gil_scoped_release release;
+                r = least_effort::drive(vehicle, params, start, mode, caps, limits);
+                if (target >= 0 && r.status == least_effort::Status::kOptimal)
+                    path = least_effort::drive_path(r, static_cast<std::size_t>(target));
+            }
+            const auto count = static_cast<py::ssize_t>(r.cost.size());
+            Array<double> cost(std::vector<py::ssize_t>{count}), minutes(std::vector<py::ssize_t>{count}),
+                metres(std::vector<py::ssize_t>{count});
+            for (std::size_t v = 0; v < r.cost.size(); ++v) {
+                cost.mutable_at(v) = r.cost[v];
+                minutes.mutable_at(v) = r.minutes[v];
+                metres.mutable_at(v) = r.metres[v];
+            }
+            Array<std::int64_t> path_edges(std::vector<py::ssize_t>{static_cast<py::ssize_t>(path.size())});
+            for (std::size_t k = 0; k < path.size(); ++k) path_edges.mutable_at(k) = path[k];
+            py::dict out;
+            out["status"] = least_effort::status_name(r.status);
+            out["limit"] = r.limit;
+            out["limit_phase"] = r.limit_phase;
+            out["cost"] = cost;
+            out["minutes"] = minutes;
+            out["metres"] = metres;
+            out["labels"] = r.labels.size();
+            out["path_edges"] = path_edges;
+            out["expanded"] = r.expanded;
+            out["peak_bytes"] = r.peak_bytes;
+            out["runtime_s"] = r.runtime_s;
+            return out;
+        },
+        py::arg("nodes").noconvert(), py::arg("edges").noconvert(), py::arg("length_m").noconvert(),
+        py::arg("edge_class").noconvert(), py::arg("edge_surface").noconvert(), py::arg("edge_flags").noconvert(),
+        py::arg("speed_kmh").noconvert(), py::arg("effort").noconvert(), py::arg("start"), py::arg("policy"),
+        py::arg("max_drive_min") = 0.0, py::arg("max_drive_m") = 0.0, py::arg("time_limit_s") = 60.0,
+        py::arg("max_expansions") = 0, py::arg("memory_limit_bytes") = 0, py::arg("target") = -1);
 }

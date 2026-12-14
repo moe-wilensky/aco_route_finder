@@ -148,16 +148,28 @@ def _clip(line, box):
     return [p for p in pieces if len(p) >= 2]
 
 
-def _crossings(a, b, grid):
-    """Points strictly between a and b where the segment crosses a cell boundary, in order."""
+def _crossings(a, b, grid, within=False):
+    """Points strictly between a and b where the segment crosses a cell boundary, in order; within: only
+    boundaries of the grid's cells (the grid's outline included) at points on or inside the grid's box (a
+    segment reaching beyond the grid)."""
     ts = []
+    if within:
+        span = _span(a, b, _box(grid))
+        if span is None:
+            return []
+        rows, cols = grid.shape
     for axis, origin, sign in ((0, grid.origin_x, 1.), (1, grid.origin_y, -1.)):
         u0, u1 = sign * (a[axis] - origin) / grid.cell_m, sign * (b[axis] - origin) / grid.cell_m
         if u0 == u1:
             continue
         lo, hi = min(u0, u1), max(u0, u1)
-        for k in range(math.floor(lo) + 1, math.ceil(hi)):
-            ts.append((k - u0) / (u1 - u0))
+        first, last = math.floor(lo) + 1, math.ceil(hi)
+        if within:
+            first, last = max(first, 0), min(last, (cols if axis == 0 else rows) + 1)
+        for k in range(first, last):
+            t = (k - u0) / (u1 - u0)
+            if not within or span[0] - 1e-12 <= t <= span[1] + 1e-12:
+                ts.append(t)
     length = math.hypot(*(b - a))
     out, last = [], 0.
     for t in sorted(ts):
@@ -226,10 +238,14 @@ def _smooth(d, z, window):
     return out
 
 
-def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
-    """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
-    outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped)."""
-    box = _box(grid)
+def topology(lines, grid, box=None, blocked_nodes=()):
+    """The node graph of `lines` (anything with Line's source_id, points, node_ids and special) clipped to `box`
+    (default: the grid's), with a vertex wherever a line crosses a boundary of the grid's cells (inside the
+    grid only when the box is wider) and junctions as the module docstring says. Returns (positions (N, 2),
+    blocked (N,) bool: a node holding a source vertex id in blocked_nodes, sequences [(line, [node, ...])]: each
+    clipped piece's nodes in order)."""
+    within = box is not None
+    box = _box(grid) if box is None else tuple(box)
     joins = _Joins()
     xy, original, ids = [], [], []
     pieces = []  # (line, [vertex id, ...])
@@ -326,14 +342,20 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
             if sequence and sequence[-1] == n:
                 continue
             if sequence:
-                for point in _crossings(positions[sequence[-1]], positions[n], grid):
+                for point in _crossings(positions[sequence[-1]], positions[n], grid, within):
                     positions.append(point)
                     blocked.append(False)
                     sequence.append(len(positions) - 1)
             sequence.append(n)
         if len(sequence) >= 2:
             sequences.append((line, sequence))
-    positions = np.array(positions, np.float64).reshape(-1, 2)
+    return np.array(positions, np.float64).reshape(-1, 2), np.array(blocked, bool), sequences
+
+
+def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
+    """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
+    outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped)."""
+    positions, blocked, sequences = topology(lines, grid, blocked_nodes=blocked_nodes)
 
     # Heights.
     raw = np.array([_bilinear(grid, x, y)[0] for x, y in positions]) if len(positions) else np.zeros(0)
@@ -438,3 +460,44 @@ def info(network, grid, outside=None):
             "tunnel_km": float(horizontal[network.edge_flags & TUNNEL != 0].sum() / 1000),
             "water_crossings": len(crossings), "water_crossing_m": float(horizontal[wet].sum()),
             "edges_without_elevation": int((np.isnan(network.node_z[a]) | np.isnan(network.node_z[b])).sum())}
+
+
+def _foot(points_a, points_b, point):
+    """Per segment a-b: the parameter t in [0, 1] of the nearest point to `point` and its distance."""
+    d = points_b - points_a
+    squares = (d * d).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        t = np.where(squares > 0, ((point - points_a) * d).sum(axis=1) / squares, 0.)
+    t = np.clip(t, 0., 1.)
+    return t, np.hypot(*(points_a + t[:, None] * d - point).T)
+
+
+def insert_point(network, point, source_id=None):
+    """(network, node): `point` made a node of the network: an existing node within JOIN_M of it on an edge
+    passing within JOIN_M (of source_id's line when given), else a new node appended where it splits the
+    nearest such edge in two (the second half appended), its height linear along the edge (NaN when an end
+    lacks one). The split edge's halves keep its surface, flags and source and stay in its cell; no connector
+    is added. Raises ValueError when no edge passes within JOIN_M."""
+    point = np.asarray(point, np.float64)
+    a, b = network.edges[:, 0], network.edges[:, 1]
+    t, gap = _foot(network.nodes[a], network.nodes[b], point)
+    if source_id is not None:
+        wanted = network.source_ids.index(source_id) if source_id in network.source_ids else -2
+        gap = np.where(network.edge_sources == wanted, gap, np.inf)
+    if not len(gap) or gap.min() > JOIN_M:
+        raise ValueError(f"no edge passes within {JOIN_M} m of {tuple(point)}")
+    e = int(np.argmin(gap))
+    for end in (int(a[e]), int(b[e])):
+        if math.hypot(*(network.nodes[end] - point)) <= JOIN_M:
+            return network, end
+    p, q = int(a[e]), int(b[e])
+    share = float(t[e])
+    z = network.node_z[p] + share * (network.node_z[q] - network.node_z[p])
+    node = len(network.nodes)
+    edges = network.edges.copy()
+    edges[e] = (p, node)
+    out = Network(np.vstack([network.nodes, point[None]]), np.vstack([edges, [(node, q)]]), list(network.source_ids),
+                  np.append(network.edge_sources, network.edge_sources[e]), np.append(network.node_z, z),
+                  np.append(network.edge_surface, network.edge_surface[e]),
+                  np.append(network.edge_flags, network.edge_flags[e]), network.connectors.copy())
+    return out, node

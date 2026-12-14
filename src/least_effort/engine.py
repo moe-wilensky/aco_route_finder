@@ -3,7 +3,8 @@ import importlib
 
 import numpy as np
 
-from .contract import BARRIER, SURFACES, UNKNOWN, EffortParams, Leg, Network, Result, TerrainGrid
+from .contract import (BARRIER, POLICIES, SURFACES, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network,
+                       Result, TerrainGrid, VehicleNetwork)
 from .geodata import KNOWN
 from .network import edge_cell
 from .settings import Search
@@ -147,3 +148,24 @@ def _legs(grid, net, states, dist, cumulative, edges):
         legs.append(leg)
         first = k
     return legs
+
+
+def drive(vehicle: VehicleNetwork, params: DriveParams, start, policy="primary", search: Search | None = None,
+          target=None):
+    """Driving from vertex `start` of `vehicle` under `policy` ("primary": every road; "conservative": none flagged
+    UNCERTAIN), within params' caps (max_drive_min, max_drive_m; 0: none): the native forward search (Dijkstra on
+    effort without caps, label-setting with a Pareto front per vertex with them). Returns a contract.Drive: per
+    vertex the cheapest feasible arrival and, for a `target` vertex, its edges. search: time, expansion (labels
+    settled) and memory limits; a stop is status "limit" with stats limit_phase "drive"."""
+    if policy not in POLICIES:
+        raise ValueError(f"policy must be one of {POLICIES}")
+    search = search or Search()
+    out = native().drive(vehicle.nodes, vehicle.edges, vehicle.length_m, vehicle.edge_class, vehicle.edge_surface,
+                         vehicle.edge_flags, np.ascontiguousarray(params.speed_kmh), params.effort, int(start), policy,
+                         params.max_drive_min, params.max_drive_m, search.time_limit_s, search.max_expansions,
+                         int(search.memory_limit_mb * 2**20), -1 if target is None else int(target))
+    stats = {"search_status": out["status"], "limit": out["limit"] or None, "limit_phase": out["limit_phase"] or None,
+             "expanded": out["expanded"], "labels": out["labels"], "peak_bytes": out["peak_bytes"],
+             "runtime_s": out["runtime_s"]}
+    return Drive("optimal" if out["status"] == "optimal" else "limit", policy, int(start), out["cost"], out["minutes"],
+                 out["metres"], None if target is None else int(target), [int(e) for e in out["path_edges"]], stats)

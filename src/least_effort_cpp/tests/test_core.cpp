@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
 #include "least_effort/routing.hpp"
@@ -401,12 +402,54 @@ void test_coverage() {
 
 }  // namespace
 
+// S(0) -> J(1) by A (via 2, 3000 m, class 0 surface 0: 50 km/h at 0.1) or B (via 3, 2000 m, surface 1: 40 km/h
+// at 0.15); J -> P(4) 1000 m; an uncertain one-way shortcut S -> P of 500 m on surface 2 (20 km/h at 0.2).
+void test_drive() {
+    const std::vector<double> nodes{0, 0, 1000, 0, 0, 1000, 0, -500, 2000, 0};
+    const std::vector<std::int32_t> edges{0, 2, 2, 1, 0, 3, 3, 1, 1, 4, 0, 4};
+    const std::vector<double> length{1000, 2000, 500, 1500, 1000, 500};
+    const std::vector<std::int8_t> cls(6, 0), surface{0, 0, 1, 1, 0, 2};
+    const std::vector<std::uint8_t> flags{0, 0, 0, 0, 0, kRoadUncertain};
+    VehicleView v{nodes.data(), 5, edges.data(), length.data(), cls.data(), surface.data(), flags.data(), 6};
+    DriveParams params{{50, 40, 20}, 1, 3, {.1, .15, .2}};
+    Limits limits;
+    auto r = drive(v, params, 0, Policy::kConservative, {}, limits);
+    check(r.status == Status::kOptimal && near(r.cost[1], .36) && near(r.cost[4], .48), "uncapped drive takes A");
+    check(drive_path(r, 4) == std::vector<std::int32_t>{0, 1, 4}, "the path to P runs by A");
+    r = drive(v, params, 0, Policy::kConservative, {0.0, 3500.0}, limits);
+    check(near(r.cost[1], .36) && near(r.cost[4], .57) && r.metres[4] == 3000.0, "the distance cap sends P by B");
+    check(drive_path(r, 4) == std::vector<std::int32_t>{2, 3, 4}, "the capped path to P runs by B");
+    r = drive(v, params, 0, Policy::kConservative, {3.3, 0.0}, limits);
+    check(near(r.cost[1], .45) && std::isinf(r.cost[4]), "the time cap: J by B, P out of reach");
+    r = drive(v, params, 0, Policy::kPrimary, {}, limits);
+    check(near(r.cost[4], .5 * .06 / 20 * 1000 * .2) && drive_path(r, 4) == std::vector<std::int32_t>{5},
+          "primary takes the uncertain shortcut");
+    r = drive(v, params, 4, Policy::kPrimary, {}, limits);
+    check(std::isinf(r.cost[0]) && drive_path(r, 0).empty(), "edges are one-way");
+    limits.max_expansions = 1;
+    r = drive(v, params, 0, Policy::kPrimary, {}, limits);
+    check(r.status == Status::kLimit && std::strcmp(r.limit, "expansions") == 0 &&
+          std::strcmp(r.limit_phase, "drive") == 0, "expansion cap");
+    limits.max_expansions = 0;
+    limits.memory_limit_bytes = 64;
+    r = drive(v, params, 0, Policy::kPrimary, {}, limits);
+    check(r.status == Status::kLimit && std::strcmp(r.limit, "memory") == 0, "memory cap");
+    bool refused = false;
+    try {
+        drive(v, params, 5, Policy::kPrimary, {}, Limits{});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "a start outside the network is refused");
+}
+
 int main() {
     test_checksum();
     test_step_effort();
     test_search();
     test_network();
     test_coverage();
+    test_drive();
     if (failures) return EXIT_FAILURE;
     std::puts("ok");
     return EXIT_SUCCESS;

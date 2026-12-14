@@ -20,3 +20,31 @@ max_expansions = 0
 [network]
 # moving-average window (m along the line) smoothing a road's or trail's DEM profile; 0: none
 grade_smoothing_m = 30
+
+[drive]
+enabled = true
+# the car starts on the nearest drivable road within origin_snap_m of the origin, else no driving;
+# a destination within destination_snap_m of a mapped line is moved onto it
+origin_snap_m = 50
+destination_snap_m = 10
+# hard caps on the drive; 0: none
+max_drive_km = 60
+max_drive_min = 0
+# charged at every driving finish
+parking_min = 5
+# speeds (km/h) by road class for each surface (poor: seasonal, overgrown or unknown; calibration hypotheses)
+paved_speed_kmh = highway:90, arterial:70, collector:60, local:50, ramp:50, lane:30, service:30, resource:60, recreation:20, unknown:50
+loose_speed_kmh = highway:40, arterial:40, collector:40, local:40, ramp:40, lane:20, service:20, resource:40, recreation:20, unknown:40
+rough_speed_kmh = highway:20, arterial:20, collector:20, local:20, ramp:20, lane:20, service:20, resource:20, recreation:20, unknown:20
+poor_speed_kmh = highway:10, arterial:10, collector:10, local:10, ramp:10, lane:10, service:10, resource:10, recreation:10, unknown:10
+# effort as a fraction of driving time by surface
+paved_effort = 0.10
+loose_effort = 0.15
+rough_effort = 0.20
+poor_effort = 0.20
+# OSM oneway, access, gates and parking move onto DRA lines within these distances (m)
+osm_match_m = 15
+parking_match_m = 50
+# roads are loaded over the walk grid's box plus road_margin_m, growing up to max_road_margin_m
+road_margin_m = 10000
+max_road_margin_m = 60000

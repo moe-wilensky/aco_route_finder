@@ -8,11 +8,12 @@ Units and conventions:
 - Effort is float64 equivalent minutes of level walking at the reference pace.
 - Source IDs stay strings on the Python side; the native side sees int32 indices into `source_ids`.
 """
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .settings import MAX_GRADE_PCT, SURFACE_FACTORS, Effort, Settings
+from .settings import MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SURFACE_FACTORS, Effort, Settings
 
 OPEN, BARRIER, UNKNOWN = 0, 1, 2
 # optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
@@ -22,6 +23,12 @@ STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
 # Surface classes of mapped roads and trails (Network.edge_surface indexes this; factors in settings.SURFACE_FACTORS).
 SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
 BRIDGE, TUNNEL = 1, 2  # Network.edge_flags bits
+# VehicleNetwork.edge_flags bits beyond BRIDGE and TUNNEL: UNCERTAIN (the conservative policy does not use the
+# edge), DIRECTION_ASSUMED (two-way for want of a matched OSM way), GATE_UNKNOWN (the zero-length edge through a
+# gate of unknown state; also UNCERTAIN).
+UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN = 4, 8, 16
+ROAD_FLAGS = BRIDGE | TUNNEL | UNCERTAIN | DIRECTION_ASSUMED | GATE_UNKNOWN
+PARKING_UNCERTAIN, PARKING_CONFIRMED = 0, 1  # VehicleNetwork.stops' parking class
 
 
 def _array(value, dtype, ndim, name):
@@ -155,6 +162,139 @@ class Network:
         with np.load(path, allow_pickle=False) as data:
             return cls(data["nodes"], data["edges"], data["source_ids"].tolist(), data["edge_sources"], data["node_z"],
                        data["edge_surface"], data["edge_flags"], data["connectors"])
+
+
+@dataclass
+class VehicleNetwork:
+    """Roads a car may use (built by `least_effort.vehicle.build`), not clipped to the walk grid.
+
+    nodes: (V, 2) float64 in the grid's CRS. edges: (E, 2) int32 (from, to), directed: a two-way road has an
+    edge each way. length_m: horizontal CRS metres (the grid's scale factor is recorded, not applied);
+    edge_class and edge_surface index ROAD_CLASSES and ROAD_SURFACES (speeds and effort fractions are run-time
+    tables, DriveParams); edge_flags: BRIDGE, TUNNEL, UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN bits;
+    edge_sources: index into source_ids (-1: none). stops: (S, 3) int32 rows of (vertex, pedestrian node,
+    PARKING_CONFIRMED or PARKING_UNCERTAIN): where a driver may leave the car for the pedestrian network.
+    parking: vertices of documented parking (vehicle.attach makes them confirmed stops).
+    """
+    nodes: np.ndarray
+    edges: np.ndarray
+    length_m: np.ndarray | None = None
+    edge_class: np.ndarray | None = None
+    edge_surface: np.ndarray | None = None
+    edge_flags: np.ndarray | None = None
+    source_ids: list = field(default_factory=list)
+    edge_sources: np.ndarray | None = None
+    stops: np.ndarray | None = None
+    parking: np.ndarray | None = None
+
+    def __post_init__(self):
+        nodes = np.asarray(self.nodes, dtype=np.float64)
+        if nodes.size == 0:
+            nodes = nodes.reshape(0, 2)
+        if nodes.ndim != 2 or nodes.shape[1] != 2:
+            raise ValueError(f"nodes must have shape (n, 2), not {nodes.shape}")
+        self.nodes = np.ascontiguousarray(nodes)
+        self.edges = _integers(self.edges, "edges (node indices)", 0, len(self.nodes), columns=2)
+        n = len(self.edges)
+        if self.length_m is None:
+            self.length_m = np.hypot(*(self.nodes[self.edges[:, 1]] - self.nodes[self.edges[:, 0]]).T) if n else np.zeros(0)
+        self.length_m = _array(self.length_m, np.float64, 1, "length_m")
+        if not np.all(np.isfinite(self.length_m) & (self.length_m >= 0)):
+            raise ValueError("length_m must be finite and not negative")
+        self.edge_class = _integers(np.zeros(n) if self.edge_class is None else self.edge_class,
+                                    "edge_class (ROAD_CLASSES indices)", 0, len(ROAD_CLASSES)).astype(np.int8)
+        self.edge_surface = _integers(np.zeros(n) if self.edge_surface is None else self.edge_surface,
+                                      "edge_surface (ROAD_SURFACES indices)", 0, len(ROAD_SURFACES)).astype(np.int8)
+        self.edge_flags = _integers(np.zeros(n) if self.edge_flags is None else self.edge_flags,
+                                    "edge_flags (road flag bits)", 0, ROAD_FLAGS + 1).astype(np.uint8)
+        self.source_ids = [str(s) for s in self.source_ids]
+        sources = np.full(n, -1) if self.edge_sources is None else self.edge_sources
+        self.edge_sources = _integers(sources, "edge_sources (source id indices)", -1, len(self.source_ids))
+        for name in ("length_m", "edge_class", "edge_surface", "edge_flags", "edge_sources"):
+            if len(getattr(self, name)) != n:
+                raise ValueError(f"{name} must have one entry per edge")
+        stops = np.zeros((0, 3)) if self.stops is None else self.stops
+        self.stops = _integers(stops, "stops (vertex, node, parking)", 0, 2**31 - 1, columns=3)
+        if len(self.stops) and (self.stops[:, 0].max() >= len(self.nodes) or self.stops[:, 2].max() > PARKING_CONFIRMED):
+            raise ValueError("stops must name existing vertices and a parking class")
+        self.parking = _integers(np.zeros(0) if self.parking is None else self.parking, "parking (vertices)", 0,
+                                 max(len(self.nodes), 1))
+
+    @classmethod
+    def empty(cls):
+        return cls(np.zeros((0, 2)), np.zeros((0, 2)))
+
+    def save(self, path):
+        np.savez_compressed(path, nodes=self.nodes, edges=self.edges, length_m=self.length_m,
+                            edge_class=self.edge_class, edge_surface=self.edge_surface, edge_flags=self.edge_flags,
+                            source_ids=np.array(self.source_ids, dtype=str), edge_sources=self.edge_sources,
+                            stops=self.stops, parking=self.parking)
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as data:
+            return cls(data["nodes"], data["edges"], data["length_m"], data["edge_class"], data["edge_surface"],
+                       data["edge_flags"], data["source_ids"].tolist(), data["edge_sources"], data["stops"],
+                       data["parking"])
+
+
+@dataclass
+class DriveParams:
+    """Run-time driving tables: speed_kmh (len(ROAD_CLASSES), len(ROAD_SURFACES)), effort (len(ROAD_SURFACES),)
+    the fraction of driving minutes counted as effort; parking_min; caps max_drive_m and max_drive_min (0: none).
+    An edge takes length_m * 0.06 / speed minutes and minutes * effort equivalent minutes."""
+    speed_kmh: np.ndarray
+    effort: np.ndarray
+    parking_min: float = 5.
+    max_drive_m: float = 0.
+    max_drive_min: float = 0.
+
+    def __post_init__(self):
+        self.speed_kmh = _array(self.speed_kmh, np.float64, 2, "speed_kmh")
+        self.effort = _array(self.effort, np.float64, 1, "effort")
+        if self.speed_kmh.shape != (len(ROAD_CLASSES), len(ROAD_SURFACES)):
+            raise ValueError(f"speed_kmh must have shape ({len(ROAD_CLASSES)}, {len(ROAD_SURFACES)})")
+        if not np.all(np.isfinite(self.speed_kmh) & (self.speed_kmh > 0)):
+            raise ValueError("speeds must be positive")
+        if len(self.effort) != len(ROAD_SURFACES) or not np.all(np.isfinite(self.effort) & (self.effort >= 0)):
+            raise ValueError(f"effort must hold {len(ROAD_SURFACES)} finite fractions, not negative")
+        for name in ("parking_min", "max_drive_m", "max_drive_min"):
+            value = float(getattr(self, name))
+            if not 0 <= value < math.inf:
+                raise ValueError(f"{name} must be finite and not negative")
+            setattr(self, name, value)
+
+    @classmethod
+    def from_settings(cls, settings: Settings):
+        d = settings.drive
+        speeds = [[getattr(d, f"{surface}_speed_kmh")[name] for surface in ROAD_SURFACES] for name in ROAD_CLASSES]
+        return cls(speeds, [getattr(d, f"{surface}_effort") for surface in ROAD_SURFACES], d.parking_min,
+                   d.max_drive_km * 1000, d.max_drive_min)
+
+
+@dataclass
+class Drive:
+    """A drive from `start` (a VehicleNetwork vertex) under `policy`: per vertex the cheapest feasible arrival's
+    `cost` (equivalent minutes of effort), `minutes` and `metres` (the least in that order on equal cost;
+    infinite where none is; after a "limit" only the vertices settled before it are finite, and their values
+    are proven), and, for a `target`, the edges of that arrival in order (`path`; empty at the start, where none
+    is and after a limit). stats: the native search's record (`search_status`, `limit`, `limit_phase`,
+    `expanded` (labels settled), `labels`, `peak_bytes`, `runtime_s`)."""
+    status: str  # "optimal" or "limit"
+    policy: str
+    start: int
+    cost: np.ndarray
+    minutes: np.ndarray
+    metres: np.ndarray
+    target: int | None = None
+    path: list = field(default_factory=list)
+    stats: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.status not in ("optimal", "limit"):
+            raise ValueError(f"unknown drive status {self.status!r}")
+        if self.policy not in POLICIES:
+            raise ValueError(f"unknown policy {self.policy!r}")
 
 
 @dataclass

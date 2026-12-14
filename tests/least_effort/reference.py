@@ -200,3 +200,53 @@ def _flood(grid, params, source, network):
                 seen.add(other)
                 todo.append(other)
     return seen
+
+
+def drive(vehicle, params, start, policy="primary"):
+    """J0's drive: a forward `heapq` Dijkstra over driving states (vertex and, for each capped resource, the exact
+    minutes or metres used, so no state dominates another), each edge costed by `validation.replay_drive` of
+    that edge alone and the resources summed in path order; a state keeps the least (cost, minutes, metres).
+    Returns {vertex: (cost, minutes, metres, edges)} of the first state settled at each vertex reachable within
+    the caps (heap order cost, minutes, metres)."""
+    from collections import defaultdict
+    out_edges = defaultdict(list)
+    for e, (a, _) in enumerate(vehicle.edges.tolist()):
+        out_edges[a].append(e)
+    step = {}
+    for e in range(len(vehicle.edges)):
+        r = validation.replay_drive(vehicle, [e], type(params)(params.speed_kmh, params.effort, params.parking_min),
+                                    policy)
+        if r.feasible:
+            step[e] = (r.effort_min, r.minutes, r.metres)
+
+    def key(v, minutes, metres):
+        return (v,) + ((minutes,) if params.max_drive_min else ()) + ((metres,) if params.max_drive_m else ())
+
+    start = int(start)
+    first = key(start, 0., 0.)
+    best, parent, heap, done, arrival = {first: (0., 0., 0.)}, {first: None}, [(0., 0., 0., start, first)], set(), {}
+    while heap:
+        cost, minutes, metres, v, state = heapq.heappop(heap)
+        if state in done:
+            continue
+        done.add(state)
+        if v not in arrival:
+            edges, s = [], state
+            while parent[s] is not None:
+                s, e = parent[s]
+                edges.append(e)
+            arrival[v] = (cost, minutes, metres, edges[::-1])
+        for e in out_edges[v]:
+            if e not in step:
+                continue
+            c, m, d = step[e]
+            m, d = minutes + m, metres + d
+            if (params.max_drive_min and m > params.max_drive_min) or (params.max_drive_m and d > params.max_drive_m):
+                continue
+            w = int(vehicle.edges[e, 1])
+            nxt = key(w, m, d)
+            if nxt in done or (cost + c, m, d) >= best.get(nxt, (math.inf,)):
+                continue
+            best[nxt], parent[nxt] = (cost + c, m, d), (state, e)
+            heapq.heappush(heap, (cost + c, m, d, w, nxt))
+    return arrival
