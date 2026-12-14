@@ -292,7 +292,7 @@ def test_walk_benchmark_walks_with_and_without_the_network(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("broken", ["network", "walk", "replay"])
-def test_a_failing_network_mode_keeps_the_terrain_walk(tmp_path, monkeypatch, broken):
+def test_a_failing_network_mode_keeps_the_terrain_walk(tmp_path, monkeypatch, capsys, broken):
     pytest.importorskip("least_effort_native")
     from fixtures import X0, Y0
     from least_effort import engine, geodata, validation
@@ -318,6 +318,15 @@ def test_a_failing_network_mode_keeps_the_terrain_walk(tmp_path, monkeypatch, br
     assert "broke" in saved_walk["walks"]["on"]["error"] and saved_walk["walks"]["off"]["result"]["legs"]
     features = json.loads((root / record["files"]["geojson"]).read_text())["features"]
     assert [f["properties"].get("network") for f in features] == ["off", None]
+    run = benchmark.benchmark  # the CLI, in-process so the failing step stays patched
+    monkeypatch.setattr(benchmark, "benchmark", lambda *args, **kw: run(*args, **kw | {"isolate": False}))
+    capsys.readouterr()
+    assert cli.main(["benchmark", "--engine", "walk", "--existing-config", str(config), "--cases-file", str(cases),
+                     "--cases", "area", "--baseline", str(saved), "--no-lidar-resolution", "10",
+                     "--network", "on,off", "--output", str(tmp_path / "cli")]) == 0
+    line = json.loads(capsys.readouterr().out.strip().splitlines()[-2])  # the case's line, then the output root
+    assert line["status"] == "done" and line["walks"]["on"] == {"status": "error", "error": f"RuntimeError: {broken} broke"}
+    assert line["walks"]["off"]["effort_min"] == pytest.approx(record["walks"]["off"]["effort_min"])
     monkeypatch.setattr(target, name, lambda *args, **kw: (_ for _ in ()).throw(RuntimeError("all broke")))
     _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "all", isolate=False,
                                        baselines=[saved], no_lidar_resolution_m=10, networks=["on"])

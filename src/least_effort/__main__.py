@@ -103,7 +103,10 @@ def main(argv=None):
         for record in records:
             print(json.dumps({"case": record["case"]["name"], "status": record["status"], "wall_s": record["wall_s"],
                               "peak_rss_mb": record["peak_rss_mb"]}
-                             | ({"walks": {mode: {k: walk[k] for k in ("status", "effort_min", "expanded")}
+                             | ({"walks": {mode: ({"status": walk["status"],  # its traceback is in summary.json
+                                                  "error": walk["error"].strip().splitlines()[-1]}
+                                                 if walk["status"] == "error" else
+                                                 {k: walk[k] for k in ("status", "effort_min", "expanded")})
                                            for mode, walk in record["walks"].items()}}
                                 if args.engine == "walk" else {})))
         print(root.resolve())
