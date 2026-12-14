@@ -63,9 +63,9 @@ class Effort:
 @dataclass
 class Search:
     time_limit_s: float = 60.
-    # 0: no limit of the engine's own (the search's own arrays: distances, directions, heap).
+    # 0: no limit of the engine's own (the search's own arrays: the network graph, distances, directions, heap).
     memory_limit_mb: float = 0.
-    # Cells a search may settle; 0: no limit.
+    # States (cells and network vertices) a search may settle; 0: no limit.
     max_expansions: int = 0
 
     def validate(self):

@@ -6,21 +6,65 @@
 
 namespace least_effort {
 
-Path reconstruct(const GridView& grid, const std::vector<std::int8_t>& next_dir, std::size_t source, std::size_t goal) {
-    if (next_dir.size() != grid.size() || source >= grid.size() || goal >= grid.size())
+Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& search, std::size_t source,
+                 std::size_t goal) {
+    const std::size_t n = grid.size(), states = n + graph.vertices();
+    if (search.next_dir.size() != n || search.next_state.size() != graph.vertices() || search.dist.size() != states ||
+        source >= n || goal >= n)
         throw std::logic_error("reconstruct: arrays or cells do not match the grid");
     Path path;
-    std::size_t cell = source;
-    path.cells.push_back(cell);
-    while (cell != goal) {
-        if (path.cells.size() > grid.size()) throw std::logic_error("reconstruct: next_dir has a cycle");
-        const int dir = next_dir[cell];
-        const long row = static_cast<long>(cell / grid.cols), col = static_cast<long>(cell % grid.cols);
-        if (dir < 0 || dir >= kDirections || !grid.inside(row + kDr[dir], col + kDc[dir]))
-            throw std::logic_error("reconstruct: next_dir does not lead to the goal");
-        path.length_m += step_length(grid, row, col, dir);
-        cell = grid.index(row + kDr[dir], col + kDc[dir]);
-        path.cells.push_back(cell);
+    std::size_t state = source;
+    path.states.push_back(state);
+    path.dist.push_back(search.dist[state]);
+    path.cumulative_m.push_back(0.0);
+    while (state != goal) {
+        if (path.states.size() > states) throw std::logic_error("reconstruct: the moves have a cycle");
+        std::size_t next;
+        double length;
+        std::int64_t edge = -1;
+        if (state < n) {
+            const int dir = search.next_dir[state];
+            const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
+            if (dir >= 0 && dir < kDirections) {
+                if (!grid.inside(row + kDr[dir], col + kDc[dir]))
+                    throw std::logic_error("reconstruct: next_dir leaves the grid");
+                length = step_length(grid, row, col, dir);
+                next = grid.index(row + kDr[dir], col + kDc[dir]);
+            } else {
+                const auto [first, last] = graph.cell_connectors(state);
+                const std::size_t k = first + static_cast<std::size_t>(dir - kDirections);
+                if (dir < kDirections || k >= last) throw std::logic_error("reconstruct: next_dir does not lead to the goal");
+                length = graph.conn_length_m[k];
+                next = n + static_cast<std::size_t>(graph.conn_node[k]);
+            }
+        } else {
+            const std::size_t v = state - n;
+            const std::int64_t to = search.next_state[v];
+            if (to < 0 || static_cast<std::size_t>(to) >= states)
+                throw std::logic_error("reconstruct: next_state does not lead to the goal");
+            next = static_cast<std::size_t>(to);
+            std::int64_t found = -1;
+            if (next < n) {  // a connector of v to that cell
+                for (auto i = graph.node_conn[v]; i < graph.node_conn[v + 1] && found < 0; ++i)
+                    if (graph.conn_cell[graph.conn_of[i]] == static_cast<std::int64_t>(next)) found = graph.conn_of[i];
+                if (found < 0) throw std::logic_error("reconstruct: next_state names a cell without a connector");
+                length = graph.conn_length_m[found];
+            } else {  // the cheapest edge to that vertex
+                for (auto k = graph.offsets[v]; k < graph.offsets[v + 1]; ++k)
+                    if (static_cast<std::size_t>(graph.target[k]) == next - n &&
+                        (found < 0 || graph.out_cost[k] < graph.out_cost[found]))
+                        found = k;
+                if (found < 0) throw std::logic_error("reconstruct: next_state names a vertex without an edge");
+                length = graph.length_m[found];
+                edge = graph.edge[found];
+            }
+        }
+        path.length_m += length;
+        state = next;
+        path.states.push_back(state);
+        path.dist.push_back(search.dist[state]);
+        path.cumulative_m.push_back(path.length_m);
+        path.edges.push_back(edge);
     }
     return path;
 }

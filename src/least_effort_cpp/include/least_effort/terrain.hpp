@@ -22,12 +22,18 @@ struct GridView {
     std::size_t rows;
     std::size_t cols;
     double cell_m = 1.0;
+    // Top-left corner of cell (0, 0) in the grid's CRS (metres); used only to place network connectors.
+    double origin_x = 0.0;
+    double origin_y = 0.0;
 
     std::size_t size() const { return rows * cols; }
     bool inside(long row, long col) const {
         return row >= 0 && col >= 0 && static_cast<std::size_t>(row) < rows && static_cast<std::size_t>(col) < cols;
     }
     std::size_t index(long row, long col) const { return static_cast<std::size_t>(row) * cols + col; }
+    // Cell centre in the grid's CRS, computed as least_effort.contract.TerrainGrid.centre does.
+    double centre_x(long col) const { return origin_x + (col + 0.5) * cell_m; }
+    double centre_y(long row) const { return origin_y - (row + 0.5) * cell_m; }
     // A cell a path may stand on: inside, not a confirmed barrier, with elevation. UNKNOWN is passable.
     bool standable(long row, long col) const;
     // A cell a path could stand on if it had elevation: inside, not a barrier, elevation missing.

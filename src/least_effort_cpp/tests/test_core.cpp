@@ -4,10 +4,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "least_effort/effort.hpp"
+#include "least_effort/network.hpp"
 #include "least_effort/routing.hpp"
 #include "least_effort/search.hpp"
 #include "least_effort/terrain.hpp"
@@ -92,8 +94,8 @@ void test_search() {
     auto r = reverse_dijkstra(flat.view(), p, flat.at(2, 0), flat.at(2, 4), {});
     check(r.status == Status::kOptimal, "flat search is optimal");
     check(near(r.cost, 4 * 10.0 / 80 * 1.5), "flat search cost");
-    const auto path = reconstruct(flat.view(), r.next_dir, flat.at(2, 0), flat.at(2, 4));
-    check(path.cells.size() == 5 && path.cells.front() == flat.at(2, 0) && path.cells.back() == flat.at(2, 4),
+    const auto path = reconstruct(flat.view(), Graph{}, r, flat.at(2, 0), flat.at(2, 4));
+    check(path.states.size() == 5 && path.states.front() == flat.at(2, 0) && path.states.back() == flat.at(2, 4),
           "flat path");
     check(near(path.length_m, 40.0), "flat path length");
     check(r.peak_bytes >= 25 * 9, "peak bytes cover dist and next_dir");
@@ -195,12 +197,109 @@ void test_search() {
     check(r.status == Status::kExhausted && r.expanded == 0, "barrier goal");
 }
 
+// A road along row 1 of a flat 3 x 9 grid (y = -15, cells of 10 m from the origin), from x = 2 to x = 88:
+// nodes at the line's ends and where it crosses each column boundary; one connector per cell it enters.
+struct Road {
+    std::vector<double> nodes, z;
+    std::vector<std::int32_t> edges, connectors;
+    std::vector<std::int8_t> surface;
+    std::vector<std::uint8_t> flags;
+    Road() {
+        nodes = {2, -15};
+        for (int x = 10; x <= 80; x += 10) nodes.insert(nodes.end(), {double(x), -15});
+        nodes.insert(nodes.end(), {88, -15});
+        z.assign(nodes.size() / 2, 0.0);
+        for (std::int32_t k = 0; k + 1 < std::int32_t(z.size()); ++k) {
+            edges.insert(edges.end(), {k, k + 1});
+            surface.push_back(0);  // good_road
+            flags.push_back(0);
+            connectors.insert(connectors.end(), {k, 1, k});  // node k enters cell (1, k)
+        }
+    }
+    NetworkView view() const {
+        return {nodes.data(), z.data(), z.size(), edges.data(), surface.data(), flags.data(), surface.size(),
+                connectors.data(), connectors.size() / 3};
+    }
+};
+
+void test_network() {
+    auto p = defaults();
+    p.surface_factors = {1.0, 1.05, 1.2, 1.25};
+    Grid flat(3, 9);
+    const GridView grid = flat.view();
+    const Road road;
+    const Graph graph(grid, road.view(), p);
+    check(graph.vertices() == 10 && graph.has_connectors(flat.at(1, 0)) && !graph.has_connectors(flat.at(0, 0)),
+          "graph vertices and connector bits");
+    const auto [first, last] = graph.cell_connectors(flat.at(1, 4));
+    check(last - first == 1 && graph.conn_node[first] == 4, "a cell's connectors by binary search");
+    // Connector from node 0 (2, -15) to the centre (5, -15) of cell (1, 0): 3 m off-network.
+    check(near(graph.to_cell[graph.cell_connectors(flat.at(1, 0)).first], 3.0 / 80 * 1.5), "connector effort");
+
+    // (1, 0) -> (1, 8): onto the road at node 0, along it to node 8 (x = 80), off to the centre (85, -15).
+    auto r = reverse_dijkstra(grid, p, flat.at(1, 0), flat.at(1, 8), {}, &graph);
+    check(r.status == Status::kOptimal, "network walk is optimal");
+    check(near(r.cost, (3.0 + 5.0) / 80 * 1.5 + 78.0 / 80), "network walk cost");
+    const auto path = reconstruct(grid, graph, r, flat.at(1, 0), flat.at(1, 8));
+    const std::size_t n = flat.z.size();
+    check(path.states.size() == 11 && path.states[1] == n && path.states[9] == n + 8, "network walk states");
+    check(path.edges[0] == -1 && path.edges[1] == 0 && path.edges[8] == 7 && path.edges[9] == -1, "edges walked");
+    check(near(path.length_m, 86.0) && near(path.cumulative_m[1], 3.0), "network walk length");
+    check(path.dist.front() == r.cost && path.dist.back() == 0.0, "dist along the path");
+
+    // As abandoned road at factor 2 the road costs 2 x 78 + 1.5 x 8 = 168 equivalent metres against 1.5 x 80 = 120
+    // straight through the cells: the walk stays off it.
+    Road dear = road;
+    for (auto& s : dear.surface) s = 3;
+    p.surface_factors[3] = 2.0;
+    const Graph dearer(grid, dear.view(), p);
+    r = reverse_dijkstra(grid, p, flat.at(1, 0), flat.at(1, 8), {}, &dearer);
+    check(near(r.cost, 80.0 / 80 * 1.5), "a dear surface is avoided");
+
+    // An empty graph changes nothing.
+    const auto plain = reverse_dijkstra(grid, p, flat.at(1, 0), flat.at(1, 8), {});
+    r = reverse_dijkstra(grid, p, flat.at(1, 0), flat.at(1, 8), {}, std::make_unique<Graph>().get());
+    check(r.cost == plain.cost && r.expanded == plain.expanded && r.peak_bytes == plain.peak_bytes, "empty graph");
+
+    // Refused: a connector outside the grid, a surface class beyond the last, too many connectors on a cell.
+    const auto refused = [&](const NetworkView& view) {
+        try {
+            Graph bad(grid, view, p);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    Road outside = road;
+    outside.connectors[1] = 5;
+    check(refused(outside.view()), "connector outside the grid");
+    Road unknown = road;
+    unknown.surface[0] = 4;
+    check(refused(unknown.view()), "unknown surface class");
+    Road crowded = road;
+    crowded.connectors.clear();
+    for (int k = 0; k < int(kMaxCellConnectors) + 1; ++k) crowded.connectors.insert(crowded.connectors.end(), {k % 10, 1, 1});
+    check(refused(crowded.view()), "too many connectors on a cell");
+
+    // A barrier cell refuses connectors; the road through it still carries the walk.
+    Grid wet(3, 9);
+    for (std::size_t row = 0; row < 3; ++row) wet.mask[wet.at(row, 4)] = kBarrier;
+    const Graph over(wet.view(), road.view(), p);
+    check(std::isinf(over.to_cell[over.cell_connectors(wet.at(1, 4)).first]), "no connector into a barrier");
+    r = reverse_dijkstra(wet.view(), p, wet.at(1, 0), wet.at(1, 8), {}, &over);
+    check(r.status == Status::kOptimal, "the road crosses the barrier column");
+    // Without the road's edges over the water, the flood still finds no way: infeasible.
+    r = reverse_dijkstra(wet.view(), p, wet.at(1, 0), wet.at(1, 8), {});
+    check(r.status == Status::kExhausted, "the barrier column alone");
+}
+
 }  // namespace
 
 int main() {
     test_checksum();
     test_step_effort();
     test_search();
+    test_network();
     if (failures) return EXIT_FAILURE;
     std::puts("ok");
     return EXIT_SUCCESS;

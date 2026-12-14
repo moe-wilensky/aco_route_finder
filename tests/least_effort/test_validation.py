@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from least_effort import effort, validation
-from least_effort.contract import BARRIER, UNKNOWN, EffortParams, TerrainGrid
+from least_effort.contract import BARRIER, BRIDGE, UNKNOWN, EffortParams, Network, TerrainGrid
 from least_effort.settings import Settings
 
 CELL = 10.
@@ -228,3 +228,116 @@ def test_simplify_keeps_a_corner_round_an_obstacle_and_stays_feasible():
     assert vertices[0] == 0 and vertices[-1] == len(path) - 1 and len(vertices) > 2
     for a, b in zip(vertices, vertices[1:]):
         assert validation.replay(g, [path[a]] + validation.line(path[a], path[b]), params()).feasible
+
+
+# --- replay_walk: cells and a pedestrian network ---
+
+def net(nodes, edges, z=None, surface=None, flags=None, sources=None, connectors=None):
+    """A Network from hand-placed nodes (x, y) and edges; heights 0, good_road, no flags by default."""
+    n = len(edges)
+    return Network(np.array(nodes, float), np.array(edges), ["a", "b"], [0] * n if sources is None else sources,
+                   np.zeros(len(nodes)) if z is None else z, [0] * n if surface is None else surface,
+                   [0] * n if flags is None else flags, connectors)
+
+
+# Row 1 of a flat 3 x 5 grid spans y -10..-20; a road along y = -13 with nodes on the column boundaries.
+ROAD_NODES = [(3., -13.), (10., -13.), (20., -13.), (30., -13.)]
+ROAD_EDGES = [(0, 1), (1, 2), (2, 3)]
+
+
+def test_a_walk_on_cells_alone_replays_as_replay():
+    g, p = ramp(.1), params()
+    cells = east(1, 6)
+    walk, plain = validation.replay_walk(g, None, cells, p), validation.replay(g, cells, p)
+    assert walk.feasible and walk.effort_min == plain.effort_min and walk.length_m == plain.length_m
+    assert [leg.on for leg in walk.legs] == ["terrain"] and walk.legs[0].cells == cells
+    assert validation.replay_walk(g, None, [(1, 1)], p).legs == []
+
+
+def test_connectors_and_edges_cost_their_geometry_and_split_into_legs():
+    g, p = grid(np.zeros((3, 5))), params()
+    road = net(ROAD_NODES, ROAD_EDGES, sources=[0, 0, 1])
+    walk = validation.replay_walk(g, road, [(1, 0), 0, 1, 2, 3, (1, 2)], p)  # (1, 2)'s centre is (25, -15)
+    assert walk.feasible and [leg.on for leg in walk.legs] == ["terrain", "network", "terrain"]
+    connectors = math.hypot(2, 2) + math.hypot(5, 2)  # (5, -15) <-> (3, -13) and (30, -13) <-> (25, -15)
+    assert walk.legs[0].effort_min + walk.legs[2].effort_min == pytest.approx(connectors / 80 * 1.5, rel=1e-12)
+    assert walk.legs[1].effort_min == pytest.approx(27 / 80, rel=1e-12)
+    assert walk.legs[1].sources == ["a", "b"] and walk.legs[1].surfaces == {"good_road": pytest.approx(27.)}
+    assert walk.effort_min == pytest.approx(sum(leg.effort_min for leg in walk.legs), rel=1e-12)
+    # A connector the network's list does not hold is judged by its geometry alone.
+    assert len(road.connectors) == 0
+
+
+def test_the_cheapest_feasible_edge_carries_the_walk_with_its_surface_factor():
+    g, p = grid(np.zeros((3, 5))), params()
+    parallel = net(ROAD_NODES[:2], [(0, 1), (1, 0)], surface=[3, 1])  # abandoned_road 1.25, maintained_trail 1.05
+    walk = validation.replay_walk(g, parallel, [0, 1], p)
+    assert walk.effort_min == pytest.approx(7 / 80 * 1.05, rel=1e-12)
+    assert walk.legs[0].surfaces == {"maintained_trail": pytest.approx(7.)}
+    steep = net(ROAD_NODES[:2], [(0, 1)], z=np.array([0., 3.5]))  # 50% over 7 m
+    assert "grade" in validation.replay_walk(g, steep, [0, 1], p).reason
+    assert "grade -50.0%" in validation.replay_walk(g, steep, [1, 0], p).reason
+    gentle = net(ROAD_NODES[:2], [(0, 1)], z=np.array([0., .7]))  # 10%: dearer up than down
+    up, down = (validation.replay_walk(g, gentle, s, p).effort_min for s in ([0, 1], [1, 0]))
+    assert up > down > 0
+    missing = net(ROAD_NODES[:2], [(0, 1)], z=np.array([0., np.nan]))
+    assert "lacks elevation" in validation.replay_walk(g, missing, [0, 1], p).reason
+    assert "no edge" in validation.replay_walk(g, net(ROAD_NODES[:3], [(0, 1), (1, 2)]), [0, 2], p).reason
+
+
+def test_a_connector_needs_its_node_in_the_cell_on_an_ordinary_edge_there_and_a_standable_cell():
+    p = params()
+    road = net(ROAD_NODES, ROAD_EDGES)
+    g = grid(np.zeros((3, 5)))
+    fails = lambda g, network, states: validation.replay_walk(g, network, states, p).reason
+    assert "does not lie in cell" in fails(g, road, [1, (2, 1)])  # node (10, -13) is not in row 2
+    assert validation.replay_walk(g, road, [1, (1, 0)], p).feasible  # on the boundary: both cells are closed round it
+    assert validation.replay_walk(g, road, [1, (1, 1)], p).feasible
+    bridge = net(ROAD_NODES, ROAD_EDGES, flags=[0, BRIDGE, BRIDGE])
+    assert "bridge or tunnel" in fails(g, bridge, [2, (1, 1)])  # node 2 touches bridge edges only
+    assert validation.replay_walk(g, bridge, [1, (1, 0)], p).feasible  # node 1's edge to node 0 is ordinary
+    wet = np.zeros((3, 5), np.uint8)
+    wet[1, 1] = BARRIER
+    assert "barrier" in fails(grid(np.zeros((3, 5)), wet), road, [1, (1, 1)])
+    void = np.zeros((3, 5))
+    void[1, 1] = np.nan
+    assert "no elevation" in fails(grid(void), road, [1, (1, 1)])
+    assert "lacks elevation" in fails(g, net(ROAD_NODES, ROAD_EDGES, z=np.array([0, np.nan, 0, 0])), [(1, 1), 1])
+    high = np.zeros((3, 5))
+    high[1, 1] = 5.  # 5 m over hypot(5, 2) m
+    assert "grade" in fails(grid(high), road, [1, (1, 1)])
+    centred = net([(15., -15.), (19., -15.)], [(0, 1)])
+    assert "centre" in fails(g, centred, [0, (1, 1)])
+
+
+def test_water_crossings_count_runs_of_ordinary_edges_over_barriers():
+    p = params()
+    mask = np.zeros((3, 5), np.uint8)
+    mask[1, 1] = mask[1, 3] = BARRIER
+    nodes = ROAD_NODES + [(40., -13.), (47., -13.)]
+    edges = ROAD_EDGES + [(3, 4), (4, 5)]
+    road = net(nodes, edges)
+    walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, list(range(6)), p)
+    assert walk.legs[0].water_crossings == 2  # cells (1, 1) and (1, 3), with dry (1, 2) between
+    mask[1, 2] = BARRIER
+    walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, list(range(6)), p)
+    assert walk.legs[0].water_crossings == 1  # one run over three cells
+    bridged = net(nodes, edges, flags=[0, BRIDGE, BRIDGE, BRIDGE, 0])
+    assert validation.replay_walk(grid(np.zeros((3, 5)), mask), bridged, list(range(6)), p).legs[0].water_crossings == 0
+
+
+def test_unknown_cells_are_counted_once_across_legs_and_malformed_walks_are_errors():
+    p = params()
+    mask = np.zeros((3, 5), np.uint8)
+    mask[1, 0] = mask[1, 2] = UNKNOWN
+    road = net(ROAD_NODES, ROAD_EDGES)
+    walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, [(1, 0), 0, 1, 2, 3, (1, 2), (1, 3)], p)
+    assert walk.unknown_cells == 2 and [leg.unknown_cells for leg in walk.legs] == [1, 0, 1]
+    g = grid(np.zeros((3, 5)))
+    with pytest.raises(ValueError, match="not in the network"):
+        validation.replay_walk(g, road, [(1, 0), 7], p)
+    with pytest.raises(ValueError, match="not in the network"):
+        validation.replay_walk(g, None, [(1, 0), 0], p)
+    with pytest.raises(ValueError, match="outside"):
+        validation.replay_walk(g, road, [(1, 0), (5, 0)], p)
+    assert "8-neighbours" in validation.replay_walk(g, road, [(1, 0), (1, 2)], p).reason

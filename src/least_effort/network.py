@@ -173,6 +173,12 @@ def _cell(grid, x, y):
     return min(max(r, 0), rows - 1), min(max(c, 0), cols - 1)
 
 
+def edge_cell(network, grid, edge):
+    """The cell (row, col) a network edge lies in: the cell of its midpoint."""
+    a, b = network.edges[edge]
+    return _cell(grid, *((network.nodes[a] + network.nodes[b]) / 2))
+
+
 class _Joins:
     """Union-find over vertex ids."""
 

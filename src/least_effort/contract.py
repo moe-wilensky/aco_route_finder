@@ -141,6 +141,10 @@ class Network:
         if len(self.connectors) and self.connectors[:, 0].max() >= len(self.nodes):
             raise ValueError("connectors must name existing nodes")
 
+    @classmethod
+    def empty(cls):
+        return cls(np.zeros((0, 2)), np.zeros((0, 2)))
+
     def save(self, path):
         np.savez_compressed(path, nodes=self.nodes, edges=self.edges, source_ids=np.array(self.source_ids, dtype=str),
                             edge_sources=self.edge_sources, node_z=self.node_z, edge_surface=self.edge_surface,
@@ -203,16 +207,30 @@ class EffortParams:
                    e.off_network_factor, curve[:, 0] / 100, curve[:, 1], [getattr(e, name) for name in SURFACE_FACTORS])
 
 
+LEG_ON = ("terrain", "network")
+
+
 @dataclass
 class Leg:
+    """A stretch of the journey. A walk leg is `on` the terrain (cell steps and the connectors to and from the
+    network) or `on` the network (mapped roads and trails); neighbouring legs share their transfer point.
+    A network leg names its `sources` (source ids, in the order walked), `surfaces` (metres along the
+    ground by SURFACES class) and `water_crossings` (runs of edges over BARRIER cells without a bridge or
+    tunnel flag)."""
     kind: str  # "walk" or "drive"
     coordinates: list  # [(x, y), ...] in the grid's CRS
     effort_min: float
-    length_m: float
+    length_m: float  # along the ground (3D)
+    on: str = "terrain"
+    sources: list = field(default_factory=list)
+    surfaces: dict = field(default_factory=dict)
+    water_crossings: int = 0
 
     def __post_init__(self):
         if self.kind not in ("walk", "drive"):
             raise ValueError(f"unknown leg kind {self.kind!r}")
+        if self.on not in LEG_ON:
+            raise ValueError(f"unknown leg surface {self.on!r}")
 
 
 @dataclass

@@ -2,13 +2,15 @@
 
 Each fixture is a `Case`: the grid, source and goal cells, whether a path exists under the
 default effort settings (45% grade limits) and, for some without one, whether missing elevation may hide it.
+NETWORK_FIXTURES add a pedestrian network built by `least_effort.network.build` from synthetic lines.
 """
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from least_effort.contract import BARRIER, UNKNOWN, TerrainGrid
+from least_effort import network as networks
+from least_effort.contract import BARRIER, SURFACES, UNKNOWN, TerrainGrid
 
 CELL = 10.
 
@@ -20,6 +22,7 @@ class Case:
     goal: tuple
     feasible: bool
     coverage_gap: bool | None = None
+    network: object = None  # contract.Network
 
 
 def grid(z, mask=None):
@@ -164,6 +167,119 @@ FIXTURES = {f.__name__: f for f in (flat, slope_up, slope_down, saddle, narrow_p
                                     gap_past_a_corner, source_without_elevation,
                                     goal_without_elevation, river_between_voids)}
 FIXTURES |= {f"rough_{seed}": (lambda seed=seed: rough(seed)) for seed in range(6)}
+
+
+# --- Networks (cell (row, col) has its top-left corner at x = 10 col, y = -10 row) ---
+
+SMOOTHING_M = 30.
+ROAD, TRAIL, ROUGH, ABANDONED = (SURFACES.index(name) for name in SURFACES)
+
+
+def road(points, surface=ROAD, source="road", **kw):
+    return networks.Line(source, np.asarray(points, float), surface, **kw)
+
+
+def with_network(case, lines, smoothing_m=SMOOTHING_M):
+    case.network = networks.build(lines, case.grid, smoothing_m)
+    return case
+
+
+def _cliff_grid():
+    """Foot rows 0-6 at 0 m, top rows 7-14 at 20 m (200% between them), joined by a ramp in columns 24-29
+    rising 2.5 m a row from row 2."""
+    z = np.zeros((15, 30))
+    z[7:] = 20.
+    z[:, 24:] = np.clip((np.arange(15)[:, None] - 2) * 2.5, 0., 20.)
+    return grid(z)
+
+
+def road_below_cliff():
+    """A road along the cliff foot (row 5); the goal is on the top. The walk follows the road to the ramp."""
+    return with_network(Case(_cliff_grid(), (5, 1), (12, 3), True), [road([(12, -52), (252, -52)])])
+
+
+def road_on_cliff_edge():
+    """The road on the boundary between the foot and the top (y = -70): its edges' cells are the top's row 7,
+    whose connectors climb 10 m in about 7 m, past the limit, except on the ramp."""
+    return with_network(Case(_cliff_grid(), (5, 1), (12, 3), True), [road([(12, -70), (252, -70)])])
+
+
+def abandoned_road(factor=None):
+    """Flat ground; a winding abandoned road (two legs of about 187 m) between points near source and goal,
+    against 360 m straight through the cells."""
+    case = Case(grid(np.zeros((21, 41))), (10, 2), (10, 38), True)
+    return with_network(case, [road([(22, -102), (205, -52), (388, -102)], ABANDONED, "abandoned")])
+
+
+def hairpin():
+    """A road east along y = -252 with a hairpin north to y = -35 between x = 155 and x = 245: the walk leaves
+    it at the hairpin's foot, crosses 90 m of cells and rejoins it."""
+    points = [(3, -252), (155, -252), (155, -35), (245, -35), (245, -252), (407, -252)]
+    return with_network(Case(grid(np.zeros((31, 41))), (25, 1), (25, 39), True), [road(points)])
+
+
+def _bridge_lines(y, x0, x1):
+    """Approach roads to x0 and from x1, and a bridge between them, along y."""
+    return [road([(x0 - 75, y), (x0, y)], source="west"), road([(x0, y), (x1, y)], source="bridge", bridge=True),
+            road([(x1, y), (x1 + 75, y)], source="east")]
+
+
+def bridge_over_river():
+    """A barrier river (column 10) crossed only by a bridge (x 95-115 on row 10) with approach roads."""
+    mask = np.zeros((21, 21), np.uint8)
+    mask[:, 10] = BARRIER
+    return with_network(Case(grid(np.zeros((21, 21)), mask), (10, 2), (10, 18), True), _bridge_lines(-105, 95, 115))
+
+
+def bridge_over_gorge():
+    """A dry gorge (columns 9-11, 20 m deep in rows 0-6, its floor rising 2.5 m a row to the plain at row 14)
+    under a bridge on row 3. The goal is on the gorge floor below the deck: reached by the slope, never the deck."""
+    z = np.zeros((21, 21))
+    z[:, 9:12] = np.minimum(0., -20. + np.maximum(0, np.arange(21) - 6) * 2.5)[:, None]
+    return with_network(Case(grid(z), (3, 2), (3, 10), True), _bridge_lines(-35, 85, 125))
+
+
+def bridge_to_a_gap():
+    """bridge_over_river with a band without elevation (column 14) east of the river: no walk as loaded, and
+    only the bridge leads from the source to the gap, so only a coverage flood that walks the network can
+    tell that the data may hide one (without the network the walk is plainly infeasible)."""
+    case = bridge_over_river()
+    z = case.grid.elevation.astype(float)
+    z[:, 14] = np.nan
+    return with_network(Case(grid(z, case.grid.mask), (10, 2), (10, 18), False, True), _bridge_lines(-105, 95, 115))
+
+
+def crossing(barrier=False, bridge=False):
+    """Two roads crossing in cell (10, 10) without a junction: A east along y = -103 (row 10), B south along
+    x = 103 (column 10); every other cell is a barrier. Switching costs A's connector at (100, -103) and B's
+    at (103, -100), each sqrt(29) m off-network. barrier: the crossing cell is a barrier too; bridge: B is a
+    bridge (no connectors)."""
+    mask = np.full((21, 21), BARRIER, np.uint8)
+    mask[10, :] = mask[:, 10] = 0
+    if barrier:
+        mask[10, 10] = BARRIER
+    lines = [road([(3, -103), (207, -103)], source="A"), road([(103, -3), (103, -207)], source="B", bridge=bridge)]
+    return with_network(Case(grid(np.zeros((21, 21)), mask), (10, 0), (20, 10), not barrier), lines)
+
+
+def random_network(case, seed):
+    """Random lines (some bridges, some surfaces of each class) over a fixture's grid; a few nodes lose their height."""
+    rng = np.random.default_rng(seed)
+    rows, cols = case.grid.shape
+    lines = []
+    for k in range(8):
+        points = np.column_stack([rng.uniform(0, cols * CELL, 5), -rng.uniform(0, rows * CELL, 5)])
+        lines.append(road(points, int(rng.integers(len(SURFACES))), f"line{k}", bridge=k == 0))
+    lines.append(road([case.grid.centre(*case.source), case.grid.centre(*case.goal)], ROAD, "direct"))
+    case = with_network(case, lines)
+    case.network.node_z[rng.random(len(case.network.node_z)) < .03] = np.nan
+    return case
+
+
+NETWORK_FIXTURES = {f.__name__: f for f in (road_below_cliff, road_on_cliff_edge, abandoned_road, hairpin,
+                                            bridge_over_river, bridge_over_gorge, bridge_to_a_gap, crossing)}
+NETWORK_FIXTURES |= {"crossing_barrier": lambda: crossing(barrier=True), "crossing_bridge": lambda: crossing(bridge=True)}
+NETWORK_FIXTURES |= {f"rough_{seed}_network": (lambda seed=seed: random_network(rough(seed), seed)) for seed in range(6)}
 
 
 # --- A local area on disk for least_effort.geodata and the walk benchmark ---

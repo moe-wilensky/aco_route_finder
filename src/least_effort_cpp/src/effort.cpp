@@ -35,6 +35,10 @@ void EffortParams::check() const {
         if (k && cross_slopes[k] <= cross_slopes[k - 1])
             throw std::invalid_argument("cross-slope curve: slopes must increase");
     }
+    if (!surface_factors.empty() && surface_factors.size() != kSurfaceClasses)
+        throw std::invalid_argument("surface factors: one per surface class");
+    for (double f : surface_factors)
+        if (!(std::isfinite(f) && f >= 1)) throw std::invalid_argument("surface factors must be at least 1");
 }
 
 double minetti(double grade) {
@@ -93,6 +97,32 @@ double step_effort(const GridView& grid, const EffortParams& params, long row, l
     const double length = std::hypot(horizontal, rise);
     return length / params.pace_m_per_min * (minetti(grade) / kMinetti[5]) * params.surface *
            cross_slope_factor(cross_slope(grid, row, col, dir), params);
+}
+
+double straight_effort(const EffortParams& params, double horizontal_m, double rise_m, double surface) {
+    if (!(horizontal_m > 0) || !std::isfinite(horizontal_m) || !std::isfinite(rise_m)) return kInf;
+    const double grade = rise_m / horizontal_m;
+    if (!(-params.max_downhill_grade <= grade && grade <= params.max_uphill_grade)) return kInf;
+    const double length = std::hypot(horizontal_m, rise_m);
+    return length / params.pace_m_per_min * (minetti(grade) / kMinetti[5]) * surface *
+           cross_slope_factor(0.0, params);
+}
+
+double network_edge_effort(const EffortParams& params, double horizontal_m, double z_from, double z_to,
+                           int surface_class) {
+    return straight_effort(params, horizontal_m, z_to - z_from, params.surface_factors.at(surface_class));
+}
+
+double connector_effort(const GridView& grid, const EffortParams& params, long row, long col, double x, double y,
+                        double z, bool to_cell) {
+    if (!grid.standable(row, col)) return kInf;
+    const double rise = height(grid, row, col) - z;
+    const double horizontal = std::hypot(x - grid.centre_x(col), y - grid.centre_y(row));
+    return straight_effort(params, horizontal, to_cell ? rise : -rise, params.surface);
+}
+
+double connector_length(const GridView& grid, long row, long col, double x, double y, double z) {
+    return std::hypot(std::hypot(x - grid.centre_x(col), y - grid.centre_y(row)), height(grid, row, col) - z);
 }
 
 }  // namespace least_effort

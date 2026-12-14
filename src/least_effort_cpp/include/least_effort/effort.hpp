@@ -14,14 +14,18 @@ namespace least_effort {
 // Grade limits may not exceed Minetti's fitted range (least_effort.settings.MAX_GRADE_PCT): C(i) turns
 // negative below about -0.64, and a negative step cost would void Dijkstra's optimality.
 inline constexpr double kMaxGrade = 0.45;
+// Surface classes of network edges (least_effort.contract.SURFACES).
+inline constexpr int kSurfaceClasses = 4;
 
 struct EffortParams {
     double pace_m_per_min;
     double max_uphill_grade;    // fractions (rise / run)
     double max_downhill_grade;
-    double surface;             // off-network factor (Phase 1: every cell)
+    double surface;             // off-network factor: every cell step and connector
     std::vector<double> cross_slopes;         // increasing, from 0
     std::vector<double> cross_slope_factors;  // one per slope
+    // Network edge factors by surface class (least_effort.contract.SURFACES order); empty without a network.
+    std::vector<double> surface_factors = {};
 
     // Throws std::invalid_argument when a value is outside the contract.
     void check() const;
@@ -41,5 +45,21 @@ double cross_slope(const GridView& grid, long row, long col, int dir);
 double step_effort(const GridView& grid, const EffortParams& params, long row, long col, int dir);
 // The step's 3D length in metres (both ends must have elevation).
 double step_length(const GridView& grid, long row, long col, int dir);
+
+// Effort (minutes) of a straight movement of the given horizontal length and rise with surface factor
+// `surface` and no cross slope (the curve's factor at 0); infinite when the rise or length is not finite,
+// the horizontal length is not positive or the grade breaks a limit.
+double straight_effort(const EffortParams& params, double horizontal_m, double rise_m, double surface);
+// A network edge walked from height z_from to z_to over `horizontal_m` (the tread is taken as benched:
+// no cross slope); infinite when a height is missing or the grade breaks a limit.
+double network_edge_effort(const EffortParams& params, double horizontal_m, double z_from, double z_to,
+                           int surface_class);
+// A connector between the network point (x, y, z) and the centre of cell (row, col), walked towards the
+// cell when to_cell, else towards the point; off-network surface, no cross slope. Infinite when the cell
+// is not standable, a height is missing, the point sits on the centre or the grade breaks a limit.
+double connector_effort(const GridView& grid, const EffortParams& params, long row, long col, double x, double y,
+                        double z, bool to_cell);
+// The connector's 3D length in metres.
+double connector_length(const GridView& grid, long row, long col, double x, double y, double z);
 
 }  // namespace least_effort

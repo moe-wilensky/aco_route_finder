@@ -34,17 +34,20 @@ const char* status_name(Status status) {
 }
 
 SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, std::size_t source,
-                              std::size_t goal, const Limits& limits) {
+                              std::size_t goal, const Limits& limits, const Graph* graph) {
     params.check();
     if (!(grid.cell_m > 0 && std::isfinite(grid.cell_m))) throw std::invalid_argument("cell size must be positive");
     if (goal >= grid.size() || (source != kNoCell && source >= grid.size()))
         throw std::invalid_argument("source or goal lies outside the grid");
+    static const Graph kEmpty;
+    const Graph& net = graph ? *graph : kEmpty;
     const auto start = std::chrono::steady_clock::now();
     const auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 
     SearchResult out;
-    const std::size_t n = grid.size();
-    const std::size_t base = n * (sizeof(double) + sizeof(std::int8_t));
+    const std::size_t n = grid.size(), vertices = net.vertices();
+    const std::size_t base = net.bytes() + (n + vertices) * sizeof(double) + n * sizeof(std::int8_t) +
+                             vertices * sizeof(std::int64_t);
     const auto fits = [&](std::size_t bytes) { return limits.memory_limit_bytes == 0 || bytes <= limits.memory_limit_bytes; };
     const auto stop = [&](const char* why) {
         out.status = Status::kLimit;
@@ -53,8 +56,9 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         return std::move(out);
     };
     if (!fits(base + kMinHeap * sizeof(Entry))) return stop("memory");
-    out.dist.assign(n, std::numeric_limits<double>::infinity());
+    out.dist.assign(n + vertices, std::numeric_limits<double>::infinity());
     out.next_dir.assign(n, -1);
+    out.next_state.assign(vertices, -1);
     std::vector<Entry> heap;
     heap.reserve(kMinHeap);
     out.peak_bytes = base + heap.capacity() * sizeof(Entry);
@@ -70,6 +74,17 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         out.peak_bytes = std::max(out.peak_bytes, during);
         return true;
     };
+    const std::greater<Entry> later;
+    // Offers state u the cost `cost`; false when the heap cannot grow.
+    const auto relax = [&](std::size_t u, double cost, auto&& record) {
+        if (!(cost < out.dist[u])) return true;
+        if (!room()) return false;
+        out.dist[u] = cost;
+        record();
+        heap.push_back({cost, u});
+        std::push_heap(heap.begin(), heap.end(), later);
+        return true;
+    };
 
     const long goal_row = static_cast<long>(goal / grid.cols), goal_col = static_cast<long>(goal % grid.cols);
     const long source_row = source == kNoCell ? -1 : static_cast<long>(source / grid.cols);
@@ -82,7 +97,6 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         out.dist[goal] = 0.0;
         heap.push_back({0.0, goal});
     }
-    const std::greater<Entry> later;
     while (!heap.empty()) {
         std::pop_heap(heap.begin(), heap.end(), later);
         const Entry top = heap.back();
@@ -97,6 +111,21 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
             out.runtime_s = elapsed();
             return out;
         }
+        if (top.cell >= n) {  // a vertex v: its neighbours u charge u -> v, its connectors' cells c -> v
+            const std::size_t v = top.cell - n;
+            for (auto k = net.offsets[v]; k < net.offsets[v + 1]; ++k) {
+                const std::size_t u = static_cast<std::size_t>(net.target[k]);
+                if (!relax(n + u, top.cost + net.in_cost[k], [&] { out.next_state[u] = static_cast<std::int64_t>(top.cell); }))
+                    return stop("memory");
+            }
+            for (auto i = net.node_conn[v]; i < net.node_conn[v + 1]; ++i) {
+                const auto k = static_cast<std::size_t>(net.conn_of[i]);
+                const auto c = static_cast<std::size_t>(net.conn_cell[k]);
+                if (!relax(c, top.cost + net.to_node[k], [&] { out.next_dir[c] = static_cast<std::int8_t>(kDirections + net.conn_rank[k]); }))
+                    return stop("memory");
+            }
+            continue;
+        }
         const long row = static_cast<long>(top.cell / grid.cols), col = static_cast<long>(top.cell % grid.cols);
         for (int dir = 0; dir < kDirections; ++dir) {
             // u steps in direction dir onto v = top.cell.
@@ -108,29 +137,49 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
                 continue;
             }
             const std::size_t u = grid.index(ur, uc);
-            const double cost = top.cost + step;
-            if (cost < out.dist[u]) {
-                if (!room()) return stop("memory");
-                out.dist[u] = cost;
-                out.next_dir[u] = static_cast<std::int8_t>(dir);
-                heap.push_back({cost, u});
-                std::push_heap(heap.begin(), heap.end(), later);
+            if (!relax(u, top.cost + step, [&] { out.next_dir[u] = static_cast<std::int8_t>(dir); })) return stop("memory");
+        }
+        if (net.has_connectors(top.cell)) {  // vertices walk to this cell's centre
+            const auto [first, last] = net.cell_connectors(top.cell);
+            for (std::size_t k = first; k < last; ++k) {
+                const auto v = static_cast<std::size_t>(net.conn_node[k]);
+                if (!relax(n + v, top.cost + net.to_cell[k], [&] { out.next_state[v] = static_cast<std::int64_t>(top.cell); }))
+                    return stop("memory");
             }
         }
     }
     out.runtime_s = elapsed();
-    if (source == kNoCell) {  // every cell that can reach g is settled
+    if (source == kNoCell) {  // every state that can reach g is settled
         out.status = Status::kOptimal;
         return out;
     }
     out.status = Status::kExhausted;
     if (!goal_gap) return out;
 
-    // Could missing elevation join the source to g? Flood from the source over open steps and steps
-    // closed only by missing elevation (cells without it as wildcards; grade still closes steps between
-    // known cells) until it reaches g or a cell that can reach g (finite dist). Cells it marks are not
-    // g's region (open steps alone would have joined them), and cells without elevation never are.
+    // Could missing elevation join the source to g? Flood from the source over open steps, steps closed
+    // only by missing elevation (cells without it as wildcards; grade still closes steps between known
+    // cells) and the network's open movements until it reaches g or a state that can reach g (finite
+    // dist). States it marks are not g's region (open movements alone would have joined them), and cells
+    // without elevation never are.
     bool gap = source == goal;  // a goal without elevation, the walk's only cell
+    const auto marked = [&](std::size_t s) {
+        return s < n ? out.next_dir[s] == kFromSource : out.next_state[s - n] == kFromSourceState;
+    };
+    const auto reach = [&](std::size_t s) {  // false when the stack cannot grow
+        if (marked(s)) return true;
+        if (s == goal || std::isfinite(out.dist[s])) {
+            gap = true;
+            return true;
+        }
+        if (!room()) return false;
+        if (s < n) {
+            out.next_dir[s] = kFromSource;
+        } else {
+            out.next_state[s - n] = kFromSourceState;
+        }
+        heap.push_back({0.0, s});
+        return true;
+    };
     if (!gap && (source_open || source_void)) {
         heap.clear();  // reused as the flood's stack
         heap.push_back({0.0, source});
@@ -138,24 +187,31 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
     }
     std::size_t flooded = 0;
     while (!gap && !heap.empty()) {
-        const std::size_t cell = heap.back().cell;
+        const std::size_t state = heap.back().cell;
         heap.pop_back();
         if (++flooded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
-        const long row = static_cast<long>(cell / grid.cols), col = static_cast<long>(cell % grid.cols);
+        if (state >= n) {
+            const std::size_t v = state - n;
+            for (auto k = net.offsets[v]; k < net.offsets[v + 1] && !gap; ++k)
+                if (std::isfinite(net.out_cost[k]) && !reach(n + static_cast<std::size_t>(net.target[k]))) return stop("memory");
+            for (auto i = net.node_conn[v]; i < net.node_conn[v + 1] && !gap; ++i) {
+                const auto k = static_cast<std::size_t>(net.conn_of[i]);
+                if (std::isfinite(net.to_cell[k]) && !reach(static_cast<std::size_t>(net.conn_cell[k]))) return stop("memory");
+            }
+            continue;
+        }
+        const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
         for (int dir = 0; dir < kDirections && !gap; ++dir) {
             const long wr = row + kDr[dir], wc = col + kDc[dir];
             if (!grid.inside(wr, wc)) continue;
-            const std::size_t w = grid.index(wr, wc);
-            if (out.next_dir[w] == kFromSource) continue;
             if (!std::isfinite(step_effort(grid, params, row, col, dir)) && !step_needs_elevation(grid, row, col, dir))
                 continue;
-            if (w == goal || std::isfinite(out.dist[w])) {
-                gap = true;
-            } else {
-                if (!room()) return stop("memory");
-                out.next_dir[w] = kFromSource;
-                heap.push_back({0.0, w});
-            }
+            if (!reach(grid.index(wr, wc))) return stop("memory");
+        }
+        if (!gap && net.has_connectors(state)) {
+            const auto [first, last] = net.cell_connectors(state);
+            for (std::size_t k = first; k < last && !gap; ++k)
+                if (std::isfinite(net.to_node[k]) && !reach(n + static_cast<std::size_t>(net.conn_node[k]))) return stop("memory");
         }
     }
     if (gap) out.status = Status::kIncompleteCoverage;
