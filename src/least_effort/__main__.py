@@ -57,7 +57,11 @@ def main(argv=None):
     bench.add_argument("--cases-file", default=benchmark.CASES)
     bench.add_argument("--cases", help="comma-separated case names (default: every ready case)")
     bench.add_argument("--seconds", type=float, help="time_limit_s per case (default: the config's)")
-    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/baseline-<date>)")
+    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/<baseline|walk>-<date>)")
+    bench.add_argument("--baseline", help="walk: comma-separated directories of saved existing runs (<case>-result.json); "
+                                          "the first holding a case gives its area and route")
+    bench.add_argument("--resolution", type=float, default=10., help="walk: grid spacing (m)")
+    bench.add_argument("--no-lidar-resolution", type=float, default=25., help="walk: spacing where the area has no LiDAR")
     walker = commands.add_parser("walk", help="least-effort walk off any network on a prepared grid (.npz)")
     walker.add_argument("--grid", required=True, help="TerrainGrid.save .npz")
     walker.add_argument("--from", dest="start", type=_point, required=True, help="X,Y in the grid's CRS")
@@ -69,13 +73,18 @@ def main(argv=None):
     if args.command == "benchmark":
         names = [name.strip() for name in args.cases.split(",")] if args.cases else None
         try:
+            baselines = [d.strip() for d in args.baseline.split(",")] if args.baseline else []
             root, records = benchmark.benchmark(args.engine, args.existing_config, args.cases_file, names,
-                                                args.seconds, args.output)
+                                                args.seconds, args.output, effort_config=args.config,
+                                                baselines=baselines, resolution_m=args.resolution,
+                                                no_lidar_resolution_m=args.no_lidar_resolution)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         for record in records:
             print(json.dumps({"case": record["case"]["name"], "status": record["status"], "wall_s": record["wall_s"],
-                              "peak_rss_mb": record["peak_rss_mb"]}))
+                              "peak_rss_mb": record["peak_rss_mb"]}
+                             | ({"effort_min": record["effort_min"], "expanded": record["expanded"]}
+                                if args.engine == "walk" else {})))
         print(root.resolve())
         return 0
     if args.command == "info":

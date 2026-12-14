@@ -4,6 +4,7 @@ Each fixture is a `Case`: the grid, source and goal cells, and whether a path ex
 default effort settings (45% grade limits).
 """
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -111,3 +112,57 @@ def rough(seed):
 FIXTURES = {f.__name__: f for f in (flat, slope_up, slope_down, saddle, narrow_pass, cliff, cliff_up, river,
                                     diagonal_wall, steep_shortcut)}
 FIXTURES |= {f"rough_{seed}": (lambda seed=seed: rough(seed)) for seed in range(6)}
+
+
+# --- A local area on disk for least_effort.geodata and the walk benchmark ---
+
+X0, Y0 = 450_000., 5_500_000.  # UTM 11N (EPSG:32611), the CRS aco_router picks at this longitude
+AREA_ROWS, AREA_COLS = 50, 90
+
+
+def plane(x, y):
+    """The area's ground: rises 5% eastwards and 2% northwards from 500 m."""
+    return 500. + .05 * (x - X0) + .02 * (y - (Y0 - AREA_ROWS * CELL))
+
+
+def lonlat(x, y):
+    from pyproj import Transformer
+    return Transformer.from_crs(32611, 4326, always_xy=True).transform(x, y)
+
+
+@dataclass
+class Area:
+    settings: object  # aco_router Settings
+    lake: list  # projected ring of the lake
+
+    def write_layers(self, **features):
+        """Cache water layers for the area (name -> list of projected rings) as load_layers stores them."""
+        from aco_router import geodata
+        bounds = geodata.search_bounds(self.settings)[2]
+        for name, rings in features.items():
+            path = Path(self.settings.work_dir) / "layers" / (geodata.cache_key([geodata.LAYERS[name], bounds]) + ".json")
+            geometry = [{"type": "Polygon", "coordinates": [[list(lonlat(x, y)) for x, y in ring]]} for ring in rings]
+            geodata.atomic_json(path, {"status": "available", "layer": geodata.LAYERS[name], "retrieved_at": 1.,
+                                       "type": "FeatureCollection",
+                                       "features": [{"type": "Feature", "geometry": g, "properties": {}} for g in geometry]})
+
+
+def local_area(tmp_path):
+    """A planar 10 m GeoTIFF DEM (900 x 500 m) and settings for a walk across it (a 790 x 400 m area); a
+    lake ring between the endpoints with land north and south of it, cached by Area.write_layers."""
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from aco_router.settings import Settings
+    data = tmp_path / "dem"
+    data.mkdir()
+    cols, rows = np.meshgrid(np.arange(AREA_COLS), np.arange(AREA_ROWS))
+    z = plane(X0 + (cols + .5) * CELL, Y0 - (rows + .5) * CELL).astype(np.float32)
+    with rasterio.open(data / "area.tif", "w", driver="GTiff", width=AREA_COLS, height=AREA_ROWS, count=1,
+                       dtype="float32", crs="EPSG:32611", transform=from_origin(X0, Y0, CELL, CELL), nodata=-9999) as dst:
+        dst.write(z, 1)
+    (slon, slat), (elon, elat) = lonlat(X0 + 255, Y0 - 255), lonlat(X0 + 645, Y0 - 255)
+    settings = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                       work_dir=str(tmp_path / "work"), resolution_m=10, buffer_m=200))
+    lake = [(X0 + 400, Y0 - 150), (X0 + 500, Y0 - 150), (X0 + 500, Y0 - 350), (X0 + 400, Y0 - 350)]
+    return Area(settings, lake)

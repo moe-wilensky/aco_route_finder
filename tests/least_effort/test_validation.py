@@ -151,3 +151,80 @@ def test_points_become_an_8_connected_cell_path():
     assert cells[:8] == [(round(3 * c / 7), c) for c in range(8)]  # nearest cells to the line (0, 0) -> (3, 7)
     with pytest.raises(ValueError, match="outside"):
         validation.cells_from_points(g, [centre(0, 0), (-5., 0.)])
+
+
+# --- replay_line: a polyline re-scored as a line ---
+
+def centres(g, cells):
+    return [g.centre(*c) for c in cells]
+
+
+def test_line_on_flat_ground_costs_its_length():
+    flat = grid(np.zeros((3, 101)))
+    line = validation.replay_line(flat, [flat.centre(1, 0), flat.centre(1, 100)], params())  # one 1 km segment
+    assert line.feasible and line.pieces == 100  # split into one-cell pieces
+    assert line.effort_min == pytest.approx(18.75, rel=1e-12) and line.horizontal_m == pytest.approx(1000.)
+
+
+def test_line_on_a_ramp_matches_the_step_effort_and_keeps_every_vertex():
+    g = ramp(.1, cols=12, rows=5)
+    zigzag = [(2, 0), (1, 1), (2, 2), (1, 3), (2, 4)]  # diagonal pieces, no cell between them
+    line = validation.replay_line(g, centres(g, zigzag), params(), spacing_m=100)
+    diagonal = CELL * math.sqrt(2)
+    assert line.horizontal_m == pytest.approx(4 * diagonal)  # no corner cut
+    assert line.effort_min == pytest.approx(4 * effort.step_effort(diagonal, CELL * .1, 0., 1.5, params()), rel=1e-9)
+    assert line.ascent_m == pytest.approx(4.) and line.max_uphill_grade == pytest.approx(.1 / math.sqrt(2))
+
+
+def test_line_cross_slope_is_the_surface_gradient_across_it():
+    tilt = grid(np.tile((np.arange(5) * CELL * .3)[:, None], (1, 8)))  # rises 30% southwards
+    line = validation.replay_line(tilt, [tilt.centre(2, 1), tilt.centre(2, 6)], params())
+    assert line.max_cross_slope == pytest.approx(.3)
+    assert line.effort_min == pytest.approx(5 * CELL / 80 * 1.5 * 1.15, rel=1e-9)  # the curve gives 1.15 at 30%
+
+
+def test_line_counts_violations_and_goes_on():
+    z = np.zeros((3, 12))
+    z[:, 6:] = 30.  # a 300% step
+    mask = np.zeros(z.shape, np.uint8)
+    mask[1, 9] = BARRIER
+    g = grid(z, mask)
+    line = validation.replay_line(g, [g.centre(1, 0), g.centre(1, 11)], params())
+    assert not line.feasible and line.infeasible_pieces == 1 and line.infeasible_m == pytest.approx(CELL)
+    assert line.barrier_samples == 1 and line.pieces == 11
+    assert line.effort_min == pytest.approx(10 * CELL / 80 * 1.5, rel=1e-9)  # the other ten pieces
+    z[1, 3] = np.nan
+    line = validation.replay_line(grid(z), [g.centre(1, 0), g.centre(1, 5)], params())
+    assert line.infeasible_pieces == 2  # the two pieces ending at the missing height
+
+
+def test_bilinear_gradient_points_uphill_in_x_and_y():
+    rows, cols = np.indices((6, 6))
+    x, y = cols * CELL, -rows * CELL  # rows run south
+    g = grid(.2 * x + .1 * y)  # rises east and north
+    z, gx, gy = validation._bilinear(g, *g.centre(2.3, 3.6))
+    assert (gx, gy) == (pytest.approx(.2), pytest.approx(.1))
+    diagonal = [g.centre(4, 1), g.centre(1, 4)]  # north-east
+    line = validation.replay_line(g, diagonal, params())
+    assert line.max_cross_slope == pytest.approx(abs(.1 - .2) / math.sqrt(2))  # gradient . left normal (-1, 1)/sqrt 2
+
+
+# --- simplify: the straight lines a cell path could have taken ---
+
+def test_simplify_straightens_a_staircase_on_open_ground():
+    flat = grid(np.zeros((12, 12)))
+    stairs = [(0, 0)] + [cell for k in range(10) for cell in ((k, k + 1), (k + 1, k + 1))]  # east, south, east, ...
+    assert validation.simplify(flat, stairs, params()) == [0, len(stairs) - 1]
+
+
+def test_simplify_keeps_a_corner_round_an_obstacle_and_stays_feasible():
+    mask = np.zeros((11, 11), np.uint8)
+    mask[2:9, 5] = BARRIER
+    g = grid(np.zeros((11, 11)), mask)
+    path = [(5, c) for c in range(0, 4)] + [(r, 4) for r in range(4, 0, -1)] + [(1, c) for c in range(5, 7)] \
+        + [(r, 7) for r in range(2, 6)] + [(5, c) for c in range(8, 11)]
+    assert validation.replay(g, path, params()).feasible
+    vertices = validation.simplify(g, path, params())
+    assert vertices[0] == 0 and vertices[-1] == len(path) - 1 and len(vertices) > 2
+    for a, b in zip(vertices, vertices[1:]):
+        assert validation.replay(g, [path[a]] + validation.line(path[a], path[b]), params()).feasible

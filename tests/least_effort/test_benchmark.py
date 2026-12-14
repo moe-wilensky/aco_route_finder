@@ -160,3 +160,105 @@ def test_hardware_parsers():
     assert benchmark.parse_nvidia_smi("NVIDIA GeForce RTX 2060 SUPER, 8192, 617.24\n") == [
         {"name": "NVIDIA GeForce RTX 2060 SUPER", "memory_mb": 8192, "driver": "617.24"}]
     assert benchmark.parse_nvidia_smi("") == []
+
+
+# --- engine walk: the native walk on a saved run's area, re-scored ---
+
+def walk_setup(tmp_path):
+    """The synthetic area as a case, its config, and a saved existing run of it with a route round the lake."""
+    from fixtures import X0, Y0, local_area, lonlat
+    area = local_area(tmp_path)
+    area.write_layers(lakes=[area.lake], rivers=[])
+    s = area.settings
+    config = tmp_path / "area.ini"
+    ini = configparser.ConfigParser()
+    ini.read(ROOT / "config.ini")
+    ini["planner"].update(data_dir=s.data_dir, work_dir=s.work_dir)
+    with config.open("w") as out:
+        ini.write(out)
+    case = {"name": "area", "status": "ready", "category": "test", "journey": "walk", "profile": "reasonably_fit",
+            "start_lat": s.start_lat, "start_lon": s.start_lon, "end_lat": s.end_lat, "end_lon": s.end_lon}
+    cases = tmp_path / "walk-cases.json"
+    cases.write_text(json.dumps({"cases": [case, case | {"name": "drive", "journey": "drive_walk"}]}))
+    route = [list(lonlat(x, y)) for x, y in ((X0 + 255, Y0 - 255), (X0 + 350, Y0 - 420), (X0 + 550, Y0 - 420),
+                                              (X0 + 645, Y0 - 255))]  # round the lake's south end
+    saved = tmp_path / "baseline"
+    saved.mkdir()
+    (saved / "area-result.json").write_text(json.dumps(
+        {"status": "valid", "settings": s.to_dict(), "routes": [{"cost": 99., "status": "valid", "coordinates": route}]}))
+    return area, config, cases, saved, route
+
+
+def test_walk_benchmark_records_the_optimal_walk_and_rescores_both_routes(tmp_path):
+    pytest.importorskip("least_effort_native")
+    import reference
+    from least_effort import geodata, validation
+    from least_effort.contract import EffortParams
+    from least_effort.settings import Settings as EffortSettings
+    area, config, cases, saved, route = walk_setup(tmp_path)
+    root, records = benchmark.benchmark("walk", config, cases, ["area"], seconds=30, output=tmp_path / "out", isolate=False,
+                                        effort_config=ROOT / "least_effort.ini", baselines=[tmp_path / "none", saved],
+                                        no_lidar_resolution_m=10)
+    (record,) = records
+    assert record["status"] == "optimal" and record["error"] is None and record["limit"] is None
+    grid, info = geodata.prepare_grid(area.settings, 10)
+    params = EffortParams.from_settings(EffortSettings.from_ini(ROOT / "least_effort.ini"))
+    j0_cost, j0_cells = reference.walk(grid, params, *info["endpoints"])
+    assert record["effort_min"] == pytest.approx(j0_cost, rel=1e-9)  # round the lake, on the area's DEM
+    saved_walk = json.loads((root / record["files"]["walk"]).read_text())
+    cells = [tuple(c) for c in saved_walk["result"]["stats"]["cells"]]
+    assert record["walk"]["feasible"] and record["walk"]["effort_min"] == pytest.approx(j0_cost, rel=1e-9)
+    assert not set(cells) & {tuple(c) for c in np.argwhere(grid.mask == 1)}
+    line = validation.replay_line(grid, geodata.to_grid_xy(grid, route), params)
+    assert record["baseline_line"]["effort_min"] == pytest.approx(line.effort_min, rel=1e-12)
+    assert record["baseline_line"]["feasible"] and record["baseline_line"]["horizontal_m"] > record["walk"]["horizontal_m"]
+    assert record["zigzag"]["excess"] >= 1 and record["zigzag"]["simplified_m"] <= record["walk"]["horizontal_m"]
+    assert record["walk_line"]["horizontal_m"] == pytest.approx(record["walk"]["horizontal_m"])
+    assert record["grid"]["water_known"] and record["grid"]["barrier_cells"] > 0 and record["grid"]["lidar_share"] == 0
+    assert record["settings"]["least_effort"]["search"]["time_limit_s"] == 30
+    assert record["baseline"]["file"] == str(saved / "area-result.json") and record["baseline"]["cost"] == 99.
+    assert record["expanded"] > 0 and record["peak_bytes"] >= grid.elevation.size * 9 and record["peak_rss_mb"] > 0
+    assert record["prepare_s"] >= 0 and record["search_s"] >= 0 and record["wall_s"] >= record["search_s"]
+    features = json.loads((root / record["files"]["geojson"]).read_text())["features"]
+    assert [f["properties"]["engine"] for f in features] == ["least_effort", "existing"]
+    assert features[1]["geometry"]["coordinates"] == route
+    assert json.loads((root / "summary.json").read_text()) == json.loads(json.dumps(records))
+    run = json.loads((root / "run.json").read_text())
+    assert run["engine"] == "walk" and run["resolution_m"] == 10 and run["baselines"][1] == str(saved)
+
+
+def test_walk_benchmark_refuses_drive_journeys_and_cases_without_a_baseline(tmp_path):
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    with pytest.raises(ValueError, match="walk journeys only"):
+        benchmark.benchmark("walk", config, cases, ["drive"], output=tmp_path / "out", isolate=False, baselines=[saved])
+    with pytest.raises(ValueError, match="No baseline"):
+        benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
+                            baselines=[tmp_path / "none"])
+
+
+def test_walk_uses_the_coarser_spacing_where_the_area_has_no_lidar(tmp_path):
+    pytest.importorskip("least_effort_native")
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
+                                       baselines=[saved], no_lidar_resolution_m=20)
+    assert record["status"] == "optimal" and record["grid"]["resolution_m"] == 20 and record["grid"]["shape"][1] == 40  # 790 m
+
+
+def test_a_failed_walk_case_is_recorded(tmp_path):
+    outcome = benchmark._isolated({"settings": {"nonsense_key": 1}}, "broken", "walk")  # a real spawned process
+    assert outcome["result"] is None and "nonsense_key" in outcome["error"]
+
+
+@pytest.mark.parametrize("grid_m, cap_m", [(205., 200.), (200., 400.)])  # at the cap (aligned beyond it); below it
+def test_walk_finds_the_water_layers_an_auto_run_fetched(tmp_path, grid_m, cap_m):
+    pytest.importorskip("least_effort_native")
+    area, config, cases, saved, _ = walk_setup(tmp_path)  # layers cached for a 200 m margin
+    path = saved / "area-result.json"
+    result = json.loads(path.read_text())
+    result["settings"]["buffer_m"] = "auto"
+    result["auto"] = {"buffer_m": grid_m, "buffer_cap_m": cap_m}
+    path.write_text(json.dumps(result))
+    _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
+                                       baselines=[saved], no_lidar_resolution_m=10)
+    assert record["grid"]["water_known"] and record["grid"]["barrier_cells"] > 0
+    assert record["settings"]["settings"]["buffer_m"] == grid_m and record["settings"]["layer_settings"]["buffer_m"] == 200
