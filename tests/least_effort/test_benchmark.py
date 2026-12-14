@@ -200,34 +200,105 @@ def test_walk_benchmark_records_the_walk_and_its_coverage_and_rescores_both_rout
                                         effort_config=ROOT / "least_effort.ini", baselines=[tmp_path / "none", saved],
                                         no_lidar_resolution_m=10)
     (record,) = records
-    assert record["error"] is None and record["limit"] is None
+    assert record["error"] is None and record["status"] == "done" and list(record["walks"]) == ["off"]
+    assert record["network"] is None and root.name == "out"
+    walk = record["walks"]["off"]
+    assert walk["limit"] is None
     grid, info = geodata.prepare_grid(area.settings, 10)
     params = EffortParams.from_settings(EffortSettings.from_ini(ROOT / "least_effort.ini"))
     j0_cost, j0_cells = reference.walk(grid, params, *info["endpoints"])
     flags = reference.coverage(grid, params, *info["endpoints"])
-    assert {k: record["coverage"][k] for k in flags} == flags and record["coverage"]["network"] == "off"
-    assert record["status"] == ("incomplete_coverage" if any(flags.values()) else "optimal")
-    assert record["effort_min"] == pytest.approx(j0_cost, rel=1e-9)  # round the lake, on the area's DEM
+    assert {k: walk["coverage"][k] for k in flags} == flags and walk["coverage"]["network"] == "off"
+    assert walk["status"] == ("incomplete_coverage" if any(flags.values()) else "optimal")
+    assert walk["effort_min"] == pytest.approx(j0_cost, rel=1e-9)  # round the lake, on the area's DEM
+    assert walk["replay"]["feasible"] and walk["replay"]["rel_diff"] < 1e-9
+    assert (walk["legs"], walk["network_legs"], walk["transfers"], walk["network_m"]) == (1, 0, 0, 0)
     saved_walk = json.loads((root / record["files"]["walk"]).read_text())
-    cells = [tuple(c) for c in saved_walk["result"]["stats"]["cells"]]
-    assert record["walk"]["feasible"] and record["walk"]["effort_min"] == pytest.approx(j0_cost, rel=1e-9)
+    cells = [tuple(c) for c in saved_walk["walks"]["off"]["result"]["stats"]["cells"]]
+    assert walk["walk"]["feasible"] and walk["walk"]["effort_min"] == pytest.approx(j0_cost, rel=1e-9)
     assert not set(cells) & {tuple(c) for c in np.argwhere(grid.mask == 1)}
     line = validation.replay_line(grid, geodata.to_grid_xy(grid, route), params)
     assert record["baseline_line"]["effort_min"] == pytest.approx(line.effort_min, rel=1e-12)
-    assert record["baseline_line"]["feasible"] and record["baseline_line"]["horizontal_m"] > record["walk"]["horizontal_m"]
-    assert record["zigzag"]["excess"] >= 1 and record["zigzag"]["simplified_m"] <= record["walk"]["horizontal_m"]
-    assert record["walk_line"]["horizontal_m"] == pytest.approx(record["walk"]["horizontal_m"])
+    assert record["baseline_line"]["feasible"] and record["baseline_line"]["horizontal_m"] > walk["walk"]["horizontal_m"]
+    assert walk["zigzag"]["excess"] >= 1 and walk["zigzag"]["simplified_m"] <= walk["walk"]["horizontal_m"]
+    assert walk["walk_line"]["horizontal_m"] == pytest.approx(walk["walk"]["horizontal_m"])
     assert record["grid"]["water_known"] and record["grid"]["barrier_cells"] > 0 and record["grid"]["lidar_share"] == 0
     assert record["settings"]["least_effort"]["search"]["time_limit_s"] == 30
     assert record["baseline"]["file"] == str(saved / "area-result.json") and record["baseline"]["cost"] == 99.
-    assert record["expanded"] > 0 and record["peak_bytes"] >= grid.elevation.size * 9 and record["peak_rss_mb"] > 0
-    assert record["prepare_s"] >= 0 and record["search_s"] >= 0 and record["wall_s"] >= record["search_s"]
+    assert walk["expanded"] > 0 and walk["peak_bytes"] >= grid.elevation.size * 9 and walk["peak_rss_mb"] > 0
+    assert record["prepare_s"] >= 0 and walk["search_s"] >= 0 and walk["wall_s"] >= walk["search_s"]
+    assert walk["latency_s"] is None  # the grid was built, not loaded from its cache
     features = json.loads((root / record["files"]["geojson"]).read_text())["features"]
-    assert [f["properties"]["engine"] for f in features] == ["least_effort", "existing"]
+    assert [(f["properties"]["engine"], f["properties"].get("network")) for f in features] == [
+        ("least_effort", "off"), ("existing", None)]
     assert features[1]["geometry"]["coordinates"] == route
     assert json.loads((root / "summary.json").read_text()) == json.loads(json.dumps(records))
     run = json.loads((root / "run.json").read_text())
     assert run["engine"] == "walk" and run["resolution_m"] == 10 and run["baselines"][1] == str(saved)
+    assert run["networks"] == ["off"]
+
+
+def test_walk_benchmark_walks_with_and_without_the_network(tmp_path, monkeypatch):
+    pytest.importorskip("least_effort_native")
+    import reference
+    from fixtures import X0, Y0
+    from least_effort import geodata, validation
+    from least_effort.contract import EffortParams
+    from least_effort.settings import Settings as EffortSettings
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    y = Y0 - 255  # the endpoints' row: a road straight across the lake, and a path to it from the north
+    area.write_roads([({"DIGITAL_ROAD_ATLAS_LINE_ID": 1, "FEATURE_TYPE": "Road", "ROAD_CLASS": "local",
+                        "ROAD_SURFACE": "rough"}, [(X0 + 300, y), (X0 + 600, y)])])
+    area.write_osm([(10, {"highway": "path"}, [101, 102], [(X0 + 350, Y0 - 100), (X0 + 350, y)])])
+    monkeypatch.chdir(tmp_path)  # the default output directory
+    root, (record,) = benchmark.benchmark("walk", config, cases, ["area"], isolate=False, baselines=[saved],
+                                          effort_config=ROOT / "least_effort.ini", no_lidar_resolution_m=10,
+                                          networks=["off", "on", "off"])
+    assert root.name.startswith("network-") and root.parent == Path(benchmark.OUTPUT_ROOT)  # relative to the cwd
+    assert record["error"] is None and list(record["walks"]) == ["off", "on"]
+    off, on = record["walks"]["off"], record["walks"]["on"]
+    info = record["network"]["info"]
+    assert info["complete"] and info["cache_hit"] and info["water_crossings"] == 1  # warm: from the cache
+    assert record["network"]["cold_s"] > 0 and record["network"]["warm_s"] > 0
+    assert on["coverage"]["network"] == {"dra": "available", "osm": "available"}
+    # Along the road over the lake: cheaper than round it, and the same walk as J0's over the network.
+    grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    effort = EffortSettings.from_ini(ROOT / "least_effort.ini")
+    params = EffortParams.from_settings(effort)
+    net, _ = geodata.prepare_network(area.settings, grid, ginfo, effort.network)
+    j0_cost, j0_states = reference.walk(grid, params, *ginfo["endpoints"], network=net)
+    assert on["effort_min"] == pytest.approx(j0_cost, rel=1e-9) and on["effort_min"] < off["effort_min"]
+    assert on["replay"]["feasible"] and on["replay"]["rel_diff"] < 1e-9
+    assert (on["legs"], on["network_legs"], on["transfers"], on["water_crossings"], on["sources"]) == (3, 1, 2, 1, 1)
+    assert on["surfaces_m"]["good_road"] == pytest.approx(on["network_m"]) and 290 < on["network_m"] < 310
+    assert on["latency_s"] is None  # the grid was built here
+    _, (again,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "again", isolate=False, baselines=[saved],
+                                      effort_config=ROOT / "least_effort.ini", no_lidar_resolution_m=10, networks=["on"])
+    assert again["grid"]["cache_hit"] and list(again["walks"]) == ["on"]
+    warm = again["walks"]["on"]
+    assert warm["latency_s"] == pytest.approx(again["prepare_s"] + again["network"]["warm_s"] + warm["wall_s"])
+    assert warm["effort_min"] == pytest.approx(on["effort_min"], rel=1e-12) and again["baseline_line"] is not None
+    assert "walk" not in on and off["walk"]["feasible"]  # the terrain re-scores are the terrain-only walk's
+    saved_walk = json.loads((root / record["files"]["walk"]).read_text())
+    states = [tuple(s) if isinstance(s, list) else s for s in saved_walk["walks"]["on"]["result"]["stats"]["states"]]
+    assert validation.replay_walk(grid, net, states, params).effort_min == pytest.approx(on["effort_min"], rel=1e-9)
+    assert saved_walk["network"]["info"]["km"] == pytest.approx(info["km"])
+    features = json.loads((root / record["files"]["geojson"]).read_text())["features"]
+    assert [(f["properties"]["engine"], f["properties"].get("network"), f["properties"].get("on")) for f in features] == [
+        ("least_effort", "off", "terrain"), ("least_effort", "on", "terrain"), ("least_effort", "on", "network"),
+        ("least_effort", "on", "terrain"), ("existing", None, None)]
+    assert json.loads((root / "run.json").read_text())["networks"] == ["off", "on"]
+
+
+def test_walk_benchmark_refuses_unknown_network_modes(tmp_path):
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    with pytest.raises(ValueError, match="Network modes"):
+        benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False, baselines=[saved],
+                            networks=["yes"])
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["benchmark", "--engine", "walk", "--existing-config", str(config), "--cases-file", str(cases),
+                  "--cases", "area", "--baseline", str(saved), "--network", "off,both", "--output", str(tmp_path / "out")])
+    assert exit_.value.code == 2 and not (tmp_path / "out").exists()
 
 
 def test_walk_benchmark_refuses_drive_journeys_and_cases_without_a_baseline(tmp_path):
@@ -244,12 +315,36 @@ def test_walk_uses_the_coarser_spacing_where_the_area_has_no_lidar(tmp_path):
     area, config, cases, saved, _ = walk_setup(tmp_path)
     _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
                                        baselines=[saved], no_lidar_resolution_m=20)
-    assert record["effort_min"] > 0 and record["grid"]["resolution_m"] == 20 and record["grid"]["shape"][1] == 40  # 790 m
+    assert record["walks"]["off"]["effort_min"] > 0 and record["grid"]["resolution_m"] == 20 and record["grid"]["shape"][1] == 40  # 790 m
 
 
 def test_a_failed_walk_case_is_recorded(tmp_path):
     outcome = benchmark._isolated({"settings": {"nonsense_key": 1}}, "broken", "walk")  # a real spawned process
     assert outcome["result"] is None and "nonsense_key" in outcome["error"]
+    payload = {"settings": {}, "layer_settings": None, "least_effort": {}, "resolution_m": 10., "no_lidar_resolution_m": 25.,
+               "networks": ["off"], "baseline": {"cost": 1.}}
+    record = benchmark._walk_record({"name": "broken"}, payload, outcome, tmp_path)
+    assert (record["status"], record["walks"], record["network"], record["files"]) == ("error", {}, None, {})
+    assert "nonsense_key" in record["error"] and not list(tmp_path.iterdir())
+
+
+def test_a_walk_that_does_not_replay_is_recorded(tmp_path, monkeypatch):
+    pytest.importorskip("least_effort_native")
+    from least_effort import validation
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    real = validation.replay_walk
+
+    def broken(grid, network, states, params):  # the replay refuses the walk's last movement
+        return real(grid, network, states[:-1] + [(0, 0)], params)
+
+    monkeypatch.setattr(validation, "replay_walk", broken)
+    root, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
+                                          baselines=[saved], no_lidar_resolution_m=10)
+    replay = record["walks"]["off"]["replay"]
+    assert not replay["feasible"] and replay["rel_diff"] is None and replay["effort_min"] is None
+    states = json.loads((root / record["files"]["walk"]).read_text())["walks"]["off"]["result"]["stats"]["states"]
+    assert replay["failed_step"] == len(states) - 2  # the replaced last movement
+    assert json.loads((root / "summary.json").read_text())[0]["walks"]["off"]["replay"] == replay
 
 
 @pytest.mark.parametrize("grid_m, cap_m", [(205., 200.), (200., 400.)])  # at the cap (aligned beyond it); below it

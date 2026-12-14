@@ -113,6 +113,9 @@ def test_network_from_the_road_atlas_and_openstreetmap(tmp_path):
     assert info["cache_hit"]
     np.testing.assert_array_equal(again.edges, net.edges)
     np.testing.assert_array_equal(again.node_z, net.node_z)
+    rebuilt, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings(), rebuild=True)
+    assert not info["cache_hit"]
+    np.testing.assert_array_equal(rebuilt.edges, net.edges)
     _, smoother = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings(grade_smoothing_m=60))
     assert smoother["cache_key"] != info["cache_key"]
 

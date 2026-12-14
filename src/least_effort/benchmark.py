@@ -7,10 +7,12 @@ by a thread); the run records the hardware. Caches under the config's work_dir a
 - `existing`: `aco_router.planner.find_routes`; records the best route.
 - `walk`: the native 8-neighbour least-effort walk (walk journeys only) on the area of the case's
   saved `existing` run (`--baseline`: its endpoints, buffer and polygon) at `resolution_m`, or
-  `no_lidar_resolution_m` where that area has no LiDAR. Records cost, expanded cells, preparation and
-  search time, then re-scores with `least_effort.validation` the walk's path and the baseline's route
-  (rasterised by `cells_from_points`) and measures the walk's zigzag excess: its horizontal length over
-  that of `validation.simplify`'s path.
+  `no_lidar_resolution_m` where that area has no LiDAR, per network mode: `off` (terrain only) and `on`
+  (with the pedestrian network from `geodata.prepare_network`, timed built from its sources (cold) and
+  loaded from its cache (warm)). Records each walk's effort, coverage, legs, expanded states, time and
+  peak RSS and its replay by `validation.replay_walk`, then re-scores with `least_effort.validation` the
+  terrain-only walk's path and the baseline's route (rasterised by `cells_from_points`) and measures that
+  walk's zigzag excess: its horizontal length over that of `validation.simplify`'s path.
 """
 import datetime
 import json
@@ -31,6 +33,7 @@ import psutil
 CASES = "benchmarks/least_effort/cases.json"
 OUTPUT_ROOT = ".trail-planner/least-effort/benchmarks"
 ENGINES = ("existing", "walk")
+NETWORK_MODES = ("off", "on")  # walk: terrain only, or with the pedestrian network
 RSS_INTERVAL_S = 0.1
 MB = 1024 ** 2
 # Best-route fields kept in the summary (the whole result is saved beside it).
@@ -243,17 +246,42 @@ def rescore(grid, params, cells, baseline_route):
     return out
 
 
+def _walk_summary(result, replay):
+    """What a walk's legs add up to, and its independent replay (`validation.replay_walk`) against its effort."""
+    legs = result.legs
+    surfaces = {}
+    for leg in legs:
+        for name, metres in leg.surfaces.items():
+            surfaces[name] = surfaces.get(name, 0.) + metres
+    record = {"legs": len(legs), "network_legs": sum(leg.on == "network" for leg in legs),
+              "transfers": max(len(legs) - 1, 0), "length_m": sum(leg.length_m for leg in legs),
+              "network_m": sum(leg.length_m for leg in legs if leg.on == "network"), "surfaces_m": surfaces,
+              "water_crossings": sum(leg.water_crossings for leg in legs),
+              "sources": len({source for leg in legs for source in leg.sources}), "replay": None}
+    if replay is not None:
+        effort = result.effort_min
+        record["replay"] = {"feasible": replay.feasible, "reason": replay.reason, "failed_step": replay.failed_step,
+                            "effort_min": None, "length_m": replay.length_m, "rel_diff": None}  # infeasible: no effort
+        if replay.feasible:
+            record["replay"] |= {"effort_min": replay.effort_min, "rel_diff": abs(replay.effort_min - effort) / effort
+                                 if effort else abs(replay.effort_min)}
+    return record
+
+
 def measure_walk(payload, name):
-    """Grid preparation and the native walk for one case in this process, then the re-scoring."""
+    """Grid preparation, the network (built from its sources, then loaded from the cache) when a walk uses it,
+    and the native walk per network mode for one case in this process; each walk replayed, then the
+    terrain-only walk and the baseline route re-scored."""
     from aco_router.settings import Settings as ExistingSettings
 
-    from . import engine, geodata, results
+    from . import engine, geodata, results, validation
     from .contract import EffortParams
     from .settings import Settings
     settings = ExistingSettings.from_dict(payload["settings"])
     layer_settings = ExistingSettings.from_dict(payload["layer_settings"]) if payload.get("layer_settings") else None
     effort = Settings.from_dict(payload["least_effort"])
     params = EffortParams.from_settings(effort)
+    modes = payload.get("networks") or ["off"]
     with PeakRSS() as rss:
         began = time.monotonic()
         print(f"[{name}] preparing the grid at {payload['resolution_m']:g} m", flush=True)
@@ -262,16 +290,38 @@ def measure_walk(payload, name):
             print(f"[{name}] no LiDAR: preparing the grid at {payload['no_lidar_resolution_m']:g} m", flush=True)
             grid, info = geodata.prepare_grid(settings, payload["no_lidar_resolution_m"], layer_settings)
         prepared = time.monotonic()
-        print(f"[{name}] walking on {grid.shape[0]} x {grid.shape[1]} cells", flush=True)
-        result = engine.walk(grid, params, *info["endpoints"], effort.search)
+        network = net = None
+        if "on" in modes:
+            print(f"[{name}] building the network", flush=True)
+            timed = []
+            for rebuild in (True, False):  # cold: from the sources; warm: from the cache
+                at = time.monotonic()
+                net, net_info = geodata.prepare_network(settings, grid, info, effort.network, layer_settings, rebuild=rebuild)
+                timed.append(time.monotonic() - at)
+            network = {"info": net_info, "cold_s": timed[0], "warm_s": timed[1]}
+        walks = {}
+        for mode in modes:
+            print(f"[{name}] walking on {grid.shape[0]} x {grid.shape[1]} cells, network {mode}", flush=True)
+            with PeakRSS() as walk_rss:
+                at = time.monotonic()
+                result = engine.walk(grid, params, *info["endpoints"], effort.search,
+                                     **({"network": net, "network_info": network["info"]} if mode == "on" else {}))
+                walk_s = time.monotonic() - at
+            walks[mode] = {"result": result, "wall_s": walk_s, "peak_rss_mb": walk_rss.peak_mb}
         wall_s = time.monotonic() - began
-    print(f"[{name}] re-scoring", flush=True)
+    print(f"[{name}] replaying and re-scoring", flush=True)
     scored = time.monotonic()
-    scores = rescore(grid, params, result.stats["cells"], payload.get("baseline_route"))
-    return {"result": results.to_json(result), "geojson": results.to_geojson(result), "grid": info, "rescore": scores,
-            "prepare_s": prepared - began, "rescore_s": time.monotonic() - scored, "wall_s": wall_s,
-            "peak_rss_mb": rss.peak_mb, "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
-            "error": None}
+    for mode, walk in walks.items():
+        result = walk.pop("result")
+        walked = result.stats["search_status"] == "optimal"
+        replay = (validation.replay_walk(grid, net if mode == "on" else None, result.stats["states"], params)
+                  if walked else None)
+        walk.update(result=results.to_json(result), geojson=results.to_geojson(result), summary=_walk_summary(result, replay))
+    cells = walks["off"]["result"]["stats"]["cells"] if "off" in walks else []
+    scores = rescore(grid, params, cells, payload.get("baseline_route"))
+    return {"walks": walks, "network": network, "grid": info, "rescore": scores, "prepare_s": prepared - began,
+            "rescore_s": time.monotonic() - scored, "wall_s": wall_s, "peak_rss_mb": rss.peak_mb,
+            "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, "error": None}
 
 
 MEASURE = {"existing": measure_case, "walk": measure_walk}
@@ -323,9 +373,11 @@ def baseline_result(directories, name):
     raise ValueError(f"No baseline result for {name} in {', '.join(map(str, directories)) or 'no --baseline directory'}")
 
 
-def walk_payload(base, case, baseline, effort, seconds=None, resolution_m=10., no_lidar_resolution_m=25.):
+def walk_payload(base, case, baseline, effort, seconds=None, resolution_m=10., no_lidar_resolution_m=25.,
+                 networks=("off",)):
     """What measure_walk needs for a case: the baseline run's area (endpoints, buffer, bounds, polygon)
-    in today's config, the least-effort settings (seconds sets time_limit_s) and the baseline route."""
+    in today's config, the least-effort settings (seconds sets time_limit_s), the network modes to walk
+    and the baseline route."""
     if case["journey"] != "walk":
         raise ValueError(f"The walk engine runs walk journeys only; {case['name']} is {case['journey']}")
     path, result = baseline
@@ -341,7 +393,8 @@ def walk_payload(base, case, baseline, effort, seconds=None, resolution_m=10., n
     route = (result.get("routes") or [{}])[0]
     layer_settings = replace_settings(settings, buffer_m=layer_buffer(result))
     return {"settings": settings.to_dict(), "layer_settings": layer_settings.to_dict(), "least_effort": effort, "resolution_m": float(resolution_m),
-            "no_lidar_resolution_m": float(no_lidar_resolution_m), "baseline_route": route.get("coordinates"),
+            "no_lidar_resolution_m": float(no_lidar_resolution_m), "networks": list(networks),
+            "baseline_route": route.get("coordinates"),
             "baseline": {"file": str(path), "status": result.get("status"), "cost": route.get("cost"),
                          "route_status": route.get("status"), "area": {"buffer_m": buffer_m, "bounds": saved.get("bounds"),
                                                                         "search_polygon": saved.get("search_polygon")}}}
@@ -367,34 +420,52 @@ def replace_settings(settings, **values):
 
 def _walk_record(case, payload, outcome, root):
     files = {}
-    if outcome.get("result") is not None:
+    walks = outcome.get("walks") or {}
+    if walks:
         files["walk"] = f"{case['name']}-walk.json"
-        _atomic_json(root / files["walk"], {k: v for k, v in outcome.items() if k != "geojson"} | {"payload": {
-            k: v for k, v in payload.items() if k != "baseline_route"}})
-        features = [f | {"properties": f["properties"] | {"engine": "least_effort"}} for f in outcome["geojson"]["features"]]
+        _atomic_json(root / files["walk"], {k: v for k, v in outcome.items() if k != "walks"} | {
+            "walks": {mode: {k: v for k, v in walk.items() if k != "geojson"} for mode, walk in walks.items()},
+            "payload": {k: v for k, v in payload.items() if k != "baseline_route"}})
+        features = [f | {"properties": f["properties"] | {"engine": "least_effort", "network": mode}}
+                    for mode, walk in walks.items() for f in walk["geojson"]["features"]]
         if payload.get("baseline_route"):
             features.append({"type": "Feature", "geometry": {"type": "LineString",
                              "coordinates": [list(p[:2]) for p in payload["baseline_route"]]},
                              "properties": {"engine": "existing", "cost": payload["baseline"]["cost"]}})
         files["geojson"] = f"{case['name']}-walk.geojson"
         _atomic_json(root / files["geojson"], {"type": "FeatureCollection", "features": features})
-    result = outcome.get("result") or {}
-    stats = result.get("stats") or {}
     scores = outcome.get("rescore") or {}
     pick = lambda record, *keys: {k: record[k] for k in keys} if record else None
-    return {"case": case, "engine": "walk", "settings": {k: payload[k] for k in ("settings", "layer_settings", "least_effort",
-                                                                                   "resolution_m", "no_lidar_resolution_m")},
-            "baseline": payload["baseline"], "status": result.get("status", "error"), "error": outcome["error"],
-            "wall_s": outcome["wall_s"], "peak_rss_mb": outcome["peak_rss_mb"], "ru_maxrss_mb": outcome["ru_maxrss_mb"],
-            "prepare_s": outcome.get("prepare_s"), "search_s": stats.get("runtime_s"), "rescore_s": outcome.get("rescore_s"),
-            "expanded": stats.get("expanded"), "peak_bytes": stats.get("peak_bytes"), "limit": stats.get("limit"),
-            "effort_min": result.get("effort_min") if result.get("legs") else None, "coverage": result.get("coverage"),
-            "grid": {k: v for k, v in (outcome.get("grid") or {}).items() if k != "endpoints"} or None,
+    network = outcome.get("network")
+    prepare_s = outcome.get("prepare_s")
+    records = {}
+    for mode, walk in walks.items():
+        result, stats = walk["result"], walk["result"]["stats"]
+        records[mode] = {
+            "status": result["status"], "effort_min": result["effort_min"] if result["legs"] else None,
+            "coverage": result["coverage"], "warnings": result["warnings"], "search_s": stats["runtime_s"],
+            "expanded": stats["expanded"], "peak_bytes": stats["peak_bytes"], "limit": stats["limit"],
+            "limit_phase": stats["limit_phase"], "wall_s": walk["wall_s"], "peak_rss_mb": walk["peak_rss_mb"],
+            # The walk on warm data: the grid's preparation from its cache, the network's from its cache, and the
+            # walk; None when the grid was built (not cached).
+            "latency_s": prepare_s + walk["wall_s"] + (network["warm_s"] if mode == "on" else 0.)
+            if outcome["grid"]["cache_hit"] else None,
+            **walk["summary"]}
+    if "off" in records:
+        records["off"] |= {
             "walk": pick(scores.get("walk"), "feasible", "effort_min", "length_m", "horizontal_m", "ascent_m", "descent_m"),
             "zigzag": {k: v for k, v in scores["zigzag"].items() if k != "simplified"}
             | {"simplified_effort_min": scores["zigzag"]["simplified"]["effort_min"]} if scores.get("zigzag") else None,
             "walk_line": pick(scores.get("walk_line"), "feasible", "effort_min", "horizontal_m", "infeasible_pieces",
-                              "barrier_samples"),
+                              "barrier_samples")}
+    return {"case": case, "engine": "walk", "settings": {k: payload[k] for k in ("settings", "layer_settings", "least_effort",
+                                                                                   "resolution_m", "no_lidar_resolution_m",
+                                                                                   "networks")},
+            "baseline": payload["baseline"], "status": "error" if outcome["error"] else "done", "error": outcome["error"],
+            "wall_s": outcome["wall_s"], "peak_rss_mb": outcome["peak_rss_mb"], "ru_maxrss_mb": outcome["ru_maxrss_mb"],
+            "prepare_s": prepare_s, "rescore_s": outcome.get("rescore_s"),
+            "grid": {k: v for k, v in (outcome.get("grid") or {}).items() if k != "endpoints"} or None,
+            "network": network, "walks": records,
             "baseline_line": pick(scores.get("baseline_line"), "feasible", "effort_min", "length_m", "horizontal_m",
                                   "ascent_m", "descent_m", "max_uphill_grade", "max_downhill_grade", "max_cross_slope",
                                   "infeasible_pieces", "infeasible_m", "barrier_samples", "unknown_samples"),
@@ -405,12 +476,16 @@ def _walk_record(case, payload, outcome, root):
 
 
 def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, seconds=None, output=None,
-              isolate=True, *, effort_config=None, baselines=(), resolution_m=10., no_lidar_resolution_m=25.):
+              isolate=True, *, effort_config=None, baselines=(), resolution_m=10., no_lidar_resolution_m=25.,
+              networks=("off",)):
     """Run the cases and write <output>/run.json, summary.json and per case: `existing`: <name>-result.json
     (and <name>-routes.geojson when a route validated); `walk`: <name>-walk.json and <name>-walk.geojson
-    (the walk and the baseline route). isolate=False (tests) runs in-process."""
+    (a walk per network mode in `networks` and the baseline route). isolate=False (tests) runs in-process."""
     if engine not in ENGINES:
         raise ValueError(f"Unknown engine {engine!r}; choose from {', '.join(ENGINES)}")
+    networks = list(dict.fromkeys(networks))
+    if not networks or set(networks) - set(NETWORK_MODES):
+        raise ValueError(f"Network modes must be among {', '.join(NETWORK_MODES)}, not {', '.join(networks) or 'none'}")
     from aco_router.planner import geojson
     from aco_router.settings import Settings
 
@@ -424,10 +499,10 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
             if case["journey"] != "walk":
                 raise ValueError(f"The walk engine runs walk journeys only; {case['name']} is {case['journey']}")
         plans = [(case, walk_payload(base, case, baseline_result(baselines, case["name"]), effort, seconds,
-                                     resolution_m, no_lidar_resolution_m)) for case in selected]
+                                     resolution_m, no_lidar_resolution_m, networks)) for case in selected]
     else:
         plans = [(case, existing_settings(base, case, seconds)) for case in selected]
-    kind = "walk" if engine == "walk" else "baseline"
+    kind = "baseline" if engine != "walk" else "network" if "on" in networks else "walk"
     root = Path(output or Path(OUTPUT_ROOT) / f"{kind}-{datetime.date.today():%Y%m%d}")
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "run.json", {
@@ -435,7 +510,8 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
         "seconds": seconds, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "git": _git(), "hardware": hardware(root), "rss_interval_s": RSS_INTERVAL_S}
         | ({"least_effort_config": str(effort_config or DEFAULT_CONFIG), "baselines": [str(b) for b in baselines],
-            "resolution_m": resolution_m, "no_lidar_resolution_m": no_lidar_resolution_m} if engine == "walk" else {}))
+            "resolution_m": resolution_m, "no_lidar_resolution_m": no_lidar_resolution_m, "networks": networks}
+           if engine == "walk" else {}))
     records = []
     if engine == "walk":
         for case, payload in plans:

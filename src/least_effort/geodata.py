@@ -133,10 +133,11 @@ def _network_lines(roads, trails, crs):
     return out, {"dra": dra, "osm": len(found) - dra}
 
 
-def prepare_network(settings, grid, grid_info, network_settings, layer_settings=None):
+def prepare_network(settings, grid, grid_info, network_settings, layer_settings=None, rebuild=False):
     """(Network, info) of the mapped roads and trails on a grid from prepare_grid (grid_info: its info).
 
-    Sources are read for layer_settings' area (default: settings'), as prepare_grid reads water. info:
+    Sources are read for layer_settings' area (default: settings'), as prepare_grid reads water. rebuild:
+    build from the sources even when the network is cached (the cached copy is replaced). info:
     `network.info` counts plus `sources` (`dra`, `osm`: status, reason, retrieved_at / osm_timestamp,
     features, used), `complete` (both sources loaded), `grade_smoothing_m`, `cache_key`, `cache_hit`.
     """
@@ -156,7 +157,7 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
                              [trails.get("status"), trails.get("reason"), trails.get("retrieved_at"),
                               trails.get("osm_timestamp"), osm.INDEX_VERSION], smoothing, NETWORK_VERSION])
     root = Path(settings.work_dir) / "least-effort" / "network" / key
-    hit = (root / "network.npz").exists() and (root / "info.json").exists()
+    hit = not rebuild and (root / "network.npz").exists() and (root / "info.json").exists()
     if hit:
         return Network.load(root / "network.npz"), json.loads((root / "info.json").read_text()) | {"cache_hit": True}
     lines, used = _network_lines(roads, trails, grid.crs)

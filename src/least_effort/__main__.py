@@ -69,11 +69,14 @@ def main(argv=None):
     bench.add_argument("--cases-file", default=benchmark.CASES)
     bench.add_argument("--cases", help="comma-separated case names (default: every ready case)")
     bench.add_argument("--seconds", type=float, help="time_limit_s per case (default: the config's)")
-    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/<baseline|walk>-<date>)")
+    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/<baseline|walk|network>-"
+                                        "<date>; network when a walk uses the network)")
     bench.add_argument("--baseline", help="walk: comma-separated directories of saved existing runs (<case>-result.json); "
                                           "the first holding a case gives its area and route")
     bench.add_argument("--resolution", type=float, default=10., help="walk: grid spacing (m)")
     bench.add_argument("--no-lidar-resolution", type=float, default=25., help="walk: spacing where the area has no LiDAR")
+    bench.add_argument("--network", default="off", help="walk: comma-separated network modes to walk: off (terrain "
+                                                        "only) and/or on (with mapped roads and trails)")
     walker = commands.add_parser("walk", help="least-effort walk on a prepared grid (.npz), optionally with a network")
     walker.add_argument("--grid", required=True, help="TerrainGrid.save .npz")
     walker.add_argument("--network", help="Network.save .npz built on that grid (default: none); an info.json beside "
@@ -91,13 +94,15 @@ def main(argv=None):
             root, records = benchmark.benchmark(args.engine, args.existing_config, args.cases_file, names,
                                                 args.seconds, args.output, effort_config=args.config,
                                                 baselines=baselines, resolution_m=args.resolution,
-                                                no_lidar_resolution_m=args.no_lidar_resolution)
+                                                no_lidar_resolution_m=args.no_lidar_resolution,
+                                                networks=[m.strip() for m in args.network.split(",")])
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         for record in records:
             print(json.dumps({"case": record["case"]["name"], "status": record["status"], "wall_s": record["wall_s"],
                               "peak_rss_mb": record["peak_rss_mb"]}
-                             | ({"effort_min": record["effort_min"], "expanded": record["expanded"]}
+                             | ({"walks": {mode: {k: walk[k] for k in ("status", "effort_min", "expanded")}
+                                           for mode, walk in record["walks"].items()}}
                                 if args.engine == "walk" else {})))
         print(root.resolve())
         return 0
