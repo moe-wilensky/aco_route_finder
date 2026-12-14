@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .settings import Settings
+from .settings import MAX_GRADE_PCT, Settings
 
 OPEN, BARRIER, UNKNOWN = 0, 1, 2
 # optimal: proven graph optimum; limit: stopped by time or memory; infeasible: every permitted option
@@ -75,6 +75,17 @@ class TerrainGrid:
     def centre(self, row, col):
         return self.origin_x + (col + .5) * self.cell_m, self.origin_y - (row + .5) * self.cell_m
 
+    def save(self, path):
+        """A prepared grid as .npz (the arrays plus cell_m, origin_x, origin_y and crs)."""
+        np.savez_compressed(path, elevation=self.elevation, mask=self.mask, cell_m=self.cell_m,
+                            origin_x=self.origin_x, origin_y=self.origin_y, crs=self.crs)
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as data:
+            return cls(data["elevation"], data["mask"], float(data["cell_m"]), float(data["origin_x"]),
+                       float(data["origin_y"]), str(data["crs"]))
+
 
 @dataclass
 class Network:
@@ -125,6 +136,11 @@ class EffortParams:
     cross_slope_factors: np.ndarray
 
     def __post_init__(self):
+        # Minetti's C(i) is fitted within +-45% and turns negative below about -64%: a negative step
+        # cost would void the search's optimality.
+        for name in ("max_uphill_grade", "max_downhill_grade"):
+            if not 0 < getattr(self, name) <= MAX_GRADE_PCT / 100:
+                raise ValueError(f"{name} must be in (0, {MAX_GRADE_PCT / 100:g}]")
         self.cross_slopes = _array(self.cross_slopes, np.float64, 1, "cross_slopes")
         self.cross_slope_factors = _array(self.cross_slope_factors, np.float64, 1, "cross_slope_factors")
         if len(self.cross_slopes) != len(self.cross_slope_factors) or not len(self.cross_slopes):

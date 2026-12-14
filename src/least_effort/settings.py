@@ -55,14 +55,19 @@ class Effort:
 @dataclass
 class Search:
     time_limit_s: float = 60.
-    # 0: no limit of the engine's own.
+    # 0: no limit of the engine's own (the search's own arrays: distances, directions, heap).
     memory_limit_mb: float = 0.
+    # Cells a search may settle; 0: no limit.
+    max_expansions: int = 0
 
     def validate(self):
         if not 0 < self.time_limit_s < math.inf:
             raise ValueError("time_limit_s must be positive")
         if not 0 <= self.memory_limit_mb < math.inf:
             raise ValueError("memory_limit_mb must not be negative")
+        if not (0 <= self.max_expansions <= 2**53 and self.max_expansions == int(self.max_expansions)):
+            raise ValueError("max_expansions must be a whole number from 0 to 2^53")
+        self.max_expansions = int(self.max_expansions)
 
 
 SECTIONS = {"effort": Effort, "search": Search}

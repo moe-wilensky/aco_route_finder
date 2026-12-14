@@ -1,10 +1,49 @@
-"""CLI: `python -m least_effort info|benchmark` (later: walk, route)."""
+"""CLI: `python -m least_effort info|benchmark|walk` (later: route)."""
 import argparse
 import json
 import sys
+from pathlib import Path
 
-from . import benchmark, engine
+from . import benchmark, engine, results
+from .contract import EffortParams, TerrainGrid
 from .settings import DEFAULT_CONFIG, Settings
+
+
+def _point(text):
+    try:
+        x, y = (float(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected X,Y in the grid's CRS, not {text!r}") from None
+    return x, y
+
+
+def walk(args, parser):
+    try:
+        settings = Settings.from_ini(args.config)
+        grid = TerrainGrid.load(args.grid)
+    except (OSError, KeyError, ValueError) as exc:
+        parser.error(f"cannot read --config/--grid: {exc}")
+    rows, cols = grid.shape
+    cells = []
+    for name, point in (("--from", args.start), ("--to", args.end)):
+        cell = grid.cell(*point)
+        if not (0 <= cell[0] < rows and 0 <= cell[1] < cols):
+            parser.error(f"{name} {point[0]},{point[1]} lies outside the grid")
+        cells.append(cell)
+    try:
+        result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search)
+    except (RuntimeError, ValueError) as exc:  # native engine missing, or inputs outside its contract
+        parser.error(str(exc))
+    if args.output:
+        out = Path(args.output)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "result.json").write_text(json.dumps(results.to_json(result) | {"settings": settings.to_dict()}, indent=2))
+        (out / "route.geojson").write_text(json.dumps(results.to_geojson(result)))
+        (out / "route.gpx").write_text(results.to_gpx(result))
+    stats = {k: v for k, v in result.stats.items() if k != "cells"}
+    print(json.dumps({"status": result.status, "effort_min": result.effort_min if result.legs else None,
+                      "length_m": result.legs[0].length_m if result.legs else None} | stats))
+    return 0
 
 
 def main(argv=None):
@@ -19,7 +58,14 @@ def main(argv=None):
     bench.add_argument("--cases", help="comma-separated case names (default: every ready case)")
     bench.add_argument("--seconds", type=float, help="time_limit_s per case (default: the config's)")
     bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/baseline-<date>)")
+    walker = commands.add_parser("walk", help="least-effort walk off any network on a prepared grid (.npz)")
+    walker.add_argument("--grid", required=True, help="TerrainGrid.save .npz")
+    walker.add_argument("--from", dest="start", type=_point, required=True, help="X,Y in the grid's CRS")
+    walker.add_argument("--to", dest="end", type=_point, required=True, help="X,Y in the grid's CRS")
+    walker.add_argument("--output", help="directory for result.json, route.geojson and route.gpx")
     args = parser.parse_args(argv)
+    if args.command == "walk":
+        return walk(args, parser)
     if args.command == "benchmark":
         names = [name.strip() for name in args.cases.split(",")] if args.cases else None
         try:

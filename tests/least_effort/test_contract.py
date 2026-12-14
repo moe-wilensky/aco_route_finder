@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from least_effort.contract import BARRIER, OPEN, EffortParams, Network, Result, TerrainGrid
+from least_effort.contract import BARRIER, OPEN, UNKNOWN, EffortParams, Network, Result, TerrainGrid
 from least_effort.settings import Settings
 
 
@@ -66,6 +66,9 @@ def test_effort_params_take_grades_as_fractions():
     assert curve.cross_slopes.dtype == curve.cross_slope_factors.dtype == np.float64
     with pytest.raises(ValueError, match="equally long"):
         EffortParams(80., .4, .4, 1.5, [0., .5], [1.])
+    for up, down in ((.46, .4), (.4, 1.), (0., .4)):  # Minetti's C turns negative below about -64%
+        with pytest.raises(ValueError, match="grade"):
+            EffortParams(80., up, down, 1.5, [0.], [1.])
     assert p.reference_pace_m_per_min == Settings().effort.reference_pace_m_per_min
 
 
@@ -73,3 +76,14 @@ def test_result_status_is_checked():
     with pytest.raises(ValueError, match="status"):
         Result(status="done", crs="EPSG:3005")
     assert OPEN == 0 and BARRIER == 1
+
+
+def test_terrain_grid_saves_and_loads(tmp_path):
+    z = np.array([[1., np.nan], [3., 4.]], np.float32)
+    g = TerrainGrid(z, [[0, BARRIER], [UNKNOWN, 0]], 2.5, 1000., 2000., "EPSG:3005")
+    g.save(tmp_path / "grid.npz")
+    back = TerrainGrid.load(tmp_path / "grid.npz")
+    np.testing.assert_array_equal(back.elevation, g.elevation)
+    np.testing.assert_array_equal(back.mask, g.mask)
+    assert (back.cell_m, back.origin_x, back.origin_y, back.crs) == (2.5, 1000., 2000., "EPSG:3005")
+    assert back.elevation.dtype == np.float32 and back.mask.dtype == np.uint8

@@ -1,8 +1,9 @@
 // Terrain grid view over caller-owned arrays (no copies, no Python).
 // Conventions match least_effort/contract.py: row-major, elevation float32 with NaN for missing
-// data, mask uint8 (0 open, 1 confirmed barrier, 2 unknown).
+// data, mask uint8 (0 open, 1 confirmed barrier, 2 unknown), cell size in metres.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,14 +11,30 @@ namespace least_effort {
 
 enum Mask : std::uint8_t { kOpen = 0, kBarrier = 1, kUnknown = 2 };
 
+// The 8 neighbour directions as (row, col) offsets; a direction is its index.
+inline constexpr int kDirections = 8;
+inline constexpr std::array<int, kDirections> kDr{-1, -1, -1, 0, 0, 1, 1, 1};
+inline constexpr std::array<int, kDirections> kDc{-1, 0, 1, -1, 1, -1, 0, 1};
+
 struct GridView {
     const float* elevation;
     const std::uint8_t* mask;
     std::size_t rows;
     std::size_t cols;
+    double cell_m = 1.0;
 
     std::size_t size() const { return rows * cols; }
+    bool inside(long row, long col) const {
+        return row >= 0 && col >= 0 && static_cast<std::size_t>(row) < rows && static_cast<std::size_t>(col) < cols;
+    }
+    std::size_t index(long row, long col) const { return static_cast<std::size_t>(row) * cols + col; }
+    // A cell a path may stand on: inside, not a confirmed barrier, with elevation. UNKNOWN is passable.
+    bool standable(long row, long col) const;
 };
+
+// Whether the step from (row, col) in direction dir is allowed by the grid alone (grade aside):
+// both cells standable and, on a diagonal, neither orthogonal corner cell a barrier.
+bool step_open(const GridView& grid, long row, long col, int dir);
 
 struct Checksum {
     std::size_t rows = 0;

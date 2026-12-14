@@ -29,6 +29,9 @@ def test_unknown_sections_and_keys_are_rejected():
     {"effort": {"off_network_factor": 0.5}},
     {"search": {"time_limit_s": 0}},
     {"search": {"memory_limit_mb": -1}},
+    {"search": {"max_expansions": -1}},
+    {"search": {"max_expansions": 2.5}},
+    {"search": {"max_expansions": 1e30}},
     {"effort": {"off_network_factor": "nan"}},
     {"search": {"time_limit_s": "inf"}},
 ])
