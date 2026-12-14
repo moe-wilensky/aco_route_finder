@@ -27,6 +27,7 @@ const char* status_name(Status status) {
     switch (status) {
         case Status::kOptimal: return "optimal";
         case Status::kExhausted: return "exhausted_infeasible";
+        case Status::kIncompleteCoverage: return "exhausted_incomplete_coverage";
         case Status::kLimit: return "limit";
     }
     return "?";
@@ -58,11 +59,26 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
     heap.reserve(kMinHeap);
     out.peak_bytes = base + heap.capacity() * sizeof(Entry);
 
+    // Grows the heap's buffer for one more entry; false when the memory limit forbids it.
+    const auto room = [&] {
+        if (heap.size() < heap.capacity()) return true;
+        // The old buffer is freed only after the new one is filled: both count.
+        const std::size_t grown = 2 * heap.capacity();
+        const std::size_t during = base + (heap.capacity() + grown) * sizeof(Entry);
+        if (!fits(during)) return false;
+        heap.reserve(grown);
+        out.peak_bytes = std::max(out.peak_bytes, during);
+        return true;
+    };
+
     const long goal_row = static_cast<long>(goal / grid.cols), goal_col = static_cast<long>(goal % grid.cols);
-    const bool reachable = grid.standable(goal_row, goal_col) &&
-                           (source == kNoCell || grid.standable(static_cast<long>(source / grid.cols),
-                                                                static_cast<long>(source % grid.cols)));
-    if (reachable) {
+    const long source_row = source == kNoCell ? -1 : static_cast<long>(source / grid.cols);
+    const long source_col = source == kNoCell ? -1 : static_cast<long>(source % grid.cols);
+    const bool source_open = source == kNoCell || grid.standable(source_row, source_col);
+    const bool source_void = source != kNoCell && grid.lacks_elevation(source_row, source_col);
+    // Whether the cells that can reach g border a step closed only by missing elevation (or g lacks it).
+    bool goal_gap = grid.lacks_elevation(goal_row, goal_col);
+    if (grid.standable(goal_row, goal_col) && (source_open || source_void)) {
         out.dist[goal] = 0.0;
         heap.push_back({0.0, goal});
     }
@@ -87,18 +103,14 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
             const long ur = row - kDr[dir], uc = col - kDc[dir];
             if (!grid.inside(ur, uc)) continue;
             const double step = step_effort(grid, params, ur, uc, dir);
-            if (!std::isfinite(step)) continue;
+            if (!std::isfinite(step)) {
+                goal_gap = goal_gap || step_needs_elevation(grid, ur, uc, dir);
+                continue;
+            }
             const std::size_t u = grid.index(ur, uc);
             const double cost = top.cost + step;
             if (cost < out.dist[u]) {
-                if (heap.size() == heap.capacity()) {
-                    // The old buffer is freed only after the new one is filled: both count.
-                    const std::size_t grown = 2 * heap.capacity();
-                    const std::size_t during = base + (heap.capacity() + grown) * sizeof(Entry);
-                    if (!fits(during)) return stop("memory");
-                    heap.reserve(grown);
-                    out.peak_bytes = std::max(out.peak_bytes, during);
-                }
+                if (!room()) return stop("memory");
                 out.dist[u] = cost;
                 out.next_dir[u] = static_cast<std::int8_t>(dir);
                 heap.push_back({cost, u});
@@ -106,8 +118,47 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
             }
         }
     }
-    // Heap empty: every cell that can reach g is settled.
-    out.status = source == kNoCell ? Status::kOptimal : Status::kExhausted;
+    out.runtime_s = elapsed();
+    if (source == kNoCell) {  // every cell that can reach g is settled
+        out.status = Status::kOptimal;
+        return out;
+    }
+    out.status = Status::kExhausted;
+    if (!goal_gap) return out;
+
+    // Could missing elevation join the source to g? Flood from the source over open steps and steps
+    // closed only by missing elevation (cells without it as wildcards; grade still closes steps between
+    // known cells) until it reaches g or a cell that can reach g (finite dist). Cells it marks are not
+    // g's region (open steps alone would have joined them), and cells without elevation never are.
+    bool gap = source == goal;  // a goal without elevation, the walk's only cell
+    if (!gap && (source_open || source_void)) {
+        heap.clear();  // reused as the flood's stack
+        heap.push_back({0.0, source});
+        out.next_dir[source] = kFromSource;
+    }
+    std::size_t flooded = 0;
+    while (!gap && !heap.empty()) {
+        const std::size_t cell = heap.back().cell;
+        heap.pop_back();
+        if (++flooded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
+        const long row = static_cast<long>(cell / grid.cols), col = static_cast<long>(cell % grid.cols);
+        for (int dir = 0; dir < kDirections && !gap; ++dir) {
+            const long wr = row + kDr[dir], wc = col + kDc[dir];
+            if (!grid.inside(wr, wc)) continue;
+            const std::size_t w = grid.index(wr, wc);
+            if (out.next_dir[w] == kFromSource) continue;
+            if (!std::isfinite(step_effort(grid, params, row, col, dir)) && !step_needs_elevation(grid, row, col, dir))
+                continue;
+            if (w == goal || std::isfinite(out.dist[w])) {
+                gap = true;
+            } else {
+                if (!room()) return stop("memory");
+                out.next_dir[w] = kFromSource;
+                heap.push_back({0.0, w});
+            }
+        }
+    }
+    if (gap) out.status = Status::kIncompleteCoverage;
     out.runtime_s = elapsed();
     return out;
 }

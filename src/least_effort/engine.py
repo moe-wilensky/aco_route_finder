@@ -5,9 +5,12 @@ from .contract import EffortParams, Leg, Result, TerrainGrid
 from .settings import Search
 
 INSTALL = ".venv/bin/pip install ./src/least_effort_cpp"
-# The native search's outcomes as contract statuses. exhausted_infeasible: no permitted path on the
-# grid as given (Phase 1 does not judge data coverage).
-STATUS = {"optimal": "optimal", "limit": "limit", "exhausted_infeasible": "infeasible"}
+# The native search's outcomes as contract statuses. exhausted_infeasible: no permitted path, and the
+# source's or the goal's side is closed by barriers, grade or the grid's edge alone;
+# exhausted_incomplete_coverage: no path on the grid as loaded, but both sides border cells without
+# elevation, which may hide one.
+STATUS = {"optimal": "optimal", "limit": "limit", "exhausted_infeasible": "infeasible",
+          "exhausted_incomplete_coverage": "incomplete_coverage"}
 
 
 def native():

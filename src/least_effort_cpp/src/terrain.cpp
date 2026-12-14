@@ -10,14 +10,35 @@ bool GridView::standable(long row, long col) const {
     return mask[i] != kBarrier && !std::isnan(elevation[i]);
 }
 
+bool GridView::lacks_elevation(long row, long col) const {
+    if (!inside(row, col)) return false;
+    const std::size_t i = index(row, col);
+    return mask[i] != kBarrier && std::isnan(elevation[i]);
+}
+
+namespace {
+
+// Corner cells are inside the grid whenever both ends are.
+bool corner_barrier(const GridView& grid, long row, long col, int dir) {
+    const long r = row + kDr[dir], c = col + kDc[dir];
+    return kDr[dir] != 0 && kDc[dir] != 0 &&
+           (grid.mask[grid.index(row, c)] == kBarrier || grid.mask[grid.index(r, col)] == kBarrier);
+}
+
+}  // namespace
+
 bool step_open(const GridView& grid, long row, long col, int dir) {
     const long r = row + kDr[dir], c = col + kDc[dir];
     if (!grid.standable(row, col) || !grid.standable(r, c)) return false;
-    if (kDr[dir] != 0 && kDc[dir] != 0) {
-        // Corner cells are inside the grid whenever both ends are.
-        if (grid.mask[grid.index(row, c)] == kBarrier || grid.mask[grid.index(r, col)] == kBarrier) return false;
-    }
-    return true;
+    return !corner_barrier(grid, row, col, dir);
+}
+
+bool step_needs_elevation(const GridView& grid, long row, long col, int dir) {
+    const long r = row + kDr[dir], c = col + kDc[dir];
+    const auto usable = [&](long rr, long cc) { return grid.standable(rr, cc) || grid.lacks_elevation(rr, cc); };
+    if (!usable(row, col) || !usable(r, c)) return false;
+    if (grid.standable(row, col) && grid.standable(r, c)) return false;
+    return !corner_barrier(grid, row, col, dir);
 }
 
 Checksum checksum(const GridView& grid) {

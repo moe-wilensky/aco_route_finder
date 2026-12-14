@@ -30,11 +30,17 @@ struct GridView {
     std::size_t index(long row, long col) const { return static_cast<std::size_t>(row) * cols + col; }
     // A cell a path may stand on: inside, not a confirmed barrier, with elevation. UNKNOWN is passable.
     bool standable(long row, long col) const;
+    // A cell a path could stand on if it had elevation: inside, not a barrier, elevation missing.
+    bool lacks_elevation(long row, long col) const;
 };
 
 // Whether the step from (row, col) in direction dir is allowed by the grid alone (grade aside):
 // both cells standable and, on a diagonal, neither orthogonal corner cell a barrier.
 bool step_open(const GridView& grid, long row, long col, int dir);
+
+// Whether that step is closed only by missing elevation: neither end a barrier, no barrier corner on a
+// diagonal, and at least one end inside the grid without elevation. Data that were not loaded, not terrain.
+bool step_needs_elevation(const GridView& grid, long row, long col, int dir);
 
 struct Checksum {
     std::size_t rows = 0;

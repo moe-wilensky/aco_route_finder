@@ -16,7 +16,8 @@ from .settings import MAX_GRADE_PCT, Settings
 
 OPEN, BARRIER, UNKNOWN = 0, 1, 2
 # optimal: proven graph optimum; limit: stopped by time or memory; infeasible: every permitted option
-# exhausted with adequate coverage; incomplete_coverage: the answer depends on data not loaded.
+# exhausted with adequate coverage; incomplete_coverage: the answer depends on data not loaded (Phase 1:
+# no walk exists on the grid as loaded, but cells without elevation might hold one).
 STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
 
 

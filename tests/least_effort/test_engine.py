@@ -78,7 +78,11 @@ def test_native_walk_matches_j0_and_replays_to_its_cost(name):
     if case.feasible is not None:
         assert math.isfinite(j0_cost) == case.feasible
     if not math.isfinite(j0_cost):
-        assert result.status == "infeasible" and result.stats["search_status"] == "exhausted_infeasible"
+        gap = reference.coverage_gap(case.grid, params, case.source, case.goal)
+        if case.coverage_gap is not None:
+            assert gap == case.coverage_gap
+        status = "incomplete_coverage" if gap else "infeasible"
+        assert result.status == status and result.stats["search_status"] == f"exhausted_{status}"
         assert not result.legs and not result.stats["cells"]
         return
     assert result.status == "optimal" and result.stats["limit"] is None

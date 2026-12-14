@@ -1,7 +1,7 @@
 """Synthetic walking grids (10 m cells) for the native search and the J0 reference.
 
-Each fixture is a `Case`: the grid, source and goal cells, and whether a path exists under the
-default effort settings (45% grade limits).
+Each fixture is a `Case`: the grid, source and goal cells, whether a path exists under the
+default effort settings (45% grade limits) and, for some without one, whether missing elevation may hide it.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +19,7 @@ class Case:
     source: tuple
     goal: tuple
     feasible: bool
+    coverage_gap: bool | None = None
 
 
 def grid(z, mask=None):
@@ -83,6 +84,55 @@ def diagonal_wall():
     return Case(grid(np.zeros((15, 15)), mask), (12, 2), (2, 12), False)
 
 
+def elevation_gap():
+    """A band without elevation (column 10) across the grid: no path as loaded, but the data may hide one."""
+    z = np.zeros((21, 21))
+    z[:, 10] = np.nan
+    return Case(grid(z), (10, 2), (10, 18), False, True)
+
+
+def gap_behind_wall():
+    """The goal's side borders the gap, but a barrier wall (column 5) closes the source's side."""
+    case = elevation_gap()
+    case.grid.mask[:, 5] = BARRIER
+    return Case(case.grid, case.source, case.goal, False, False)
+
+
+def wall_behind_gap():
+    """gap_behind_wall reversed: the goal's side is closed by the wall alone."""
+    case = gap_behind_wall()
+    return Case(case.grid, case.goal, case.source, False, False)
+
+
+def gap_past_a_corner():
+    """A cell without elevation on the goal's side, reached from the source's side only by the diagonal
+    (1, 0) -> (0, 1) past the barrier corners (0, 0) and (1, 1): the source's side is closed by barriers."""
+    case = diagonal_wall()
+    case.grid.elevation[0, 1] = np.nan
+    return Case(case.grid, case.source, case.goal, False, False)
+
+
+def source_without_elevation():
+    z = np.zeros((21, 21))
+    z[10, 2] = np.nan
+    return Case(grid(z), (10, 2), (10, 18), False, True)
+
+
+def goal_without_elevation():
+    case = source_without_elevation()
+    return Case(case.grid, case.goal, case.source, False, True)
+
+
+def river_between_voids():
+    """A river (barrier column 10) with a cell without elevation on each side: the voids do not join
+    the sides, so the river alone rules a walk out."""
+    z = np.zeros((21, 21))
+    z[0, 0] = z[0, 20] = np.nan
+    mask = np.zeros(z.shape, np.uint8)
+    mask[:, 10] = BARRIER
+    return Case(grid(z, mask), (10, 2), (10, 18), False, False)
+
+
 RIDGE_ROWS = 21  # rows 0..20 carry the ridge; rows 21.. are flat
 
 
@@ -110,7 +160,9 @@ def rough(seed):
 
 
 FIXTURES = {f.__name__: f for f in (flat, slope_up, slope_down, saddle, narrow_pass, cliff, cliff_up, river,
-                                    diagonal_wall, steep_shortcut)}
+                                    diagonal_wall, steep_shortcut, elevation_gap, gap_behind_wall, wall_behind_gap,
+                                    gap_past_a_corner, source_without_elevation,
+                                    goal_without_elevation, river_between_voids)}
 FIXTURES |= {f"rough_{seed}": (lambda seed=seed: rough(seed)) for seed in range(6)}
 
 

@@ -108,6 +108,57 @@ void test_search() {
     r = reverse_dijkstra(diagonal.view(), p, diagonal.at(4, 0), diagonal.at(0, 4), {});
     check(r.status == Status::kExhausted, "diagonal barrier line holds");
 
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Grid gap(5, 5);  // a column without elevation: no path as loaded, but the data may hide one
+    for (std::size_t row = 0; row < 5; ++row) gap.z[gap.at(row, 2)] = nan;
+    r = reverse_dijkstra(gap.view(), p, gap.at(2, 0), gap.at(2, 4), {});
+    check(r.status == Status::kIncompleteCoverage && std::isinf(r.cost), "missing elevation is incomplete coverage");
+    check(std::strcmp(status_name(r.status), "exhausted_incomplete_coverage") == 0, "incomplete coverage name");
+    Grid walled = gap;  // a barrier column closes the source's side
+    for (std::size_t row = 0; row < 5; ++row) walled.mask[walled.at(row, 1)] = kBarrier;
+    r = reverse_dijkstra(walled.view(), p, walled.at(2, 0), walled.at(2, 4), {});
+    check(r.status == Status::kExhausted, "a barrier on the source's side proves it infeasible");
+    r = reverse_dijkstra(walled.view(), p, walled.at(2, 4), walled.at(2, 0), {});
+    check(r.status == Status::kExhausted, "a barrier on the goal's side proves it infeasible");
+    Grid hole(5, 5);
+    hole.z[hole.at(2, 0)] = nan;
+    r = reverse_dijkstra(hole.view(), p, hole.at(2, 0), hole.at(2, 4), {});
+    check(r.status == Status::kIncompleteCoverage, "a source without elevation is incomplete coverage");
+    r = reverse_dijkstra(hole.view(), p, hole.at(2, 4), hole.at(2, 0), {});
+    check(r.status == Status::kIncompleteCoverage, "a goal without elevation is incomplete coverage");
+    r = reverse_dijkstra(hole.view(), p, hole.at(2, 0), hole.at(2, 0), {});
+    check(r.status == Status::kIncompleteCoverage, "a walk on one cell without elevation");
+    hole.mask[hole.at(2, 0)] = kBarrier;
+    r = reverse_dijkstra(hole.view(), p, hole.at(2, 0), hole.at(2, 4), {});
+    check(r.status == Status::kExhausted, "a barrier source is infeasible");
+    Grid river(5, 5);  // a barrier column with a void on each side: the voids do not join the sides
+    for (std::size_t row = 0; row < 5; ++row) river.mask[river.at(row, 2)] = kBarrier;
+    river.z[river.at(0, 0)] = river.z[river.at(0, 4)] = nan;
+    r = reverse_dijkstra(river.view(), p, river.at(2, 0), river.at(2, 4), {});
+    check(r.status == Status::kExhausted, "voids on both sides of a river hide no path");
+
+    // The source-side flood stops at the memory limit: g's side (column 99) borders a void at (0, 99),
+    // the barrier column 98 shuts the source's 98 columns off, and only the flood's stack outgrows the
+    // first heap buffer (1024 entries of 16 bytes).
+    Grid big(100, 100);
+    for (std::size_t row = 0; row < 100; ++row) big.mask[big.at(row, 98)] = kBarrier;
+    big.z[big.at(0, 99)] = nan;
+    r = reverse_dijkstra(big.view(), p, big.at(50, 0), big.at(50, 99), {});
+    const std::size_t first = big.z.size() * 9 + 1024 * 16;
+    check(r.status == Status::kExhausted && r.peak_bytes > first, "the flood proves it and grows the stack");
+    Limits snug;
+    snug.memory_limit_bytes = first;
+    r = reverse_dijkstra(big.view(), p, big.at(50, 0), big.at(50, 99), snug);
+    check(r.status == Status::kLimit && std::strcmp(r.limit, "memory") == 0, "the flood stops at the memory limit");
+
+    Grid corner(3, 3);  // (0, 1) lacks elevation; (0, 0) and (1, 1) are barriers
+    corner.z[corner.at(0, 1)] = nan;
+    corner.mask[corner.at(0, 0)] = corner.mask[corner.at(1, 1)] = kBarrier;
+    check(!step_needs_elevation(corner.view(), 1, 0, 2), "a barrier corner closes the step, not the missing data");
+    check(step_needs_elevation(corner.view(), 0, 2, 3), "an orthogonal step onto missing elevation");
+    check(!step_needs_elevation(corner.view(), 1, 2, 3), "a barrier end closes the step");
+    check(!step_needs_elevation(corner.view(), 2, 0, 4), "an open step needs nothing");
+
     Limits one;
     one.max_expansions = 1;
     r = reverse_dijkstra(flat.view(), p, flat.at(2, 0), flat.at(2, 4), one);
