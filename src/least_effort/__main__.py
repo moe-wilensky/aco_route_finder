@@ -41,7 +41,7 @@ def walk(args, parser):
         cells.append(cell)
     try:
         result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search, network=network,
-                             network_info=network_info)
+                             network_info=network_info, fixed_area=args.fixed_area)
     except (RuntimeError, ValueError) as exc:  # native engine missing, or inputs outside its contract
         parser.error(str(exc))
     if args.output:
@@ -84,6 +84,8 @@ def main(argv=None):
     walker.add_argument("--from", dest="start", type=_point, required=True, help="X,Y in the grid's CRS")
     walker.add_argument("--to", dest="end", type=_point, required=True, help="X,Y in the grid's CRS")
     walker.add_argument("--output", help="directory for result.json, route.geojson and route.gpx")
+    walker.add_argument("--fixed-area", action="store_true", help="the grid is the area the walk may use: a walk "
+                                                                  "leaving it is not considered (grid_edge not judged)")
     args = parser.parse_args(argv)
     if args.command == "walk":
         return walk(args, parser)

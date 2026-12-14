@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace least_effort {
 
@@ -35,14 +36,15 @@ const char* status_name(Status status) {
 }
 
 SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, std::size_t source,
-                              std::size_t goal, const Limits& limits, const Graph* graph) {
+                              std::size_t goal, const Limits& limits, const Graph* graph, bool judge_edge) {
     params.check();
     if (!(grid.cell_m > 0 && std::isfinite(grid.cell_m))) throw std::invalid_argument("cell size must be positive");
     if (goal >= grid.size() || (source != kNoCell && source >= grid.size()))
         throw std::invalid_argument("source or goal lies outside the grid");
     static const Graph kEmpty;
     const Graph& net = graph ? *graph : kEmpty;
-    const auto start = std::chrono::steady_clock::now();
+    if (!net.built_on(grid)) throw std::invalid_argument("the network graph was built on another grid");
+    const auto start = limits.started.value_or(std::chrono::steady_clock::now());
     const auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 
     SearchResult out;
@@ -107,6 +109,20 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
     const auto node_reach = [&](std::size_t v) {
         return std::hypot(net.x(v) - grid.centre_x(source_col), net.y(v) - grid.centre_y(source_row)) * bound;
     };
+    // Edge states: cells in the outer rows and columns, vertices on the grid's boundary (where a line leaves it).
+    const double west = grid.origin_x, east = grid.origin_x + static_cast<double>(grid.cols) * grid.cell_m;
+    const double north = grid.origin_y, south = grid.origin_y - static_cast<double>(grid.rows) * grid.cell_m;
+    const auto on_boundary = [&](std::size_t v) {
+        return net.x(v) <= west + kBoundaryM || net.x(v) >= east - kBoundaryM || net.y(v) >= north - kBoundaryM ||
+               net.y(v) <= south + kBoundaryM;
+    };
+    const auto edge_cell = [&](long r, long c) {
+        return r == 0 || c == 0 || r + 1 == static_cast<long>(grid.rows) || c + 1 == static_cast<long>(grid.cols);
+    };
+    const auto edge_state = [&](std::size_t s) {
+        return s < n ? edge_cell(static_cast<long>(s / grid.cols), static_cast<long>(s % grid.cols)) : on_boundary(s - n);
+    };
+    bool goal_edge = false;  // the states that can reach g include an edge state
     const auto border = [&](double least) {  // a movement closed only by missing elevation, at dist + L(s, w)
         goal_gap = true;
         gap_least = std::min(gap_least, least);
@@ -135,12 +151,16 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         if (limits.max_expansions && out.expanded >= limits.max_expansions) return stop("expansions");
         if (out.expanded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
         ++out.expanded;
-        if (source != kNoCell && top.cell < n) {
-            const long r = static_cast<long>(top.cell / grid.cols), c = static_cast<long>(top.cell % grid.cols);
-            if (r == 0 || c == 0 || r + 1 == static_cast<long>(grid.rows) || c + 1 == static_cast<long>(grid.cols))
+        if (judge_edge && source != kNoCell && edge_state(top.cell)) {
+            goal_edge = true;
+            if (top.cell < n) {
+                const long r = static_cast<long>(top.cell / grid.cols), c = static_cast<long>(top.cell % grid.cols);
                 edge_least = std::min(edge_least, top.cost + (grid.cell_m * std::hypot(static_cast<double>(r - source_row),
                                                                                          static_cast<double>(c - source_col)) -
                                                               grid.cell_m) * bound);
+            } else {  // a line leaves the grid here: no cell lies between it and the outside
+                edge_least = std::min(edge_least, top.cost + node_reach(top.cell - n));
+            }
         }
         if (top.cell == source) {
             out.status = Status::kOptimal;
@@ -195,15 +215,17 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         return out;
     }
     out.status = Status::kExhausted;
-    if (!goal_gap) return out;
+    if (!goal_gap && !goal_edge) return out;
     phase = "coverage";
 
     // Could missing elevation join the source to g? Flood from the source over open movements and those
     // closed only by missing elevation (cells and nodes without it as wildcards; grade still closes
     // movements between known heights) until it reaches g or a state that can reach g (finite dist).
     // States it marks are not g's region (open movements alone would have joined them), and states
-    // without elevation never are.
+    // without elevation never are. Without a gap at g's region it cannot reach it, and runs only to find
+    // an edge state (g's region holding one): it stops at the first.
     bool gap = source == goal;  // a goal without elevation, the walk's only cell
+    bool edge_reached = false;
     const auto marked = [&](std::size_t s) {
         return s < n ? out.next_dir[s] == kFromSource : out.next_state[s - n] == kFromSourceState;
     };
@@ -219,6 +241,7 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         } else {
             out.next_state[s - n] = kFromSourceState;
         }
+        edge_reached = edge_reached || edge_state(s);
         heap.push_back({0.0, s});
         return true;
     };
@@ -226,20 +249,22 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
         heap.clear();  // reused as the flood's stack
         heap.push_back({0.0, source});
         out.next_dir[source] = kFromSource;
+        edge_reached = edge_state(source);
     }
+    const auto settled = [&] { return gap || (edge_reached && !goal_gap); };
     std::size_t flooded = 0;
-    while (!gap && !heap.empty()) {
+    while (!settled() && !heap.empty()) {
         const std::size_t state = heap.back().cell;
         heap.pop_back();
         if (++flooded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
         if (state >= n) {
             const std::size_t v = state - n;
-            for (auto k = net.offsets[v]; k < net.offsets[v + 1] && !gap; ++k) {
+            for (auto k = net.offsets[v]; k < net.offsets[v + 1] && !settled(); ++k) {
                 const auto u = static_cast<std::size_t>(net.target[k]);
                 if ((std::isfinite(net.out_cost[k]) || std::isnan(net.z(v)) || std::isnan(net.z(u))) && !reach(n + u))
                     return stop("memory");
             }
-            for (auto i = net.node_conn[v]; i < net.node_conn[v + 1] && !gap; ++i) {
+            for (auto i = net.node_conn[v]; i < net.node_conn[v + 1] && !settled(); ++i) {
                 const auto k = static_cast<std::size_t>(net.conn_of[i]);
                 if ((std::isfinite(net.to_cell[k]) || connector_void(k)) && !reach(static_cast<std::size_t>(net.conn_cell[k])))
                     return stop("memory");
@@ -247,22 +272,54 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
             continue;
         }
         const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
-        for (int dir = 0; dir < kDirections && !gap; ++dir) {
+        for (int dir = 0; dir < kDirections && !settled(); ++dir) {
             const long wr = row + kDr[dir], wc = col + kDc[dir];
             if (!grid.inside(wr, wc)) continue;
             if (!std::isfinite(step_effort(grid, params, row, col, dir)) && !step_needs_elevation(grid, row, col, dir))
                 continue;
             if (!reach(grid.index(wr, wc))) return stop("memory");
         }
-        if (!gap && net.has_connectors(state)) {
+        if (!settled() && net.has_connectors(state)) {
             const auto [first, last] = net.cell_connectors(state);
-            for (std::size_t k = first; k < last && !gap; ++k)
+            for (std::size_t k = first; k < last && !settled(); ++k)
                 if ((std::isfinite(net.to_node[k]) || connector_void(k)) && !reach(n + static_cast<std::size_t>(net.conn_node[k])))
                     return stop("memory");
         }
     }
-    if (gap) out.status = Status::kIncompleteCoverage;
+    if (gap) {
+        out.status = Status::kIncompleteCoverage;
+    } else {
+        out.edge_join = goal_edge && edge_reached;
+    }
     out.runtime_s = elapsed();
+    return out;
+}
+
+SearchResult walk(const GridView& grid, const EffortParams& params, std::size_t source, std::size_t goal,
+                  Limits limits, const NetworkView& network, Graph& graph, bool judge_edge) {
+    params.check();
+    if (!limits.started) limits.started = std::chrono::steady_clock::now();
+    const auto elapsed = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - *limits.started).count();
+    };
+    const std::size_t build_bytes = Graph::estimate_bytes(grid, network);
+    const auto stop = [&](const char* why) {
+        SearchResult out;
+        out.status = Status::kLimit;
+        out.limit = why;
+        out.limit_phase = "graph";
+        out.peak_bytes = why == std::string_view("memory") ? 0 : build_bytes;
+        out.runtime_s = elapsed();
+        return out;
+    };
+    graph = Graph();
+    if (build_bytes) {  // no network: the search alone, as Phase 1
+        if (limits.memory_limit_bytes && build_bytes > limits.memory_limit_bytes) return stop("memory");
+        graph = Graph(grid, network, params);
+        if (elapsed() > limits.time_limit_s) return stop("time");
+    }
+    SearchResult out = reverse_dijkstra(grid, params, source, goal, limits, &graph, judge_edge);
+    out.peak_bytes = std::max(out.peak_bytes, build_bytes);
     return out;
 }
 

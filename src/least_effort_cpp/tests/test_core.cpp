@@ -104,6 +104,26 @@ void test_search() {
     for (std::size_t row = 0; row < 5; ++row) wall.mask[wall.at(row, 2)] = kBarrier;
     r = reverse_dijkstra(wall.view(), p, wall.at(2, 0), wall.at(2, 4), {});
     check(r.status == Status::kExhausted && std::isinf(r.cost), "a wall makes it infeasible");
+    check(r.edge_join, "both sides of a wall across the grid reach its edge");
+    Grid moat(7, 7);  // the goal (3, 3) ringed by barriers away from the edge: no walk outside can join it
+    for (std::size_t k = 2; k <= 4; ++k)
+        moat.mask[moat.at(2, k)] = moat.mask[moat.at(4, k)] = moat.mask[moat.at(k, 2)] = moat.mask[moat.at(k, 4)] = kBarrier;
+    r = reverse_dijkstra(moat.view(), p, moat.at(0, 0), moat.at(3, 3), {});
+    check(r.status == Status::kExhausted && !r.edge_join, "a goal ringed away from the edge");
+    r = reverse_dijkstra(moat.view(), p, moat.at(3, 3), moat.at(0, 0), {});
+    check(r.status == Status::kExhausted && !r.edge_join, "a source ringed away from the edge");
+    // The edge flood is work of its own: from the centre of a 600 x 600 grid it outgrows the first heap buffer
+    // before it meets the edge, so a limit just above the arrays stops it; a fixed area never runs it.
+    Grid split(600, 600);
+    for (std::size_t row = 0; row < 600; ++row) split.mask[split.at(row, 598)] = kBarrier;
+    Limits arrays_only;
+    arrays_only.memory_limit_bytes = split.z.size() * 9 + 1024 * 16;
+    r = reverse_dijkstra(split.view(), p, split.at(300, 300), split.at(300, 599), arrays_only);
+    check(r.status == Status::kLimit && std::strcmp(r.limit_phase, "coverage") == 0, "the edge flood has a cost");
+    r = reverse_dijkstra(split.view(), p, split.at(300, 300), split.at(300, 599), arrays_only, nullptr, false);
+    check(r.status == Status::kExhausted && !r.edge_join && !r.grid_edge, "a fixed area runs no edge flood");
+    r = reverse_dijkstra(split.view(), p, split.at(300, 300), split.at(300, 599), {});
+    check(r.status == Status::kExhausted && r.edge_join, "the flood from the centre meets the edge");
 
     Grid diagonal(5, 5);  // barriers on the diagonal: only corner-cutting would get through
     for (std::size_t k = 0; k < 5; ++k) diagonal.mask[diagonal.at(k, k)] = kBarrier;
@@ -292,6 +312,41 @@ void test_network() {
     // Without the road's edges over the water, the flood still finds no way: infeasible.
     r = reverse_dijkstra(wet.view(), p, wet.at(1, 0), wet.at(1, 8), {});
     check(r.status == Status::kExhausted, "the barrier column alone");
+
+    // A graph serves only the grid it was built on.
+    Grid other(3, 10);
+    bool mismatch = false;
+    try {
+        reverse_dijkstra(other.view(), p, other.at(1, 0), other.at(1, 8), {}, &graph);
+    } catch (const std::invalid_argument&) {
+        mismatch = true;
+    }
+    check(mismatch, "a graph built on another grid is refused");
+    GridView shifted = grid;
+    shifted.origin_x = 5.0;
+    check(!graph.built_on(shifted) && graph.built_on(grid) && Graph().built_on(shifted), "graph grid geometry");
+
+    // walk builds the graph within the limits: refused before building past the memory limit, stopped after
+    // it past the time limit; otherwise the same search.
+    Graph built;
+    r = walk(grid, p, flat.at(1, 0), flat.at(1, 8), {}, road.view(), built);
+    const std::size_t estimate = Graph::estimate_bytes(grid, road.view());
+    check(r.status == Status::kOptimal && built.vertices() == 10 && built.bytes() <= estimate, "walk builds the graph");
+    check(r.peak_bytes >= estimate && r.peak_bytes >= built.bytes() + flat.z.size() * 9, "walk's peak counts the build");
+    Limits snug;
+    snug.memory_limit_bytes = estimate - 1;
+    Graph none;
+    r = walk(grid, p, flat.at(1, 0), flat.at(1, 8), snug, road.view(), none);
+    check(r.status == Status::kLimit && std::strcmp(r.limit, "memory") == 0 && std::strcmp(r.limit_phase, "graph") == 0 &&
+              none.vertices() == 0, "a graph past the memory limit is not built");
+    Limits late;
+    late.time_limit_s = -1;
+    r = walk(grid, p, flat.at(1, 0), flat.at(1, 8), late, road.view(), none);
+    check(r.status == Status::kLimit && std::strcmp(r.limit, "time") == 0 && std::strcmp(r.limit_phase, "graph") == 0 &&
+              r.expanded == 0, "a graph built past the time limit stops the walk");
+    r = walk(grid, p, flat.at(1, 0), flat.at(1, 8), late, NetworkView{}, none);
+    check(r.status == Status::kLimit && std::strcmp(r.limit_phase, "search") == 0, "no network: no graph phase");
+    check(Graph::estimate_bytes(grid, NetworkView{}) == 0, "an empty network costs nothing");
 }
 
 void test_coverage() {
@@ -310,10 +365,34 @@ void test_coverage() {
     Grid narrow(41, 28);  // the goal 2 cells from the east edge
     r = reverse_dijkstra(narrow.view(), p, narrow.at(20, 15), narrow.at(20, 25), {});
     check(r.status == Status::kOptimal && r.grid_edge && !r.elevation_gap, "a walk near the grid's edge");
+    r = reverse_dijkstra(narrow.view(), p, narrow.at(20, 15), narrow.at(20, 25), {}, nullptr, false);
+    check(r.status == Status::kOptimal && !r.grid_edge, "a fixed area does not judge the edge");
     Grid voided(41, 41);  // cells without elevation two rows beside the walk
     for (std::size_t col = 10; col <= 30; ++col) voided.z[voided.at(18, col)] = std::numeric_limits<float>::quiet_NaN();
     r = reverse_dijkstra(voided.view(), p, voided.at(20, 15), voided.at(20, 25), {});
     check(r.status == Status::kOptimal && r.elevation_gap && !r.grid_edge, "missing elevation beside the walk");
+    // A road leaving the grid through a barrier column on its east edge (column 27 of 28): its boundary vertex
+    // (x = 280) is settled near the goal, which no edge cell is.
+    Grid shore(41, 28);
+    for (std::size_t row = 0; row < 41; ++row) shore.mask[shore.at(row, 27)] = kBarrier;
+    r = reverse_dijkstra(shore.view(), p, shore.at(20, 15), shore.at(20, 25), {});
+    check(r.status == Status::kOptimal && !r.grid_edge, "a barrier edge column is no way out");
+    std::vector<double> nodes{255, -203, 260, -203, 270, -203, 280, -203}, z(4, 0.0);
+    std::vector<std::int32_t> edges{0, 1, 1, 2, 2, 3}, conns{1, 20, 26};
+    std::vector<std::int8_t> surface(3, 0);
+    std::vector<std::uint8_t> flags(3, 0);
+    EffortParams with_roads = p;
+    with_roads.surface_factors = {1.0, 1.05, 1.2, 1.25};
+    const NetworkView exit{nodes.data(), z.data(), 4, edges.data(), surface.data(), flags.data(), 3, conns.data(), 1};
+    GridView shore_view = shore.view();
+    const Graph leaving(shore_view, exit, with_roads);
+    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 15), shore.at(20, 25), {}, &leaving);
+    check(r.status == Status::kOptimal && r.grid_edge, "a road leaving the grid near the walk");
+    nodes[6] = 279.0;  // stops a metre short of the boundary
+    const Graph inside(shore_view, exit, with_roads);
+    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 15), shore.at(20, 25), {}, &inside);
+    check(r.status == Status::kOptimal && !r.grid_edge, "a road ending inside the grid");
+
     Limits few;
     few.max_expansions = 3;
     r = reverse_dijkstra(field.view(), p, field.at(20, 15), field.at(20, 25), few);

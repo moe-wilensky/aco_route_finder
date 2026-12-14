@@ -18,7 +18,9 @@ std::size_t vector_bytes(const std::vector<T>& v) {
 }  // namespace
 
 Graph::Graph(const GridView& grid, const NetworkView& network, const EffortParams& params)
-    : nodes(network.nodes), node_z(network.node_z), node_count(network.node_count) {
+    : nodes(network.nodes), node_z(network.node_z), node_count(network.node_count), has_grid(true),
+      grid_rows(grid.rows), grid_cols(grid.cols), grid_cell_m(grid.cell_m), grid_origin_x(grid.origin_x),
+      grid_origin_y(grid.origin_y) {
     const std::size_t V = network.node_count, E = network.edge_count, C = network.connector_count;
     if (E && params.surface_factors.size() != static_cast<std::size_t>(kSurfaceClasses))
         throw std::invalid_argument("network edges need one surface factor per class");
@@ -108,6 +110,23 @@ std::pair<std::size_t, std::size_t> Graph::cell_connectors(std::size_t cell) con
     const auto cell_index = static_cast<std::int64_t>(cell);
     const auto [first, last] = std::equal_range(conn_cell.begin(), conn_cell.end(), cell_index);
     return {static_cast<std::size_t>(first - conn_cell.begin()), static_cast<std::size_t>(last - conn_cell.begin())};
+}
+
+std::size_t Graph::estimate_bytes(const GridView& grid, const NetworkView& network) {
+    const std::size_t V = network.node_count, E = network.edge_count, C = network.connector_count;
+    const std::size_t per_node = V ? 2 * sizeof(std::int64_t) : 0;  // offsets and node_conn: V + 1 entries each
+    const std::size_t arrays = per_node * (V + 1) +
+                               2 * E * (2 * sizeof(std::int32_t) + 3 * sizeof(double)) +  // adjacency
+                               C * (sizeof(std::int64_t) + 2 * sizeof(std::int32_t) + sizeof(std::int8_t) +
+                                    3 * sizeof(double)) +                               // connectors, conn_of
+                               (C ? (grid.size() + 63) / 64 * sizeof(std::uint64_t) : 0);  // cell_bits
+    // The build's own: fill and next (V each), order and cells (C each), all alive until it ends.
+    return arrays + 2 * V * sizeof(std::int64_t) + C * (sizeof(std::size_t) + sizeof(std::int64_t));
+}
+
+bool Graph::built_on(const GridView& grid) const {
+    return !has_grid || (grid_rows == grid.rows && grid_cols == grid.cols && grid_cell_m == grid.cell_m &&
+                         grid_origin_x == grid.origin_x && grid_origin_y == grid.origin_y);
 }
 
 std::size_t Graph::bytes() const {

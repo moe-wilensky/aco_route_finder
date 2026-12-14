@@ -291,33 +291,51 @@ def measure_walk(payload, name):
             grid, info = geodata.prepare_grid(settings, payload["no_lidar_resolution_m"], layer_settings)
         prepared = time.monotonic()
         network = net = None
+        failed = {}  # mode -> traceback: a failing mode keeps the others' walks
         if "on" in modes:
             print(f"[{name}] building the network", flush=True)
-            timed = []
-            for rebuild in (True, False):  # cold: from the sources; warm: from the cache
-                at = time.monotonic()
-                net, net_info = geodata.prepare_network(settings, grid, info, effort.network, layer_settings, rebuild=rebuild)
-                timed.append(time.monotonic() - at)
-            network = {"info": net_info, "cold_s": timed[0], "warm_s": timed[1]}
+            try:
+                timed = []
+                for rebuild in (True, False):  # cold: from the sources; warm: from the cache
+                    at = time.monotonic()
+                    net, net_info = geodata.prepare_network(settings, grid, info, effort.network, layer_settings,
+                                                            rebuild=rebuild)
+                    timed.append(time.monotonic() - at)
+                network = {"info": net_info, "cold_s": timed[0], "warm_s": timed[1]}
+            except Exception:
+                failed["on"] = traceback.format_exc()
         walks = {}
         for mode in modes:
+            if mode in failed:
+                continue
             print(f"[{name}] walking on {grid.shape[0]} x {grid.shape[1]} cells, network {mode}", flush=True)
-            with PeakRSS() as walk_rss:
-                at = time.monotonic()
-                result = engine.walk(grid, params, *info["endpoints"], effort.search,
-                                     **({"network": net, "network_info": network["info"]} if mode == "on" else {}))
-                walk_s = time.monotonic() - at
+            try:
+                with PeakRSS() as walk_rss:
+                    at = time.monotonic()
+                    result = engine.walk(grid, params, *info["endpoints"], effort.search, fixed_area=info["fixed_area"],
+                                         **({"network": net, "network_info": network["info"]} if mode == "on" else {}))
+                    walk_s = time.monotonic() - at
+            except Exception:
+                failed[mode] = traceback.format_exc()
+                continue
             walks[mode] = {"result": result, "wall_s": walk_s, "peak_rss_mb": walk_rss.peak_mb}
         wall_s = time.monotonic() - began
     print(f"[{name}] replaying and re-scoring", flush=True)
     scored = time.monotonic()
-    for mode, walk in walks.items():
+    for mode, walk in list(walks.items()):
         result = walk.pop("result")
-        walked = result.stats["search_status"] == "optimal"
-        replay = (validation.replay_walk(grid, net if mode == "on" else None, result.stats["states"], params)
-                  if walked else None)
-        walk.update(result=results.to_json(result), geojson=results.to_geojson(result), summary=_walk_summary(result, replay))
-    cells = walks["off"]["result"]["stats"]["cells"] if "off" in walks else []
+        try:
+            walked = result.stats["search_status"] == "optimal"
+            replay = (validation.replay_walk(grid, net if mode == "on" else None, result.stats["states"], params)
+                      if walked else None)
+            walk.update(result=results.to_json(result), geojson=results.to_geojson(result),
+                        summary=_walk_summary(result, replay))
+        except Exception:
+            failed[mode] = traceback.format_exc()
+            del walks[mode]
+    walks |= {mode: {"error": failed[mode]} for mode in modes if mode in failed}
+    walks = {mode: walks[mode] for mode in modes}
+    cells = walks["off"]["result"]["stats"]["cells"] if "result" in walks.get("off", {}) else []
     scores = rescore(grid, params, cells, payload.get("baseline_route"))
     return {"walks": walks, "network": network, "grid": info, "rescore": scores, "prepare_s": prepared - began,
             "rescore_s": time.monotonic() - scored, "wall_s": wall_s, "peak_rss_mb": rss.peak_mb,
@@ -427,7 +445,7 @@ def _walk_record(case, payload, outcome, root):
             "walks": {mode: {k: v for k, v in walk.items() if k != "geojson"} for mode, walk in walks.items()},
             "payload": {k: v for k, v in payload.items() if k != "baseline_route"}})
         features = [f | {"properties": f["properties"] | {"engine": "least_effort", "network": mode}}
-                    for mode, walk in walks.items() for f in walk["geojson"]["features"]]
+                    for mode, walk in walks.items() for f in walk.get("geojson", {}).get("features", [])]
         if payload.get("baseline_route"):
             features.append({"type": "Feature", "geometry": {"type": "LineString",
                              "coordinates": [list(p[:2]) for p in payload["baseline_route"]]},
@@ -440,6 +458,9 @@ def _walk_record(case, payload, outcome, root):
     prepare_s = outcome.get("prepare_s")
     records = {}
     for mode, walk in walks.items():
+        if "error" in walk:
+            records[mode] = {"status": "error", "error": walk["error"]}
+            continue
         result, stats = walk["result"], walk["result"]["stats"]
         records[mode] = {
             "status": result["status"], "effort_min": result["effort_min"] if result["legs"] else None,
@@ -451,7 +472,7 @@ def _walk_record(case, payload, outcome, root):
             "latency_s": prepare_s + walk["wall_s"] + (network["warm_s"] if mode == "on" else 0.)
             if outcome["grid"]["cache_hit"] else None,
             **walk["summary"]}
-    if "off" in records:
+    if "result" in walks.get("off", {}):
         records["off"] |= {
             "walk": pick(scores.get("walk"), "feasible", "effort_min", "length_m", "horizontal_m", "ascent_m", "descent_m"),
             "zigzag": {k: v for k, v in scores["zigzag"].items() if k != "simplified"}
@@ -461,7 +482,9 @@ def _walk_record(case, payload, outcome, root):
     return {"case": case, "engine": "walk", "settings": {k: payload[k] for k in ("settings", "layer_settings", "least_effort",
                                                                                    "resolution_m", "no_lidar_resolution_m",
                                                                                    "networks")},
-            "baseline": payload["baseline"], "status": "error" if outcome["error"] else "done", "error": outcome["error"],
+            # error: the case failed, or none of its walks came through
+            "baseline": payload["baseline"], "status": "done" if any("error" not in w for w in walks.values()) else "error",
+            "error": outcome["error"],
             "wall_s": outcome["wall_s"], "peak_rss_mb": outcome["peak_rss_mb"], "ru_maxrss_mb": outcome["ru_maxrss_mb"],
             "prepare_s": prepare_s, "rescore_s": outcome.get("rescore_s"),
             "grid": {k: v for k, v in (outcome.get("grid") or {}).items() if k != "endpoints"} or None,

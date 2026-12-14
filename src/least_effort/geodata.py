@@ -56,7 +56,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
 
     info: `endpoints` (source and goal cells), `crs`, `grid_scale_factor`, `lidar_share` (cells from
     LiDAR tiers), `valid_fraction`, `water` (status per layer), `water_known`, `barrier_cells`,
-    `unknown_cells`, `dem_cache_key`, `cache_key`, `cache_hit`.
+    `unknown_cells`, `dem_cache_key`, `cache_key`, `cache_hit`, `fixed_area` (a search_polygon or bounds
+    set the area: engine.walk's fixed_area).
     """
     from aco_router import geodata
     from rasterio import Affine
@@ -96,7 +97,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
         root.mkdir(parents=True, exist_ok=True)
         grid.save(root / "grid.npz")
         geodata.atomic_json(root / "info.json", info)
-    return grid, info | {"endpoints": [tuple(map(int, cell)) for cell in endpoints], "cache_hit": hit}
+    return grid, info | {"endpoints": [tuple(map(int, cell)) for cell in endpoints], "cache_hit": hit,
+                         "fixed_area": bool(settings.search_polygon or settings.bounds)}
 
 
 def _network_lines(roads, trails, crs):

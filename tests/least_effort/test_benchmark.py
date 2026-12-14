@@ -209,6 +209,7 @@ def test_walk_benchmark_records_the_walk_and_its_coverage_and_rescores_both_rout
     j0_cost, j0_cells = reference.walk(grid, params, *info["endpoints"])
     flags = reference.coverage(grid, params, *info["endpoints"])
     assert {k: walk["coverage"][k] for k in flags} == flags and walk["coverage"]["network"] == "off"
+    assert walk["coverage"]["area"] == "auto" and not record["grid"]["fixed_area"]  # no polygon or bounds
     assert walk["status"] == ("incomplete_coverage" if any(flags.values()) else "optimal")
     assert walk["effort_min"] == pytest.approx(j0_cost, rel=1e-9)  # round the lake, on the area's DEM
     assert walk["replay"]["feasible"] and walk["replay"]["rel_diff"] < 1e-9
@@ -288,6 +289,39 @@ def test_walk_benchmark_walks_with_and_without_the_network(tmp_path, monkeypatch
         ("least_effort", "off", "terrain"), ("least_effort", "on", "terrain"), ("least_effort", "on", "network"),
         ("least_effort", "on", "terrain"), ("existing", None, None)]
     assert json.loads((root / "run.json").read_text())["networks"] == ["off", "on"]
+
+
+@pytest.mark.parametrize("broken", ["network", "walk", "replay"])
+def test_a_failing_network_mode_keeps_the_terrain_walk(tmp_path, monkeypatch, broken):
+    pytest.importorskip("least_effort_native")
+    from fixtures import X0, Y0
+    from least_effort import engine, geodata, validation
+    area, config, cases, saved, _ = walk_setup(tmp_path)
+    area.write_roads([({"DIGITAL_ROAD_ATLAS_LINE_ID": 1, "FEATURE_TYPE": "Road", "ROAD_CLASS": "local",
+                        "ROAD_SURFACE": "rough"}, [(X0 + 300, Y0 - 255), (X0 + 600, Y0 - 255)])])
+    target, name = {"network": (geodata, "prepare_network"), "walk": (engine, "walk"),
+                    "replay": (validation, "replay_walk")}[broken]
+    real = getattr(target, name)
+
+    def failing(*args, **kw):  # the network's build, or the walk on it, or its replay
+        if broken == "network" or kw.get("network") is not None or (broken == "replay" and args[1] is not None):
+            raise RuntimeError(f"{broken} broke")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(target, name, failing)
+    root, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
+                                          baselines=[saved], no_lidar_resolution_m=10, networks=["on", "off"])
+    assert record["status"] == "done" and record["error"] is None and list(record["walks"]) == ["on", "off"]
+    assert record["walks"]["on"]["status"] == "error" and f"{broken} broke" in record["walks"]["on"]["error"]
+    assert record["walks"]["off"]["effort_min"] > 0 and record["walks"]["off"]["walk"]["feasible"]
+    saved_walk = json.loads((root / record["files"]["walk"]).read_text())
+    assert "broke" in saved_walk["walks"]["on"]["error"] and saved_walk["walks"]["off"]["result"]["legs"]
+    features = json.loads((root / record["files"]["geojson"]).read_text())["features"]
+    assert [f["properties"].get("network") for f in features] == ["off", None]
+    monkeypatch.setattr(target, name, lambda *args, **kw: (_ for _ in ()).throw(RuntimeError("all broke")))
+    _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "all", isolate=False,
+                                       baselines=[saved], no_lidar_resolution_m=10, networks=["on"])
+    assert record["status"] == "error" and record["walks"]["on"]["status"] == "error"  # no walk came through
 
 
 def test_walk_benchmark_refuses_unknown_network_modes(tmp_path):

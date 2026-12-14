@@ -335,6 +335,15 @@ def road_into_void():
     return case
 
 
+def road_off_edge(end_x=300.):
+    """A 41 x 28 field whose east edge column (27) is a river; a road east along the goal's row (y = -203) from
+    x = 252, across the river and out of the grid at x = 280 (end_x past it; 279: it ends a metre short): no
+    edge cell lies near the walk, but the road's boundary vertex does."""
+    mask = np.zeros((41, 28), np.uint8)
+    mask[:, 27] = BARRIER
+    return with_network(open_field(np.zeros((41, 28)), mask, cols=28), [road([(252, -203), (end_x, -203)])])
+
+
 COVERAGE_FIXTURES = {
     "open_field": (open_field, "optimal", ()),
     "void_beside": (lambda: void_row(2), "incomplete_coverage", ("elevation_gap",)),
@@ -347,6 +356,46 @@ COVERAGE_FIXTURES = {
     "nan_road_beside": (lambda: nan_road(-183), "incomplete_coverage", ("elevation_gap",)),
     "nan_road_away": (lambda: nan_road(-53), "optimal", ()),
     "road_into_void": (road_into_void, "incomplete_coverage", ("elevation_gap",)),
+    "road_off_edge": (road_off_edge, "incomplete_coverage", ("grid_edge",)),
+    "road_short_of_edge": (lambda: road_off_edge(279.), "optimal", ()),
+}
+
+
+# --- Infeasible walks: whether a walk leaving the grid might join the ends (grid_edge in an auto area).
+# EXHAUSTED_FIXTURES: name -> (factory, the expected status in an auto area, grid_edge) ---
+
+def moat(goal_inside=True):
+    """A 21 x 21 field with a barrier ring round cell (10, 10) (rows and columns 9-11); the goal inside it
+    (goal_inside) or the source: one end's states hold no edge cell."""
+    mask = np.zeros((21, 21), np.uint8)
+    mask[9:12, 9:12] = BARRIER
+    mask[10, 10] = 0
+    ends = ((2, 2), (10, 10)) if goal_inside else ((10, 10), (2, 2))
+    return Case(grid(np.zeros((21, 21)), mask), *ends, False, False)
+
+
+def road_out_of_moat():
+    """moat's goal with a road from its cell east across the ring and a river along row 10 (columns 9-20) out
+    of the grid at x = 210: the road enters no open cell past the ring, so it gives no walk, but its boundary
+    vertex puts the goal's states on the grid's edge."""
+    case = moat()
+    case.grid.mask[10, 9:] = BARRIER
+    case.grid.mask[10, 10] = 0
+    return with_network(case, [road([(102, -105), (230, -105)])])  # off the centre: a connector
+
+
+def wall_across():
+    """bridge_over_river without its bridge: a river down column 10 splits the grid; both sides reach its edge."""
+    mask = np.zeros((21, 21), np.uint8)
+    mask[:, 10] = BARRIER
+    return Case(grid(np.zeros((21, 21)), mask), (10, 2), (10, 18), False, False)
+
+
+EXHAUSTED_FIXTURES = {
+    "wall_across": (wall_across, "incomplete_coverage", True),
+    "moat_goal": (moat, "infeasible", False),
+    "moat_source": (lambda: moat(goal_inside=False), "infeasible", False),
+    "road_out_of_moat": (road_out_of_moat, "incomplete_coverage", True),
 }
 
 

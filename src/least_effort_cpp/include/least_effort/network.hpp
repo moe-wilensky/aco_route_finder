@@ -39,6 +39,13 @@ struct Graph {
     // flags, missing surface factors, or more than kMaxCellConnectors connectors on a cell.
     Graph(const GridView& grid, const NetworkView& network, const EffortParams& params);
 
+    // An upper bound on the bytes building a Graph of `network` on `grid` holds at once: its arrays and the
+    // build's own (0 for an empty network).
+    static std::size_t estimate_bytes(const GridView& grid, const NetworkView& network);
+    // Whether the graph may serve a search on `grid`: built on a grid of the same shape, cell size and
+    // origin, or default-constructed (no network).
+    bool built_on(const GridView& grid) const;
+
     std::size_t vertices() const { return node_count; }
     std::size_t bytes() const;
     bool has_connectors(std::size_t cell) const {
@@ -53,6 +60,9 @@ struct Graph {
     const double* nodes = nullptr;
     const double* node_z = nullptr;
     std::size_t node_count = 0;
+    bool has_grid = false;  // built on a grid (not default-constructed): its geometry follows
+    std::size_t grid_rows = 0, grid_cols = 0;
+    double grid_cell_m = 0.0, grid_origin_x = 0.0, grid_origin_y = 0.0;
 
     // Adjacency of vertex v: entries [offsets[v], offsets[v + 1]) in edge order; target vertex, edge
     // index, effort v -> target (out_cost) and target -> v (in_cost), 3D length.

@@ -38,7 +38,7 @@ def checksum(grid: TerrainGrid):
 
 
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
-         network: Network | None = None, network_info: dict | None = None):
+         network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False):
     """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the 8-neighbour grid and, when
     given, a pedestrian `network` built on this grid (`network_info`: geodata.prepare_network's info, whose
     `sources` and `complete` say whether every source was loaded; without it the network counts as complete).
@@ -46,10 +46,14 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     When the search proves the optimum the walk comes as legs alternating `on` the terrain and the network
     (a leg's effort is the drop in the search's effort-to-goal over it; start = goal gives no legs). stats
     hold the native search's record (`search_status`, `limit`, `limit_phase`, `expanded` (states settled),
-    `peak_bytes`, `runtime_s`), the path's `cells` and its `states` in order: a cell (row, col) or a network
-    node index. The status is `incomplete_coverage` (the walk kept) when the optimum rests on data not loaded:
-    `Result.coverage` has `elevation_gap` or `grid_edge`, UNKNOWN cells on the path, or a network source
-    missing; an exhausted search too when a network source is missing.
+    `peak_bytes`, `runtime_s`; `limit_phase` `graph` when building the network graph stopped), the path's
+    `cells` and its `states` in order: a cell (row, col) or a network node index. The status is
+    `incomplete_coverage` (the walk kept) when the optimum rests on data not loaded: `Result.coverage` has
+    `elevation_gap` or `grid_edge`, UNKNOWN cells on the path, or a network source missing; an exhausted
+    search too when a network source is missing or (`grid_edge`) when both its ends reach the grid's edge.
+
+    fixed_area: the grid is the area the walk may use (a drawn polygon or bounds), so a walk outside it is
+    not wanted: `grid_edge` is not judged (None) and no walk leaving the grid is considered.
     """
     search = search or Search()
     net = network if network is not None else Network.empty()
@@ -59,19 +63,22 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
                         tuple(map(int, goal)), search.time_limit_s, search.max_expansions,
                         int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                         params.surface_factors if network is not None else np.zeros(0),  # none: terrain's bound
-                        net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors)
+                        net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
+                        not fixed_area)  # a fixed area: the native search judges no edge, nor floods for it
     n, cols = grid.elevation.size, grid.shape[1]
     states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in out["states"]]
     stats = {"search_status": out["status"], "limit": out["limit"] or None, "limit_phase": out["limit_phase"] or None,
              "expanded": out["expanded"], "peak_bytes": out["peak_bytes"], "runtime_s": out["runtime_s"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
     legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"])
-    status, coverage, warnings = _coverage(grid, network, network_info, out, stats["cells"])
+    status, coverage, warnings = _coverage(grid, network, network_info, out, stats["cells"], fixed_area)
     return Result(status, grid.crs, legs=legs, stats=stats, coverage=coverage, warnings=warnings)
 
 
-def _coverage(grid, network, network_info, out, cells):
-    """(status, coverage, warnings) of a native walk's outcome."""
+def _coverage(grid, network, network_info, out, cells, fixed_area=False):
+    """(status, coverage, warnings) of a native walk's outcome. grid_edge: for a proven walk the native flag
+    (an edge cell or a boundary vertex close enough that a walk leaving the grid might be cheaper), for an
+    infeasible search its edge_join (both ends reach the grid's edge); None otherwise and in a fixed area."""
     status = STATUS[out["status"]]
     if network is None:
         sources, missing = "off", []
@@ -83,10 +90,11 @@ def _coverage(grid, network, network_info, out, cells):
         if not network_info["complete"] and not missing:
             missing = list(sources)
     walked = out["status"] == "optimal"  # the flags weigh a proven walk's cost; None otherwise
-    coverage = {"network": sources,
+    edge = (None if fixed_area else bool(out["grid_edge"]) if walked
+            else bool(out["edge_join"]) if out["status"] == "exhausted_infeasible" else None)
+    coverage = {"network": sources, "area": "fixed" if fixed_area else "auto",
                 "unknown_cells_on_path": sum(int(grid.mask[cell] == UNKNOWN) for cell in cells) if walked else None,
-                "elevation_gap": bool(out["elevation_gap"]) if walked else None,
-                "grid_edge": bool(out["grid_edge"]) if walked else None}
+                "elevation_gap": bool(out["elevation_gap"]) if walked else None, "grid_edge": edge}
     warnings = []
     if missing and out["status"] != "limit":
         warnings.append(f"Network sources not loaded ({', '.join(missing)}): mapped roads or trails may be missing.")
@@ -105,8 +113,12 @@ def _coverage(grid, network, network_info, out, cells):
     elif status == "incomplete_coverage":
         warnings.append("No walk exists on the data as loaded, but cells or network nodes without elevation "
                         "may hide one.")
-    elif status == "infeasible" and missing:
-        status = "incomplete_coverage"
+    elif status == "infeasible":
+        if edge:
+            warnings.append("No walk exists within the grid, but both ends reach its edge: a walk outside it "
+                            "cannot be ruled out: widen the area.")
+        if edge or missing:
+            status = "incomplete_coverage"
     return status, coverage, warnings
 
 

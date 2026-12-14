@@ -164,6 +164,7 @@ def test_network_edges_stay_inside_a_search_polygon(tmp_path):
     area.write_layers(lakes=[], rivers=[])
     _sources(area, osm=False)
     grid, ginfo = geodata.prepare_grid(area.settings, 10)
+    assert ginfo["fixed_area"]  # a drawn area: the walk may not leave it
     net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
     cells = [grid.cell(*((net.nodes[a] + net.nodes[b]) / 2)) for a, b in net.edges]
     assert cells and all(grid.mask[c] != BARRIER for c in cells)  # outside the polygon is BARRIER in the grid

@@ -235,9 +235,11 @@ class Leg:
 
 @dataclass
 class Result:
-    """A journey. coverage (walks): `network` ("off", "given" or the status per source), and what a proven
-    walk may depend on beyond the data loaded: `unknown_cells_on_path`, `elevation_gap`, `grid_edge` (None
-    without one); warnings say so in words."""
+    """A journey. coverage (walks): `network` ("off", "given" or the status per source), `area` ("auto", or
+    "fixed" when the grid is the area the walk may use), and what a proven walk may depend on beyond the data
+    loaded: `unknown_cells_on_path`, `elevation_gap`, `grid_edge` (None without one; `grid_edge` also for an
+    infeasible search: whether a walk outside the grid might join its ends; None in a fixed area); warnings
+    say so in words."""
     status: str
     crs: str
     legs: list = field(default_factory=list)

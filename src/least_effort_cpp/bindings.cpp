@@ -116,7 +116,7 @@ PYBIND11_MODULE(least_effort_native, m) {
            std::size_t max_expansions, std::size_t memory_limit_bytes, double origin_x, double origin_y,
            const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
-           const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors) {
+           const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge) {
             GridView grid = view(elevation, mask, cell_m);
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
@@ -133,9 +133,8 @@ PYBIND11_MODULE(least_effort_native, m) {
             least_effort::Path path;
             {
                 py::gil_scoped_release release;  // the arrays stay referenced by the caller's objects
-                params.check();
-                const least_effort::Graph graph(grid, net, params);
-                r = least_effort::reverse_dijkstra(grid, params, s, g, limits, &graph);
+                least_effort::Graph graph;
+                r = least_effort::walk(grid, params, s, g, limits, net, graph, judge_edge);
                 if (r.status == least_effort::Status::kOptimal) path = least_effort::reconstruct(grid, graph, r, s, g);
             }
             const auto count = static_cast<py::ssize_t>(path.states.size());
@@ -154,6 +153,7 @@ PYBIND11_MODULE(least_effort_native, m) {
             out["limit_phase"] = r.limit_phase;
             out["elevation_gap"] = r.elevation_gap;
             out["grid_edge"] = r.grid_edge;
+            out["edge_join"] = r.edge_join;
             out["cost"] = r.cost;
             out["states"] = states;
             out["dist"] = dist;
@@ -173,5 +173,5 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("nodes").noconvert() = empty<double>(2), py::arg("node_z").noconvert() = empty<double>(),
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
-        py::arg("connectors").noconvert() = empty<std::int32_t>(3));
+        py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true);
 }
