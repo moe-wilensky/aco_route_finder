@@ -15,9 +15,9 @@ import numpy as np
 from .settings import MAX_GRADE_PCT, SURFACE_FACTORS, Effort, Settings
 
 OPEN, BARRIER, UNKNOWN = 0, 1, 2
-# optimal: proven graph optimum; limit: stopped by time or memory; infeasible: every permitted option
-# exhausted with adequate coverage; incomplete_coverage: the answer depends on data not loaded (Phase 1:
-# no walk exists on the grid as loaded, but cells without elevation might hold one).
+# optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
+# infeasible: every permitted option exhausted with adequate coverage; incomplete_coverage: the answer
+# depends on data not loaded (a walk found is kept; Result.coverage says which gap applies).
 STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
 # Surface classes of mapped roads and trails (Network.edge_surface indexes this; factors in settings.SURFACE_FACTORS).
 SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
@@ -235,10 +235,15 @@ class Leg:
 
 @dataclass
 class Result:
+    """A journey. coverage (walks): `network` ("off", "given" or the status per source), and what a proven
+    walk may depend on beyond the data loaded: `unknown_cells_on_path`, `elevation_gap`, `grid_edge` (None
+    without one); warnings say so in words."""
     status: str
     crs: str
     legs: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
 
     def __post_init__(self):
         if self.status not in STATUSES:

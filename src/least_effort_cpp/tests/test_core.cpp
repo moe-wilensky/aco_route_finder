@@ -152,6 +152,7 @@ void test_search() {
     snug.memory_limit_bytes = first;
     r = reverse_dijkstra(big.view(), p, big.at(50, 0), big.at(50, 99), snug);
     check(r.status == Status::kLimit && std::strcmp(r.limit, "memory") == 0, "the flood stops at the memory limit");
+    check(std::strcmp(r.limit_phase, "coverage") == 0 && !r.elevation_gap && !r.grid_edge, "a flood's limit is its phase's");
 
     Grid corner(3, 3);  // (0, 1) lacks elevation; (0, 0) and (1, 1) are barriers
     corner.z[corner.at(0, 1)] = nan;
@@ -293,6 +294,32 @@ void test_network() {
     check(r.status == Status::kExhausted, "the barrier column alone");
 }
 
+void test_coverage() {
+    const EffortParams p = defaults();
+    // Least near -20%: about half of level walking per metre, times the off-network factor (no network classes).
+    const double bound = min_effort_per_m(p) / 1.5;
+    check(bound > 0.5 / 80 && bound < std::hypot(1.0, 0.2) * minetti(-0.2) / 3.6 / 80, "the coverage bound");
+    EffortParams roads = p;
+    roads.surface_factors = {1.2, 1.05, 2.0, 3.0};
+    check(near(min_effort_per_m(roads), bound * 1.05), "the coverage bound takes the least surface factor");
+
+    // 10 cells east through a 41 x 41 field: far enough from its edge and from anything missing.
+    Grid field(41, 41);
+    auto r = reverse_dijkstra(field.view(), p, field.at(20, 15), field.at(20, 25), {});
+    check(r.status == Status::kOptimal && !r.elevation_gap && !r.grid_edge, "an open field is covered");
+    Grid narrow(41, 28);  // the goal 2 cells from the east edge
+    r = reverse_dijkstra(narrow.view(), p, narrow.at(20, 15), narrow.at(20, 25), {});
+    check(r.status == Status::kOptimal && r.grid_edge && !r.elevation_gap, "a walk near the grid's edge");
+    Grid voided(41, 41);  // cells without elevation two rows beside the walk
+    for (std::size_t col = 10; col <= 30; ++col) voided.z[voided.at(18, col)] = std::numeric_limits<float>::quiet_NaN();
+    r = reverse_dijkstra(voided.view(), p, voided.at(20, 15), voided.at(20, 25), {});
+    check(r.status == Status::kOptimal && r.elevation_gap && !r.grid_edge, "missing elevation beside the walk");
+    Limits few;
+    few.max_expansions = 3;
+    r = reverse_dijkstra(field.view(), p, field.at(20, 15), field.at(20, 25), few);
+    check(r.status == Status::kLimit && std::strcmp(r.limit_phase, "search") == 0, "a search's limit is its phase's");
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +327,7 @@ int main() {
     test_step_effort();
     test_search();
     test_network();
+    test_coverage();
     if (failures) return EXIT_FAILURE;
     std::puts("ok");
     return EXIT_SUCCESS;

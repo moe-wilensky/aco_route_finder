@@ -15,7 +15,8 @@ def _wgs84(result: Result):
 
 def to_json(result: Result):
     return {"status": result.status, "crs": result.crs, "effort_min": result.effort_min,
-            "legs": [asdict(leg) | {"order": i} for i, leg in enumerate(result.legs)], "stats": result.stats}
+            "legs": [asdict(leg) | {"order": i} for i, leg in enumerate(result.legs)], "stats": result.stats,
+            "coverage": result.coverage, "warnings": result.warnings}
 
 
 def to_geojson(result: Result):
@@ -25,7 +26,8 @@ def to_geojson(result: Result):
                                 "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces}}
                 for i, (leg, points) in enumerate(zip(result.legs, _wgs84(result)))]
     return {"type": "FeatureCollection", "features": features,
-            "properties": {"status": result.status, "effort_min": result.effort_min}}
+            "properties": {"status": result.status, "effort_min": result.effort_min, "coverage": result.coverage,
+                           "warnings": result.warnings}}
 
 
 def to_gpx(result: Result):

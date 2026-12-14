@@ -22,6 +22,14 @@ def walk(args, parser):
         settings = Settings.from_ini(args.config)
         grid = TerrainGrid.load(args.grid)
         network = Network.load(args.network) if args.network else None
+        # geodata.prepare_network caches the network's info (its sources' status) beside it.
+        info_path = Path(args.network).with_name("info.json") if args.network else None
+        network_info = json.loads(info_path.read_text()) if info_path and info_path.exists() else None
+        if network_info is not None and not (
+                isinstance(network_info, dict) and {"sources", "complete"} <= set(network_info)
+                and isinstance(network_info["sources"], dict)
+                and all(isinstance(record, dict) for record in network_info["sources"].values())):
+            raise ValueError(f"{info_path} is not a network's info (sources by name, and complete)")
     except (OSError, KeyError, ValueError) as exc:
         parser.error(f"cannot read --config/--grid/--network: {exc}")
     rows, cols = grid.shape
@@ -32,7 +40,8 @@ def walk(args, parser):
             parser.error(f"{name} {point[0]},{point[1]} lies outside the grid")
         cells.append(cell)
     try:
-        result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search, network=network)
+        result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search, network=network,
+                             network_info=network_info)
     except (RuntimeError, ValueError) as exc:  # native engine missing, or inputs outside its contract
         parser.error(str(exc))
     if args.output:
@@ -42,9 +51,10 @@ def walk(args, parser):
         (out / "route.geojson").write_text(json.dumps(results.to_geojson(result)))
         (out / "route.gpx").write_text(results.to_gpx(result))
     stats = {k: v for k, v in result.stats.items() if k not in ("cells", "states")}
-    optimal = result.status == "optimal"
-    print(json.dumps({"status": result.status, "effort_min": result.effort_min if optimal else None,
-                      "length_m": sum(leg.length_m for leg in result.legs) if optimal else None} | stats))
+    walked = result.stats["search_status"] == "optimal"  # optimal, or incomplete_coverage with the walk kept
+    print(json.dumps({"status": result.status, "effort_min": result.effort_min if walked else None,
+                      "length_m": sum(leg.length_m for leg in result.legs) if walked else None} | stats
+                     | {"coverage": result.coverage, "warnings": result.warnings}))
     return 0
 
 
@@ -66,7 +76,8 @@ def main(argv=None):
     bench.add_argument("--no-lidar-resolution", type=float, default=25., help="walk: spacing where the area has no LiDAR")
     walker = commands.add_parser("walk", help="least-effort walk on a prepared grid (.npz), optionally with a network")
     walker.add_argument("--grid", required=True, help="TerrainGrid.save .npz")
-    walker.add_argument("--network", help="Network.save .npz built on that grid (default: none)")
+    walker.add_argument("--network", help="Network.save .npz built on that grid (default: none); an info.json beside "
+                                          "it (geodata.prepare_network's) gives its sources' status")
     walker.add_argument("--from", dest="start", type=_point, required=True, help="X,Y in the grid's CRS")
     walker.add_argument("--to", dest="end", type=_point, required=True, help="X,Y in the grid's CRS")
     walker.add_argument("--output", help="directory for result.json, route.geojson and route.gpx")

@@ -48,3 +48,21 @@ def step_effort(horizontal_m, rise_m, cross_slope, surface, params):
     length_m = math.hypot(horizontal_m, rise_m)
     return (length_m / params.reference_pace_m_per_min * grade_factor(grade) * surface
             * cross_slope_factor(cross_slope, params))
+
+
+GRADE_STEP = 1e-5  # grid of grades the coverage bound's minimum is taken on
+BOUND_MARGIN = 1e-6  # relative, below the grid's minimum
+
+
+def min_effort_per_m(params, network=True):
+    """A lower bound on the effort (minutes) of any walk per metre of horizontal distance it covers: the
+    least of sqrt(1 + i^2) C(i) / C(0) over the feasible grades i (taken on a GRADE_STEP grid with both
+    limits, less BOUND_MARGIN), times the smallest surface factor (off-network, or with a network any of its
+    classes) and the curve's smallest cross-slope factor, over the pace. The native engine computes the same
+    on its own."""
+    down, up = params.max_downhill_grade, params.max_uphill_grade
+    grades = np.append(-down + np.arange(int(np.floor((up + down) / GRADE_STEP)) + 1) * GRADE_STEP, up)
+    per_m = np.sqrt(1 + grades * grades) * (np.polyval(MINETTI, grades) / MINETTI[-1])
+    surface = min(params.off_network_factor, *params.surface_factors) if network else params.off_network_factor
+    return float(per_m.min()) * (1 - BOUND_MARGIN) * surface * float(np.min(params.cross_slope_factors)) \
+        / params.reference_pace_m_per_min

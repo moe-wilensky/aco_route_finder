@@ -96,6 +96,19 @@ PYBIND11_MODULE(least_effort_native, m) {
         // noconvert: a float64 or non-contiguous array is a contract error, not a silent copy.
         py::arg("elevation").noconvert(), py::arg("mask").noconvert());
     m.def(
+        "min_effort_per_m",
+        [](double pace_m_per_min, double max_uphill_grade, double max_downhill_grade, double surface,
+           const Curve& cross_slopes, const Curve& cross_slope_factors, const Curve& surface_factors) {
+            least_effort::EffortParams params{pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                              vector(cross_slopes), vector(cross_slope_factors)};
+            params.surface_factors = vector(surface_factors);
+            params.check();
+            return least_effort::min_effort_per_m(params);
+        },
+        py::arg("pace_m_per_min"), py::arg("max_uphill_grade"), py::arg("max_downhill_grade"), py::arg("surface"),
+        py::arg("cross_slopes").noconvert(), py::arg("cross_slope_factors").noconvert(),
+        py::arg("surface_factors").noconvert() = empty<double>());
+    m.def(
         "walk",
         [](const Elevation& elevation, const MaskArray& mask, double cell_m, double pace_m_per_min,
            double max_uphill_grade, double max_downhill_grade, double surface, const Curve& cross_slopes,
@@ -138,6 +151,9 @@ PYBIND11_MODULE(least_effort_native, m) {
             py::dict out;
             out["status"] = least_effort::status_name(r.status);
             out["limit"] = r.limit;
+            out["limit_phase"] = r.limit_phase;
+            out["elevation_gap"] = r.elevation_gap;
+            out["grid_edge"] = r.grid_edge;
             out["cost"] = r.cost;
             out["states"] = states;
             out["dist"] = dist;

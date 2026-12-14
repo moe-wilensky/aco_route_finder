@@ -61,3 +61,22 @@ def test_cross_slope_curve_interpolates_and_holds_its_last_factor(params):
 def test_a_step_needs_horizontal_length(params):
     with pytest.raises(ValueError):
         effort.step_effort(0., 1., 0., 1., params)
+
+
+NARROW = EffortParams(60., .3, .05, 1.2, [0., .5], [1.1, 2.], [1.3, 1.4, 1.5, 1.6])  # least grade at the -5% limit
+
+
+@pytest.mark.parametrize("which", ["defaults", "narrow"])
+@pytest.mark.parametrize("network", [True, False])
+def test_min_effort_per_m_bounds_every_movement_and_is_tight(params, which, network):
+    p = params if which == "defaults" else NARROW
+    bound = effort.min_effort_per_m(p, network)
+    surface = min(p.off_network_factor, *p.surface_factors) if network else p.off_network_factor
+    grades = [-p.max_downhill_grade + k * 1e-4 for k in range(int((p.max_uphill_grade + p.max_downhill_grade) / 1e-4) + 1)]
+    per_m = [effort.step_effort(1., g, 0., surface, p) / effort.cross_slope_factor(0., p) * min(p.cross_slope_factors)
+             for g in grades + [p.max_uphill_grade]]
+    assert bound <= min(per_m) <= bound * (1 + 1e-5)
+    # Any feasible straight movement costs at least the bound per horizontal metre, whatever its surface or cross slope.
+    for g in (-p.max_downhill_grade, -.02, 0., .1, p.max_uphill_grade):
+        for cross in (0., .2, .9):
+            assert effort.step_effort(7., 7 * g, cross, surface, p) >= 7 * bound

@@ -189,7 +189,7 @@ def walk_setup(tmp_path):
     return area, config, cases, saved, route
 
 
-def test_walk_benchmark_records_the_optimal_walk_and_rescores_both_routes(tmp_path):
+def test_walk_benchmark_records_the_walk_and_its_coverage_and_rescores_both_routes(tmp_path):
     pytest.importorskip("least_effort_native")
     import reference
     from least_effort import geodata, validation
@@ -200,10 +200,13 @@ def test_walk_benchmark_records_the_optimal_walk_and_rescores_both_routes(tmp_pa
                                         effort_config=ROOT / "least_effort.ini", baselines=[tmp_path / "none", saved],
                                         no_lidar_resolution_m=10)
     (record,) = records
-    assert record["status"] == "optimal" and record["error"] is None and record["limit"] is None
+    assert record["error"] is None and record["limit"] is None
     grid, info = geodata.prepare_grid(area.settings, 10)
     params = EffortParams.from_settings(EffortSettings.from_ini(ROOT / "least_effort.ini"))
     j0_cost, j0_cells = reference.walk(grid, params, *info["endpoints"])
+    flags = reference.coverage(grid, params, *info["endpoints"])
+    assert {k: record["coverage"][k] for k in flags} == flags and record["coverage"]["network"] == "off"
+    assert record["status"] == ("incomplete_coverage" if any(flags.values()) else "optimal")
     assert record["effort_min"] == pytest.approx(j0_cost, rel=1e-9)  # round the lake, on the area's DEM
     saved_walk = json.loads((root / record["files"]["walk"]).read_text())
     cells = [tuple(c) for c in saved_walk["result"]["stats"]["cells"]]
@@ -241,7 +244,7 @@ def test_walk_uses_the_coarser_spacing_where_the_area_has_no_lidar(tmp_path):
     area, config, cases, saved, _ = walk_setup(tmp_path)
     _, (record,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "out", isolate=False,
                                        baselines=[saved], no_lidar_resolution_m=20)
-    assert record["status"] == "optimal" and record["grid"]["resolution_m"] == 20 and record["grid"]["shape"][1] == 40  # 790 m
+    assert record["effort_min"] > 0 and record["grid"]["resolution_m"] == 20 and record["grid"]["shape"][1] == 40  # 790 m
 
 
 def test_a_failed_walk_case_is_recorded(tmp_path):

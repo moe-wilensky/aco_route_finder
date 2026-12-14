@@ -1,5 +1,6 @@
 #include "least_effort/effort.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -119,6 +120,20 @@ double connector_effort(const GridView& grid, const EffortParams& params, long r
     const double rise = height(grid, row, col) - z;
     const double horizontal = std::hypot(x - grid.centre_x(col), y - grid.centre_y(row));
     return straight_effort(params, horizontal, to_cell ? rise : -rise, params.surface);
+}
+
+double min_effort_per_m(const EffortParams& params) {
+    constexpr double kGradeStep = 1e-5, kMargin = 1e-6;
+    const double down = params.max_downhill_grade, up = params.max_uphill_grade;
+    const auto per_m = [](double i) { return std::sqrt(1 + i * i) * (minetti(i) / kMinetti[5]); };
+    double least = per_m(up);
+    const auto steps = static_cast<long>(std::floor((up + down) / kGradeStep));
+    for (long k = 0; k <= steps; ++k) least = std::min(least, per_m(-down + static_cast<double>(k) * kGradeStep));
+    double surface = params.surface;
+    for (double f : params.surface_factors) surface = std::min(surface, f);
+    double cross = params.cross_slope_factors.front();
+    for (double f : params.cross_slope_factors) cross = std::min(cross, f);
+    return least * (1 - kMargin) * surface * cross / params.pace_m_per_min;
 }
 
 double connector_length(const GridView& grid, long row, long col, double x, double y, double z) {

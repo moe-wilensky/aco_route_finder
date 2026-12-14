@@ -59,6 +59,11 @@ double network_edge_effort(const EffortParams& params, double horizontal_m, doub
 // is not standable, a height is missing, the point sits on the centre or the grade breaks a limit.
 double connector_effort(const GridView& grid, const EffortParams& params, long row, long col, double x, double y,
                         double z, bool to_cell);
+// A lower bound on the effort (minutes) of any walk per metre of horizontal distance it covers: the least
+// of sqrt(1 + i^2) C(i) / C(0) over the feasible grades (on a 1e-5 grade grid with both limits, less a
+// 1e-6 relative margin) times the smallest surface factor (off-network or any network class given) and the
+// curve's smallest cross-slope factor, over the pace (least_effort.effort.min_effort_per_m).
+double min_effort_per_m(const EffortParams& params);
 // The connector's 3D length in metres.
 double connector_length(const GridView& grid, long row, long col, double x, double y, double z);
 

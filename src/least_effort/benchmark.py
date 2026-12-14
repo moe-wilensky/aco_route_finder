@@ -388,7 +388,7 @@ def _walk_record(case, payload, outcome, root):
             "wall_s": outcome["wall_s"], "peak_rss_mb": outcome["peak_rss_mb"], "ru_maxrss_mb": outcome["ru_maxrss_mb"],
             "prepare_s": outcome.get("prepare_s"), "search_s": stats.get("runtime_s"), "rescore_s": outcome.get("rescore_s"),
             "expanded": stats.get("expanded"), "peak_bytes": stats.get("peak_bytes"), "limit": stats.get("limit"),
-            "effort_min": result.get("effort_min") if result.get("legs") else None,
+            "effort_min": result.get("effort_min") if result.get("legs") else None, "coverage": result.get("coverage"),
             "grid": {k: v for k, v in (outcome.get("grid") or {}).items() if k != "endpoints"} or None,
             "walk": pick(scores.get("walk"), "feasible", "effort_min", "length_m", "horizontal_m", "ascent_m", "descent_m"),
             "zigzag": {k: v for k, v in scores["zigzag"].items() if k != "simplified"}

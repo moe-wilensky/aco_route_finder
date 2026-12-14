@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 import reference
-from fixtures import CELL, FIXTURES, NETWORK_FIXTURES, RIDGE_ROWS
+from fixtures import CELL, COVERAGE_FIXTURES, FIXTURES, NETWORK_FIXTURES, RIDGE_ROWS, enclosed_goal
 from least_effort import __main__ as cli
-from least_effort import engine, results, validation
+from least_effort import effort, engine, results, validation
 from least_effort.contract import BARRIER, BRIDGE, UNKNOWN, EffortParams, Network, TerrainGrid
 from least_effort.settings import Search, Settings
 
@@ -69,6 +69,26 @@ def defaults():
     return EffortParams.from_settings(Settings())
 
 
+FLAGS = ("elevation_gap", "grid_edge")
+
+
+def _check_coverage(case, params, result):
+    """The native coverage flags equal J0's (reference.coverage); an optimal search's walk is reported
+    optimal only when no flag is set and no UNKNOWN cell lies on it (every network source counts as
+    loaded here), with a warning per reason otherwise."""
+    flags = reference.coverage(case.grid, params, case.source, case.goal, case.network)
+    assert {k: result.coverage[k] for k in FLAGS} == flags
+    assert result.coverage["network"] == ("off" if case.network is None else "given")
+    if result.stats["search_status"] != "optimal":
+        assert result.coverage["unknown_cells_on_path"] is None
+        return flags
+    unknown = sum(int(case.grid.mask[cell] == UNKNOWN) for cell in result.stats["cells"])
+    assert result.coverage["unknown_cells_on_path"] == unknown
+    reasons = sum(flags.values()) + bool(unknown)
+    assert result.status == ("incomplete_coverage" if reasons else "optimal") and len(result.warnings) == reasons
+    return flags
+
+
 @pytest.mark.parametrize("name", FIXTURES)
 def test_native_walk_matches_j0_and_replays_to_its_cost(name):
     pytest.importorskip("least_effort_native")
@@ -77,6 +97,7 @@ def test_native_walk_matches_j0_and_replays_to_its_cost(name):
     result = engine.walk(case.grid, params, case.source, case.goal)
     if case.feasible is not None:
         assert math.isfinite(j0_cost) == case.feasible
+    _check_coverage(case, params, result)
     if not math.isfinite(j0_cost):
         gap = reference.coverage_gap(case.grid, params, case.source, case.goal)
         if case.coverage_gap is not None:
@@ -85,7 +106,7 @@ def test_native_walk_matches_j0_and_replays_to_its_cost(name):
         assert result.status == status and result.stats["search_status"] == f"exhausted_{status}"
         assert not result.legs and not result.stats["cells"]
         return
-    assert result.status == "optimal" and result.stats["limit"] is None
+    assert result.stats["search_status"] == "optimal" and result.stats["limit"] is None
     assert result.effort_min == pytest.approx(j0_cost, rel=1e-9)
     cells = result.stats["cells"]
     assert cells[0] == case.source and cells[-1] == case.goal
@@ -128,16 +149,17 @@ def test_walk_stops_at_its_limits():
     pytest.importorskip("least_effort_native")
     result = engine.walk(*_args("flat"), Search(max_expansions=5))
     assert result.status == "limit" and result.stats["limit"] == "expansions" and result.stats["expanded"] == 5
-    assert not result.legs
+    assert result.stats["limit_phase"] == "search" and not result.legs
+    assert result.coverage == {"network": "off", "unknown_cells_on_path": None, "elevation_gap": None, "grid_edge": None}
     result = engine.walk(*_args("flat"), Search(memory_limit_mb=1e-3))  # 1 kB: not even the arrays fit
     assert result.status == "limit" and result.stats["limit"] == "memory"
     # A search with as much memory as it peaked at finishes the same; one byte less stops it.
     grid = TerrainGrid(np.zeros((300, 300)), np.zeros((300, 300)), CELL, 0, 0, "EPSG:3005")  # goal-centred front
     free = engine.walk(grid, defaults(), (0, 0), (150, 150))
-    assert free.status == "optimal" and free.stats["peak_bytes"] > grid.elevation.size * 9 + 1024 * 16  # heap grew
+    assert free.stats["search_status"] == "optimal" and free.stats["peak_bytes"] > grid.elevation.size * 9 + 1024 * 16  # heap grew
     for limit, status in ((free.stats["peak_bytes"], "optimal"), (free.stats["peak_bytes"] - 1, "limit")):
         result = engine.walk(grid, defaults(), (0, 0), (150, 150), Search(memory_limit_mb=limit / 2**20))
-        assert result.status == status
+        assert result.stats["search_status"] == status
     assert result.stats["limit"] == "memory"
 
 
@@ -159,9 +181,11 @@ def test_walk_cli_writes_the_route(tmp_path, capsys):
                      "--output", str(out)]) == 0
     summary = json.loads(capsys.readouterr().out)
     expected = engine.walk(case.grid, defaults(), case.source, case.goal)
-    assert summary["status"] == "optimal" and summary["effort_min"] == pytest.approx(expected.effort_min)
+    assert summary["status"] == expected.status and summary["effort_min"] == pytest.approx(expected.effort_min)
+    assert summary["coverage"] == expected.coverage and summary["warnings"] == expected.warnings
     saved = json.loads((out / "result.json").read_text())
     assert [tuple(cell) for cell in saved["stats"]["cells"]] == expected.stats["cells"]
+    assert saved["coverage"] == expected.coverage
     assert saved["settings"]["search"]["max_expansions"] == 0
     assert len(json.loads((out / "route.geojson").read_text())["features"]) == 1
     assert "<trkpt" in (out / "route.gpx").read_text()
@@ -189,8 +213,20 @@ def test_walk_cli_walks_on_a_network(tmp_path, capsys):
     assert summary["length_m"] == pytest.approx(sum(leg.length_m for leg in expected.legs))
     saved = json.loads((out / "result.json").read_text())
     assert [leg["on"] for leg in saved["legs"]] == ["terrain", "network", "terrain", "network", "terrain"]
+    assert summary["coverage"]["network"] == "given"
     assert cli.main(args) == 0  # without --network: the walk stays on the cells, and costs more
     assert json.loads(capsys.readouterr().out)["effort_min"] > summary["effort_min"]
+    # prepare_network's info.json beside the network gives its sources' status.
+    (tmp_path / "info.json").write_text(json.dumps(NO_OSM))
+    assert cli.main(args + ["--network", str(network_path)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["coverage"]["network"] == {"dra": "available", "osm": "unavailable"}
+    assert summary["status"] == "incomplete_coverage" and any("(osm)" in w for w in summary["warnings"])
+    for wrong in ({"cache_key": "a grid's info"}, {"sources": ["dra"], "complete": True}):  # prepare_grid's; malformed
+        (tmp_path / "info.json").write_text(json.dumps(wrong))
+        with pytest.raises(SystemExit) as exit_:
+            cli.main(args + ["--network", str(network_path)])
+        assert exit_.value.code == 2
     with pytest.raises(SystemExit) as exit_:
         cli.main(args + ["--network", str(tmp_path / "missing.npz")])
     assert exit_.value.code == 2
@@ -203,7 +239,8 @@ def test_walk_without_native_says_how_to_install(no_native):
 
 # --- walk with a pedestrian network ---
 
-# Phase 1 (commit 4d179f6): status, effort and states settled per fixture with no network.
+# Phase 1 (commit 4d179f6): the search's outcome (engine.STATUS of search_status: coverage aside), effort
+# and states settled per fixture with no network.
 PHASE1 = {
     "flat": ("optimal", 3.0, 343),
     "slope_up": ("optimal", 9.567766221842076, 331),
@@ -237,7 +274,8 @@ def test_no_network_and_an_empty_network_keep_phase_1s_walks(name):
     case, params = FIXTURES[name](), defaults()
     for network in (None, Network.empty()):
         result = engine.walk(case.grid, params, case.source, case.goal, network=network)
-        assert (result.status, result.effort_min if result.legs else None, result.stats["expanded"]) == PHASE1[name]
+        outcome = engine.STATUS[result.stats["search_status"]]
+        assert (outcome, result.effort_min if result.legs else None, result.stats["expanded"]) == PHASE1[name]
         assert len(result.legs) <= 1 and result.stats["states"] == result.stats["cells"]
 
 
@@ -252,8 +290,10 @@ def _check_against_j0(case, params):
         if case.coverage_gap is not None:
             assert gap == case.coverage_gap
         assert result.status == ("incomplete_coverage" if gap else "infeasible") and not result.legs
+        _check_coverage(case, params, result)
         return result
-    assert result.status == "optimal" and result.effort_min == pytest.approx(j0_cost, rel=1e-9)
+    assert result.stats["search_status"] == "optimal" and result.effort_min == pytest.approx(j0_cost, rel=1e-9)
+    _check_coverage(case, params, result)
     states = result.stats["states"]
     assert states[0] == case.source and states[-1] == case.goal
     assert result.stats["cells"] == [s for s in states if isinstance(s, tuple)]
@@ -386,3 +426,69 @@ def test_start_equal_to_goal_gives_no_legs_and_empty_exports():
     assert result.status == "optimal" and result.legs == [] and result.effort_min == 0
     assert result.stats["cells"] == result.stats["states"] == [case.source]
     assert results.to_geojson(result)["features"] == [] and "<trk>" not in results.to_gpx(result)
+    edge = (case.source[0], 0)  # nothing beats a walk of cost 0, even on the grid's edge
+    result = engine.walk(case.grid, defaults(), edge, edge, network=case.network)
+    assert result.status == "optimal" and not result.warnings
+    assert (result.coverage["elevation_gap"], result.coverage["grid_edge"]) == (False, False)
+    assert reference.coverage(case.grid, defaults(), edge, edge, case.network) == {"elevation_gap": False, "grid_edge": False}
+
+
+# --- coverage ---
+
+def test_native_and_python_coverage_bounds_agree():
+    native = pytest.importorskip("least_effort_native")
+    from test_effort import NARROW
+    for p in (defaults(), NARROW):
+        args = (p.reference_pace_m_per_min, p.max_uphill_grade, p.max_downhill_grade, p.off_network_factor,
+                p.cross_slopes, p.cross_slope_factors)
+        assert native.min_effort_per_m(*args, p.surface_factors) == pytest.approx(effort.min_effort_per_m(p), rel=1e-15)
+        assert native.min_effort_per_m(*args) == pytest.approx(effort.min_effort_per_m(p, network=False), rel=1e-15)
+
+
+@pytest.mark.parametrize("name", COVERAGE_FIXTURES)
+def test_coverage_flags_match_j0_and_decide_the_status(name):
+    pytest.importorskip("least_effort_native")
+    factory, status, raised = COVERAGE_FIXTURES[name]
+    result = _check_against_j0(factory(), defaults())
+    assert result.status == status and result.legs  # an incomplete walk is kept
+    assert {k for k in (*FLAGS, "unknown_cells_on_path") if result.coverage[k]} == set(raised)
+
+
+LOADED = {"sources": {"dra": {"status": "available"}, "osm": {"status": "stale"}}, "complete": True}
+NO_OSM = {"sources": {"dra": {"status": "available"}, "osm": {"status": "unavailable"}}, "complete": False}
+
+
+def test_a_missing_network_source_leaves_the_answer_incomplete_with_and_without_a_walk():
+    pytest.importorskip("least_effort_native")
+    case = COVERAGE_FIXTURES["road_across_field"][0]()
+    walk = lambda **kw: engine.walk(case.grid, defaults(), case.source, case.goal, **kw)
+    loaded = walk(network=case.network, network_info=LOADED)
+    assert loaded.status == "optimal" and not loaded.warnings
+    assert loaded.coverage["network"] == {"dra": "available", "osm": "stale"}
+    missing = walk(network=case.network, network_info=NO_OSM)
+    assert missing.status == "incomplete_coverage" and missing.effort_min == loaded.effort_min
+    assert [leg.on for leg in missing.legs] == ["terrain", "network", "terrain"]
+    assert len(missing.warnings) == 1 and "(osm)" in missing.warnings[0]
+    off = walk(network_info=NO_OSM)  # terrain only by request: no source to miss
+    assert off.status == "optimal" and off.coverage["network"] == "off" and off.effort_min > loaded.effort_min
+    case = NETWORK_FIXTURES["crossing_barrier"]()
+    for info, status in ((LOADED, "infeasible"), (NO_OSM, "incomplete_coverage")):
+        result = engine.walk(case.grid, defaults(), case.source, case.goal, network=case.network, network_info=info)
+        assert result.status == status and not result.legs
+    exported = results.to_json(result)
+    assert exported["coverage"]["network"] == {"dra": "available", "osm": "unavailable"} and exported["warnings"]
+    assert results.to_geojson(result)["properties"]["coverage"] == result.coverage
+
+
+def test_a_limit_in_the_coverage_flood_is_reported_as_such():
+    pytest.importorskip("least_effort_native")
+    walk = lambda case, search=None: engine.walk(case.grid, defaults(), case.source, case.goal, search)
+    probe = walk(enclosed_goal((5, 193)))  # the same search (the goal alone), a flood that ends at once
+    assert probe.status == "incomplete_coverage" and probe.stats["expanded"] == 1
+    far = enclosed_goal((0, 0))
+    free = walk(far)
+    assert free.status == "incomplete_coverage" and free.stats["limit_phase"] is None
+    assert free.stats["peak_bytes"] > probe.stats["peak_bytes"]  # the flood's stack grew
+    stopped = walk(far, Search(memory_limit_mb=probe.stats["peak_bytes"] / 2**20))
+    assert (stopped.status, stopped.stats["limit"], stopped.stats["limit_phase"]) == ("limit", "memory", "coverage")
+    assert stopped.coverage["elevation_gap"] is None and not stopped.warnings

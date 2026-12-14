@@ -3,13 +3,13 @@
 Every movement is costed by `least_effort.validation.replay_walk` of its two states (built on
 `least_effort.effort`), so J0 shares nothing with the native engine. Candidate movements come from the 8
 neighbours of a cell, the network's edges and its connector list. `coverage_gap` is J0's verdict on a walk
-without a path: whether missing elevation might hide one.
+without a path: whether missing elevation might hide one; `coverage` its elevation_gap and grid_edge flags.
 """
 import heapq
 import math
 from collections import defaultdict
 
-from least_effort import validation
+from least_effort import effort, validation
 from least_effort.contract import BARRIER
 
 
@@ -77,10 +77,84 @@ def _needs_elevation(grid, a, b):
     return validation._height(grid, a) is None or validation._height(grid, b) is None
 
 
+def _void_move(grid, network, a, b):
+    """The candidate movement a -> b (cells, or nodes along an edge or a listed connector) is closed only by
+    missing elevation: a cell step as _needs_elevation; otherwise no barrier cell, and a node without a
+    height or a cell without elevation."""
+    cells = [s for s in (a, b) if isinstance(s, tuple)]
+    if len(cells) == 2:
+        return _needs_elevation(grid, a, b)
+    if any(grid.mask[cell] == BARRIER for cell in cells):
+        return False
+    return (any(math.isnan(network.node_z[s]) for s in (a, b) if isinstance(s, int))
+            or any(validation._height(grid, cell) is None for cell in cells))
+
+
+def _reach(grid, source, state, network, bound):
+    """L(s, x): the horizontal distance from the source cell's centre to a cell's centre (in cells x the
+    cell size) or a node's point, times the bound."""
+    if isinstance(state, tuple):
+        return grid.cell_m * math.hypot(state[0] - source[0], state[1] - source[1]) * bound
+    x, y = grid.centre(*source)
+    return math.hypot(network.nodes[state][0] - x, network.nodes[state][1] - y) * bound
+
+
+def reverse(grid, params, goal, network=None):
+    """Least effort to the goal cell from every state that can reach it (a full Dijkstra over reversed
+    movements; movements are symmetric as candidates, each costed in its own direction)."""
+    goal = tuple(goal)
+    if not validation.replay(grid, [goal], params).feasible:
+        return {}
+    by_node, by_cell = _moves(network)
+    key = lambda s: (1, s) if isinstance(s, int) else (0, *s)
+    dist, heap, done = {goal: 0.}, [(0., key(goal), goal)], set()
+    while heap:
+        cost, _, state = heapq.heappop(heap)
+        if state in done:
+            continue
+        done.add(state)
+        for prev in _successors(grid, state, by_node, by_cell):
+            if prev in done:
+                continue
+            step = _cost(grid, network, prev, state, params)
+            if cost + step < dist.get(prev, math.inf):
+                dist[prev] = cost + step
+                heapq.heappush(heap, (cost + step, key(prev), prev))
+    return dist
+
+
+def coverage(grid, params, source, goal, network=None):
+    """J0's coverage flags of a walk, from the definitions: None without a walk; False for source = goal
+    (nothing beats cost 0); else with cost = the source's least effort and L(s, x) = horizontal distance x
+    effort.min_effort_per_m (the network's classes only with a network), over the states v with dist[v] <= cost:
+    elevation_gap: v has a candidate movement from w closed only by missing elevation with dist[v] + L(s, w) < cost;
+    grid_edge: v is a cell on the grid's edge with dist[v] + (L(s, v) - cell_m x bound) < cost."""
+    source = tuple(source)
+    dist = reverse(grid, params, goal, network)
+    if source not in dist:
+        return {"elevation_gap": None, "grid_edge": None}
+    if source == tuple(goal):
+        return {"elevation_gap": False, "grid_edge": False}
+    cost, bound = dist[source], effort.min_effort_per_m(params, network is not None)
+    by_node, by_cell = _moves(network)
+    rows, cols = grid.shape
+    gap = edge = False
+    for v, d in dist.items():
+        if d > cost:
+            continue
+        for w in _successors(grid, v, by_node, by_cell):
+            if _void_move(grid, network, w, v) and d + _reach(grid, source, w, network, bound) < cost:
+                gap = True
+        if isinstance(v, tuple) and (v[0] in (0, rows - 1) or v[1] in (0, cols - 1)):
+            dist_m = grid.cell_m * math.hypot(v[0] - source[0], v[1] - source[1])
+            edge = edge or d + (dist_m - grid.cell_m) * bound < cost
+    return {"elevation_gap": bool(gap), "grid_edge": bool(edge)}
+
+
 def coverage_gap(grid, params, source, goal, network=None):
-    """For a walk without a path: True when the source would reach the goal if cells without elevation
-    were passable (the data may hide a path; the network's movements count as they are), False when
-    barriers, grade or the edge rule it out."""
+    """For a walk without a path: True when the source would reach the goal if what lacks elevation were
+    passable (movements closed only by missing elevation taken as open: the data may hide a path), False
+    when barriers, grade or the edge rule it out."""
     source, goal = tuple(source), tuple(goal)
     if grid.mask[source] == BARRIER:
         return False
@@ -91,9 +165,7 @@ def coverage_gap(grid, params, source, goal, network=None):
         for other in _successors(grid, state, by_node, by_cell):
             if other in seen:
                 continue
-            terrain = isinstance(state, tuple) and isinstance(other, tuple)
-            if (math.isfinite(_cost(grid, network, state, other, params))
-                    or (terrain and _needs_elevation(grid, state, other))):
+            if math.isfinite(_cost(grid, network, state, other, params)) or _void_move(grid, network, state, other):
                 seen.add(other)
                 todo.append(other)
     return goal in seen

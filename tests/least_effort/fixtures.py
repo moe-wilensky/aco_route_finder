@@ -282,6 +282,83 @@ NETWORK_FIXTURES |= {"crossing_barrier": lambda: crossing(barrier=True), "crossi
 NETWORK_FIXTURES |= {f"rough_{seed}_network": (lambda seed=seed: random_network(rough(seed), seed)) for seed in range(6)}
 
 
+# --- Coverage: a walk of 10 cells east through the middle of a 41 x 41 flat field, far enough from the
+# grid's edge that no walk leaving it could be cheaper (optimal); each variant adds one gap near the walk or
+# away from it. COVERAGE_FIXTURES: name -> (factory, the expected status, the flags set) ---
+
+def open_field(z=None, mask=None, cols=41):
+    return Case(grid(np.zeros((41, cols)) if z is None else z, mask), (20, 15), (20, 25), True)
+
+
+def void_row(offset):
+    """Cells without elevation along row 20 - offset, columns 10-30, beside the walk."""
+    z = np.zeros((41, 41))
+    z[20 - offset, 10:31] = np.nan
+    return open_field(z)
+
+
+def unknown_cell(row):
+    """One UNKNOWN cell in column 20 (the walk runs along row 20)."""
+    mask = np.zeros((41, 41), np.uint8)
+    mask[row, 20] = UNKNOWN
+    return open_field(mask=mask)
+
+
+def road_across_field():
+    """A road along the walk's row, from just west of the source to just east of the goal."""
+    return with_network(open_field(), [road([(143, -203), (267, -203)])])
+
+
+def nan_bridge_node():
+    """A bridge two rows north of the walk (y = -185, x 180-230, approach roads beyond) whose node at x = 210
+    lacks a height: bridges have no connectors, so only the bridge's edges border it."""
+    case = with_network(open_field(), _bridge_lines(-185, 180, 230))
+    case.network.node_z[np.flatnonzero((case.network.nodes == (210., -185.)).all(axis=1))] = np.nan
+    return case
+
+
+def nan_road(y):
+    """A road along y (x 170-240) none of whose nodes has a height: only connectors from cells border it."""
+    case = with_network(open_field(), [road([(170, y), (240, y)])])
+    case.network.node_z[:] = np.nan
+    return case
+
+
+def road_into_void():
+    """A road from row 19 (beside the walk) north into cell (17, 20), which lacks elevation and is ringed by
+    barriers: only the road's connector into it borders it (node heights set to 0; the DEM is NaN there)."""
+    z, mask = np.zeros((41, 41)), np.zeros((41, 41), np.uint8)
+    mask[16:19, 19:22] = BARRIER
+    mask[17, 20], z[17, 20] = 0, np.nan
+    case = with_network(open_field(z, mask), [road([(205, -198), (205, -174)])])
+    case.network.node_z[:] = 0.
+    return case
+
+
+COVERAGE_FIXTURES = {
+    "open_field": (open_field, "optimal", ()),
+    "void_beside": (lambda: void_row(2), "incomplete_coverage", ("elevation_gap",)),
+    "void_away": (lambda: void_row(8), "optimal", ()),
+    "edge_near": (lambda: open_field(cols=28), "incomplete_coverage", ("grid_edge",)),  # goal 2 cells from it
+    "unknown_on_path": (lambda: unknown_cell(20), "incomplete_coverage", ("unknown_cells_on_path",)),
+    "unknown_off_path": (lambda: unknown_cell(10), "optimal", ()),
+    "road_across_field": (road_across_field, "optimal", ()),
+    "nan_bridge_node": (nan_bridge_node, "incomplete_coverage", ("elevation_gap",)),
+    "nan_road_beside": (lambda: nan_road(-183), "incomplete_coverage", ("elevation_gap",)),
+    "nan_road_away": (lambda: nan_road(-53), "optimal", ()),
+    "road_into_void": (road_into_void, "incomplete_coverage", ("elevation_gap",)),
+}
+
+
+def enclosed_goal(source):
+    """A 201 x 201 flat grid whose goal (5, 195) is ringed by cells without elevation: the search settles the
+    goal alone and the coverage flood from the source decides."""
+    z = np.zeros((201, 201))
+    z[4:7, 194:197] = np.nan
+    z[5, 195] = 0.
+    return Case(grid(z), source, (5, 195), False, True)
+
+
 # --- A local area on disk for least_effort.geodata and the walk benchmark ---
 
 X0, Y0 = 450_000., 5_500_000.  # UTM 11N (EPSG:32611), the CRS aco_router picks at this longitude
