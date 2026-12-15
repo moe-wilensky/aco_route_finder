@@ -64,6 +64,29 @@ double connector_effort(const GridView& grid, const EffortParams& params, long r
 // 1e-6 relative margin) times the smallest surface factor (off-network or any network class given) and the
 // curve's smallest cross-slope factor, over the pace (least_effort.effort.min_effort_per_m).
 double min_effort_per_m(const EffortParams& params);
+// A lower bound on the effort (minutes) of any walk between two points `horizontal_m` apart (horizontally)
+// whose heights differ by `rise_m` (the second's less the first's; NaN: unknown):
+//     L(d, dz) = min over l >= d of l g(dz / l),
+// g the lower convex envelope of sqrt(1 + i^2) C(i) / C(0) over the feasible grades, on min_effort_per_m's grid
+// (1e-5 steps from the downhill limit, then the uphill limit), scaled as min_effort_per_m is. By Jensen's
+// inequality every walk of horizontal length l >= d and net rise dz costs at least l g(dz / l): every movement
+// costs at least its horizontal length times g of its grade times that scale. Without dz: d x min_effort_per_m.
+// The envelope is tabulated once (least_effort.effort.Bound computes the same).
+class EffortBound {
+public:
+    explicit EffortBound(const EffortParams& params);
+    double operator()(double horizontal_m, double rise_m) const;
+    double flat() const { return flat_; }  // min_effort_per_m
+
+private:
+    double envelope(double grade) const;  // unscaled, linear between the hull's vertices
+    std::vector<double> grade_, value_;   // the lower hull's vertices, grades increasing
+    double up_, down_;
+    double climb_grade_ = 0, climb_ratio_ = 0;      // the vertex with grade > 0 least in value / grade
+    double descent_grade_ = 0, descent_ratio_ = 0;  // the vertex with grade < 0 least in value / -grade
+    double surface_, cross_, pace_, flat_;
+};
+
 // The connector's 3D length in metres.
 double connector_length(const GridView& grid, long row, long col, double x, double y, double z);
 

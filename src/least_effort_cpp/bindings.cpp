@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,6 +73,34 @@ Array<T> empty(py::ssize_t columns = 0) {
     return columns ? Array<T>(std::vector<py::ssize_t>{0, columns}) : Array<T>(std::vector<py::ssize_t>{0});
 }
 
+least_effort::EffortParams effort_params(double pace_m_per_min, double max_uphill_grade, double max_downhill_grade,
+                                         double surface, const Curve& cross_slopes, const Curve& cross_slope_factors,
+                                         const Curve& surface_factors) {
+    least_effort::EffortParams params{pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                      vector(cross_slopes), vector(cross_slope_factors)};
+    params.surface_factors = vector(surface_factors);
+    return params;
+}
+
+// A reconstructed path's arrays into `out`: states, dist, cumulative_m, edges, length_m.
+void put_path(py::dict& out, const least_effort::Path& path) {
+    const auto count = static_cast<py::ssize_t>(path.states.size());
+    Array<std::int64_t> states(std::vector<py::ssize_t>{count});
+    Array<double> dist(std::vector<py::ssize_t>{count}), cumulative(std::vector<py::ssize_t>{count});
+    Array<std::int64_t> moved(std::vector<py::ssize_t>{static_cast<py::ssize_t>(path.edges.size())});
+    for (std::size_t k = 0; k < path.states.size(); ++k) {
+        states.mutable_at(k) = static_cast<std::int64_t>(path.states[k]);
+        dist.mutable_at(k) = path.dist[k];
+        cumulative.mutable_at(k) = path.cumulative_m[k];
+    }
+    for (std::size_t k = 0; k < path.edges.size(); ++k) moved.mutable_at(k) = path.edges[k];
+    out["states"] = states;
+    out["dist"] = dist;
+    out["cumulative_m"] = cumulative;
+    out["edges"] = moved;
+    out["length_m"] = path.length_m;
+}
+
 std::size_t index(const GridView& grid, const Cell& cell) {
     if (!grid.inside(cell.first, cell.second)) throw std::invalid_argument("source or goal lies outside the grid");
     return grid.index(cell.first, cell.second);
@@ -100,15 +129,32 @@ PYBIND11_MODULE(least_effort_native, m) {
         "min_effort_per_m",
         [](double pace_m_per_min, double max_uphill_grade, double max_downhill_grade, double surface,
            const Curve& cross_slopes, const Curve& cross_slope_factors, const Curve& surface_factors) {
-            least_effort::EffortParams params{pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
-                                              vector(cross_slopes), vector(cross_slope_factors)};
-            params.surface_factors = vector(surface_factors);
+            const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                              cross_slopes, cross_slope_factors, surface_factors);
             params.check();
             return least_effort::min_effort_per_m(params);
         },
         py::arg("pace_m_per_min"), py::arg("max_uphill_grade"), py::arg("max_downhill_grade"), py::arg("surface"),
         py::arg("cross_slopes").noconvert(), py::arg("cross_slope_factors").noconvert(),
         py::arg("surface_factors").noconvert() = empty<double>());
+    m.def(
+        "min_effort",
+        [](double pace_m_per_min, double max_uphill_grade, double max_downhill_grade, double surface,
+           const Curve& cross_slopes, const Curve& cross_slope_factors, const Curve& surface_factors,
+           const Curve& horizontal_m, const Curve& rise_m) {
+            const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                              cross_slopes, cross_slope_factors, surface_factors);
+            params.check();
+            if (horizontal_m.ndim() != 1 || rise_m.ndim() != 1 || horizontal_m.shape(0) != rise_m.shape(0))
+                throw std::invalid_argument("horizontal_m and rise_m must be 1-D and equally long");
+            const least_effort::EffortBound bound(params);
+            Array<double> out(std::vector<py::ssize_t>{horizontal_m.shape(0)});
+            for (py::ssize_t k = 0; k < horizontal_m.shape(0); ++k) out.mutable_at(k) = bound(horizontal_m.at(k), rise_m.at(k));
+            return out;
+        },
+        py::arg("pace_m_per_min"), py::arg("max_uphill_grade"), py::arg("max_downhill_grade"), py::arg("surface"),
+        py::arg("cross_slopes").noconvert(), py::arg("cross_slope_factors").noconvert(),
+        py::arg("surface_factors").noconvert(), py::arg("horizontal_m").noconvert(), py::arg("rise_m").noconvert());
     m.def(
         "walk",
         [](const Elevation& elevation, const MaskArray& mask, double cell_m, double pace_m_per_min,
@@ -121,9 +167,8 @@ PYBIND11_MODULE(least_effort_native, m) {
             GridView grid = view(elevation, mask, cell_m);
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
-            least_effort::EffortParams params{pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
-                                              vector(cross_slopes), vector(cross_slope_factors)};
-            params.surface_factors = vector(surface_factors);
+            const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                              cross_slopes, cross_slope_factors, surface_factors);
             const auto net = network_view(nodes, node_z, edges, edge_surface, edge_flags, connectors);
             const std::size_t s = index(grid, source), g = index(grid, goal);
             least_effort::Limits limits;
@@ -138,16 +183,6 @@ PYBIND11_MODULE(least_effort_native, m) {
                 r = least_effort::walk(grid, params, s, g, limits, net, graph, judge_edge);
                 if (r.status == least_effort::Status::kOptimal) path = least_effort::reconstruct(grid, graph, r, s, g);
             }
-            const auto count = static_cast<py::ssize_t>(path.states.size());
-            Array<std::int64_t> states(std::vector<py::ssize_t>{count});
-            Array<double> dist(std::vector<py::ssize_t>{count}), cumulative(std::vector<py::ssize_t>{count});
-            Array<std::int64_t> moved(std::vector<py::ssize_t>{static_cast<py::ssize_t>(path.edges.size())});
-            for (std::size_t k = 0; k < path.states.size(); ++k) {
-                states.mutable_at(k) = static_cast<std::int64_t>(path.states[k]);
-                dist.mutable_at(k) = path.dist[k];
-                cumulative.mutable_at(k) = path.cumulative_m[k];
-            }
-            for (std::size_t k = 0; k < path.edges.size(); ++k) moved.mutable_at(k) = path.edges[k];
             py::dict out;
             out["status"] = least_effort::status_name(r.status);
             out["limit"] = r.limit;
@@ -156,11 +191,7 @@ PYBIND11_MODULE(least_effort_native, m) {
             out["grid_edge"] = r.grid_edge;
             out["edge_join"] = r.edge_join;
             out["cost"] = r.cost;
-            out["states"] = states;
-            out["dist"] = dist;
-            out["cumulative_m"] = cumulative;
-            out["edges"] = moved;
-            out["length_m"] = path.length_m;
+            put_path(out, path);
             out["expanded"] = r.expanded;
             out["peak_bytes"] = r.peak_bytes;
             out["runtime_s"] = r.runtime_s;
@@ -175,6 +206,102 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true);
+
+    m.def(
+        "journey",
+        [](const Elevation& elevation, const MaskArray& mask, double cell_m, double pace_m_per_min,
+           double max_uphill_grade, double max_downhill_grade, double surface, const Curve& cross_slopes,
+           const Curve& cross_slope_factors, std::size_t goal, const Array<std::int64_t>& seed_state,
+           const Curve& seed_access, const Array<std::int32_t>& seed_comparison, std::size_t comparisons,
+           double time_limit_s, std::size_t max_expansions, std::size_t memory_limit_bytes, double origin_x,
+           double origin_y, const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
+           const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
+           const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
+           const Array<std::int64_t>& probe_states) {
+            GridView grid = view(elevation, mask, cell_m);
+            grid.origin_x = origin_x;
+            grid.origin_y = origin_y;
+            const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
+                                              cross_slopes, cross_slope_factors, surface_factors);
+            const auto net = network_view(nodes, node_z, edges, edge_surface, edge_flags, connectors);
+            const std::size_t probes = rows(probe_states, 0, "probe_states");
+            for (std::size_t k = 0; k < probes; ++k)
+                if (probe_states.at(k) < 0 ||
+                    static_cast<std::size_t>(probe_states.at(k)) >= grid.rows * grid.cols + net.node_count)
+                    throw std::invalid_argument("a probe state does not exist");
+            const std::size_t seeds = rows(seed_state, 0, "seed_state");
+            if (rows(seed_access, 0, "seed_access") != seeds || rows(seed_comparison, 0, "seed_comparison") != seeds)
+                throw std::invalid_argument("seed_state, seed_access and seed_comparison need one entry per seed");
+            std::vector<least_effort::Comparison> list(comparisons);
+            for (std::size_t k = 0; k < seeds; ++k) {
+                const auto c = seed_comparison.at(k);
+                if (c < 0 || static_cast<std::size_t>(c) >= comparisons || seed_state.at(k) < 0)
+                    throw std::invalid_argument("a seed names a comparison or state that does not exist");
+                list[static_cast<std::size_t>(c)].seeds.push_back(
+                    {static_cast<std::size_t>(seed_state.at(k)), seed_access.at(k)});
+            }
+            least_effort::Limits limits;
+            limits.time_limit_s = time_limit_s;
+            limits.max_expansions = max_expansions;
+            limits.memory_limit_bytes = memory_limit_bytes;
+            least_effort::JourneyResult r;
+            std::vector<least_effort::Path> paths(comparisons);
+            {
+                py::gil_scoped_release release;
+                least_effort::Graph graph;
+                r = least_effort::journey(grid, params, goal, list, limits, net, graph, judge_edge);
+                for (std::size_t k = 0; k < comparisons; ++k)
+                    if (r.comparisons[k].status == least_effort::Status::kOptimal) {
+                        const auto& seed = list[k].seeds[static_cast<std::size_t>(r.comparisons[k].seed)];
+                        paths[k] = least_effort::reconstruct(grid, graph, r.dist, r.next_dir, r.next_state, seed.state,
+                                                             goal);
+                    }
+            }
+            py::list results;
+            for (std::size_t k = 0; k < comparisons; ++k) {
+                const auto& c = r.comparisons[k];
+                py::dict one;
+                one["status"] = least_effort::status_name(c.status);
+                one["limit"] = c.limit;
+                one["limit_phase"] = c.limit_phase;
+                one["cost"] = c.cost;
+                one["seed"] = c.seed;
+                one["elevation_gap"] = c.elevation_gap;
+                one["grid_edge"] = c.grid_edge;
+                one["edge_join"] = c.edge_join;
+                put_path(one, paths[k]);
+                results.append(one);
+            }
+            // dist at the probe states (effort to the goal; past the last state settled, a tentative value no
+            // less than the true one; inf: not reached).
+            Array<double> probe_dist(std::vector<py::ssize_t>{static_cast<py::ssize_t>(probes)});
+            for (std::size_t k = 0; k < probes; ++k) {
+                const auto state = static_cast<std::size_t>(probe_states.at(k));
+                probe_dist.mutable_at(k) = state < r.dist.size() ? r.dist[state] : std::numeric_limits<double>::infinity();
+            }
+            py::dict out;
+            out["status"] = least_effort::status_name(r.status);
+            out["limit"] = r.limit;
+            out["limit_phase"] = r.limit_phase;
+            out["comparisons"] = results;
+            out["probe_dist"] = probe_dist;
+            out["expanded"] = r.expanded;
+            out["peak_bytes"] = r.peak_bytes;
+            out["runtime_s"] = r.runtime_s;
+            return out;
+        },
+        py::arg("elevation").noconvert(), py::arg("mask").noconvert(), py::arg("cell_m"), py::arg("pace_m_per_min"),
+        py::arg("max_uphill_grade"), py::arg("max_downhill_grade"), py::arg("surface"),
+        py::arg("cross_slopes").noconvert(), py::arg("cross_slope_factors").noconvert(), py::arg("goal"),
+        py::arg("seed_state").noconvert(), py::arg("seed_access").noconvert(), py::arg("seed_comparison").noconvert(),
+        py::arg("comparisons"), py::arg("time_limit_s"), py::arg("max_expansions") = 0,
+        py::arg("memory_limit_bytes") = 0, py::arg("origin_x") = 0.0, py::arg("origin_y") = 0.0,
+        py::arg("surface_factors").noconvert() = empty<double>(), py::arg("nodes").noconvert() = empty<double>(2),
+        py::arg("node_z").noconvert() = empty<double>(), py::arg("edges").noconvert() = empty<std::int32_t>(2),
+        py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
+        py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
+        py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
+        py::arg("probe_states").noconvert() = empty<std::int64_t>());
 
     m.def(
         "drive",
@@ -230,6 +357,15 @@ PYBIND11_MODULE(least_effort_native, m) {
             }
             Array<std::int64_t> path_edges(std::vector<py::ssize_t>{static_cast<py::ssize_t>(path.size())});
             for (std::size_t k = 0; k < path.size(); ++k) path_edges.mutable_at(k) = path[k];
+            // Labels for any vertex's path: the label settled first there, each label's parent and edge.
+            Array<std::int64_t> label(std::vector<py::ssize_t>{count});
+            for (std::size_t v = 0; v < r.label.size(); ++v) label.mutable_at(v) = r.label[v];
+            const auto labels = static_cast<py::ssize_t>(r.labels.size());
+            Array<std::int64_t> parent(std::vector<py::ssize_t>{labels}), edge(std::vector<py::ssize_t>{labels});
+            for (std::size_t k = 0; k < r.labels.size(); ++k) {
+                parent.mutable_at(k) = r.labels[k].parent;
+                edge.mutable_at(k) = r.labels[k].edge;
+            }
             py::dict out;
             out["status"] = least_effort::status_name(r.status);
             out["limit"] = r.limit;
@@ -239,6 +375,9 @@ PYBIND11_MODULE(least_effort_native, m) {
             out["metres"] = metres;
             out["labels"] = r.labels.size();
             out["path_edges"] = path_edges;
+            out["label"] = label;
+            out["label_parent"] = parent;
+            out["label_edge"] = edge;
             out["expanded"] = r.expanded;
             out["peak_bytes"] = r.peak_bytes;
             out["runtime_s"] = r.runtime_s;

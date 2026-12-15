@@ -55,13 +55,13 @@ struct SearchResult {
                                  // while it grows); walk: at least Graph::estimate_bytes (its build)
     double runtime_s = 0.0;
     // Coverage of a proven walk (kOptimal; both false otherwise and when source = goal, which nothing beats),
-    // over the states settled (all with dist <= cost), with L(s, x) = the horizontal distance from the
-    // source's centre to x times min_effort_per_m (params.surface_factors empty: no network, so the
-    // off-network factor alone).
+    // over the states settled (all with dist <= cost), with L(s, x) = EffortBound(params) of the horizontal
+    // distance from the source's centre to x and the rise between them (no height: the distance times
+    // min_effort_per_m; params.surface_factors empty: no network, so the off-network factor alone).
     // elevation_gap: a settled state v borders a movement closed only by missing elevation from w (a cell
     // without elevation or a node without a height) with dist[v] + L(s, w) < cost;
     bool elevation_gap = false;
-    // grid_edge: a settled cell e on the grid's edge has dist[e] + L(s, e) - cell_m * bound < cost, or a
+    // grid_edge: a settled cell e on the grid's edge has dist[e] + L(s, e) - cell_m * min_effort_per_m < cost, or a
     // settled vertex v on the grid's boundary (kBoundaryM) has dist[v] + L(s, v) < cost (a walk leaving the
     // grid might be cheaper).
     bool grid_edge = false;
@@ -86,7 +86,8 @@ inline constexpr std::int64_t kFromSourceState = -2;
 // hold an edge state, edge_join is set (the flood runs for that too, stopping at the first edge state when
 // g's region borders no missing elevation). graph: the network built with the same params on the same grid
 // (nullptr or a default Graph: none). judge_edge false (a fixed area: the walk may not leave the grid): no
-// grid_edge or edge_join, and no flood for them.
+// grid_edge or edge_join, and no flood for them. The journey search below with one comparison of one seed
+// (the source, access 0); L(s, x) is EffortBound's (elevation-aware).
 SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, std::size_t source,
                               std::size_t goal, const Limits& limits, const Graph* graph = nullptr,
                               bool judge_edge = true);
@@ -97,5 +98,72 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
 // empty network builds nothing (graph stays default-constructed).
 SearchResult walk(const GridView& grid, const EffortParams& params, std::size_t source, std::size_t goal,
                   Limits limits, const NetworkView& network, Graph& graph, bool judge_edge = true);
+
+// --- Journeys: one reverse search serving K comparisons ---
+
+// A walking start: a state (a cell, or N + a network vertex) and the effort spent reaching it (0 for the
+// walking origin; a drive and parking for a stop's pedestrian node).
+struct Seed {
+    std::size_t state;
+    double access = 0.0;
+};
+
+// The starts one journey may take (walk only: the origin alone). On equal cost the earlier seed wins.
+struct Comparison {
+    std::vector<Seed> seeds;
+};
+
+// Above this many seeds in all, seeds are found through a bitset over the states (counted in peak_bytes);
+// below it by a scan (not counted).
+inline constexpr std::size_t kInlineSeeds = 16;
+
+struct ComparisonResult {
+    Status status = Status::kExhausted;
+    const char* limit = "";
+    const char* limit_phase = "";
+    double cost = std::numeric_limits<double>::infinity();  // the least access + walk; finite when kOptimal
+    std::int64_t seed = -1;                                  // the winning seed's index (kOptimal)
+    // As SearchResult's, with L_k(x) = min over the comparison's seeds p of (access_p + L(p, x)), L the
+    // EffortBound, over the states settled with dist <= cost (none when cost is 0).
+    bool elevation_gap = false;
+    bool grid_edge = false;
+    bool edge_join = false;
+};
+
+struct JourneyResult {
+    // kLimit when a limit stopped the search or a coverage flood (comparisons not settled by then are kLimit
+    // with the same limit and phase), else kOptimal.
+    Status status = Status::kOptimal;
+    const char* limit = "";
+    const char* limit_phase = "";
+    std::size_t expanded = 0;
+    std::size_t peak_bytes = 0;  // as SearchResult's, plus the seed tables (above kInlineSeeds) and the
+                                 // coverage records of comparisons with several seeds
+    double runtime_s = 0.0;
+    std::vector<ComparisonResult> comparisons;
+    std::vector<double> dist;
+    std::vector<std::int8_t> next_dir;
+    std::vector<std::int64_t> next_state;
+};
+
+// Reverse Dijkstra from `goal` (a cell, or N + a vertex: a destination on the network) serving every
+// comparison at once. With d* the value popped, comparison k is resolved when its best (the least access_p +
+// dist[p] over its settled seeds) is below d* + the least access over its unsettled seeds, and its coverage
+// is complete when best <= d*: every cheaper journey would pass a state already settled. The search stops
+// when every comparison is both (or the heap empties: unreached comparisons are kExhausted, or
+// kIncompleteCoverage when a flood from their seeds over movements closed only by missing elevation meets
+// g's region; edge_join as for a walk). Ties: the earlier seed of a comparison. A comparison of one seed
+// evaluates its coverage flags as the search goes; others record the edge states and gap movements settled
+// and evaluate them at the end against their cost (O(records x seeds)). No comparisons: searches until the
+// heap is empty (kOptimal). Throws std::invalid_argument as reverse_dijkstra does, and for a seed or goal
+// outside the states, a comparison without seeds or an access that is negative or not finite.
+JourneyResult journey(const GridView& grid, const EffortParams& params, std::size_t goal,
+                      const std::vector<Comparison>& comparisons, const Limits& limits,
+                      const Graph* graph = nullptr, bool judge_edge = true);
+
+// journey() on a network graph built within the limits, as walk() does.
+JourneyResult journey(const GridView& grid, const EffortParams& params, std::size_t goal,
+                      const std::vector<Comparison>& comparisons, Limits limits, const NetworkView& network,
+                      Graph& graph, bool judge_edge = true);
 
 }  // namespace least_effort

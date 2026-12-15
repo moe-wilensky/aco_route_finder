@@ -363,23 +363,26 @@ void test_coverage() {
     Grid field(41, 41);
     auto r = reverse_dijkstra(field.view(), p, field.at(20, 15), field.at(20, 25), {});
     check(r.status == Status::kOptimal && !r.elevation_gap && !r.grid_edge, "an open field is covered");
-    Grid narrow(41, 28);  // the goal 2 cells from the east edge
+    Grid narrow(41, 28);  // the goal 2 cells from the east edge: level ground costs about twice the flat bound
     r = reverse_dijkstra(narrow.view(), p, narrow.at(20, 15), narrow.at(20, 25), {});
-    check(r.status == Status::kOptimal && r.grid_edge && !r.elevation_gap, "a walk near the grid's edge");
-    r = reverse_dijkstra(narrow.view(), p, narrow.at(20, 15), narrow.at(20, 25), {}, nullptr, false);
+    check(r.status == Status::kOptimal && !r.grid_edge && !r.elevation_gap, "two cells from the edge on level ground");
+    Grid edge(41, 26);  // the goal on the east edge
+    r = reverse_dijkstra(edge.view(), p, edge.at(20, 15), edge.at(20, 25), {});
+    check(r.status == Status::kOptimal && r.grid_edge && !r.elevation_gap, "a walk to the grid's edge");
+    r = reverse_dijkstra(edge.view(), p, edge.at(20, 15), edge.at(20, 25), {}, nullptr, false);
     check(r.status == Status::kOptimal && !r.grid_edge, "a fixed area does not judge the edge");
     Grid voided(41, 41);  // cells without elevation two rows beside the walk
     for (std::size_t col = 10; col <= 30; ++col) voided.z[voided.at(18, col)] = std::numeric_limits<float>::quiet_NaN();
     r = reverse_dijkstra(voided.view(), p, voided.at(20, 15), voided.at(20, 25), {});
     check(r.status == Status::kOptimal && r.elevation_gap && !r.grid_edge, "missing elevation beside the walk");
     // A road leaving the grid through a barrier column on its east edge (column 27 of 28): its boundary vertex
-    // (x = 280) is settled near the goal, which no edge cell is.
+    // (x = 280) is settled near the goal (column 26), which no edge cell is.
     Grid shore(41, 28);
     for (std::size_t row = 0; row < 41; ++row) shore.mask[shore.at(row, 27)] = kBarrier;
-    r = reverse_dijkstra(shore.view(), p, shore.at(20, 15), shore.at(20, 25), {});
+    r = reverse_dijkstra(shore.view(), p, shore.at(20, 16), shore.at(20, 26), {});
     check(r.status == Status::kOptimal && !r.grid_edge, "a barrier edge column is no way out");
     std::vector<double> nodes{255, -203, 260, -203, 270, -203, 280, -203}, z(4, 0.0);
-    std::vector<std::int32_t> edges{0, 1, 1, 2, 2, 3}, conns{1, 20, 26};
+    std::vector<std::int32_t> edges{0, 1, 1, 2, 2, 3}, conns{1, 20, 26};  // node 1 (x = 260) enters cell (20, 26)
     std::vector<std::int8_t> surface(3, 0);
     std::vector<std::uint8_t> flags(3, 0);
     EffortParams with_roads = p;
@@ -387,11 +390,11 @@ void test_coverage() {
     const NetworkView exit{nodes.data(), z.data(), 4, edges.data(), surface.data(), flags.data(), 3, conns.data(), 1};
     GridView shore_view = shore.view();
     const Graph leaving(shore_view, exit, with_roads);
-    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 15), shore.at(20, 25), {}, &leaving);
+    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 16), shore.at(20, 26), {}, &leaving);
     check(r.status == Status::kOptimal && r.grid_edge, "a road leaving the grid near the walk");
     nodes[6] = 279.0;  // stops a metre short of the boundary
     const Graph inside(shore_view, exit, with_roads);
-    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 15), shore.at(20, 25), {}, &inside);
+    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 16), shore.at(20, 26), {}, &inside);
     check(r.status == Status::kOptimal && !r.grid_edge, "a road ending inside the grid");
 
     Limits few;
@@ -443,6 +446,44 @@ void test_drive() {
     check(refused, "a start outside the network is refused");
 }
 
+void test_journey() {
+    const auto p = defaults();
+    const EffortBound bound(p);
+    const double flat = min_effort_per_m(p);
+    check(bound(0, 0) == 0 && near(bound(100, std::nan("")), 100 * flat), "the bound without heights");
+    check(bound(100, 0) > 1.9 * 100 * flat && bound(200, 0) >= bound(100, 0), "level ground costs more than flat");
+    check(bound(10, 30) == bound(30 / 0.45, 30), "too steep: as over the shortest feasible length");
+
+    Grid field(5, 20);
+    const auto walk_from = [&](std::size_t cell) {
+        return reverse_dijkstra(field.view(), p, cell, field.at(2, 19), {}).cost;
+    };
+    std::vector<Comparison> comparisons(5);
+    comparisons[0].seeds = {{field.at(2, 0), 0}};
+    comparisons[1].seeds = {{field.at(2, 0), 0}, {field.at(2, 15), 1.0}};
+    comparisons[2].seeds = {{field.at(2, 10), 100.0}, {field.at(2, 0), 0}};
+    comparisons[3].seeds = {{field.at(2, 5), 0}, {field.at(2, 5), 0}};
+    for (std::size_t col = 0; col < 17; ++col) comparisons[4].seeds.push_back({field.at(0, col), 100.0});
+    comparisons[4].seeds.push_back({field.at(4, 0), 0});
+    const auto r = journey(field.view(), p, field.at(2, 19), comparisons, {});
+    check(r.status == Status::kOptimal && r.comparisons.size() == 5, "a journey of five comparisons");
+    const auto& c = r.comparisons;
+    check(near(c[0].cost, walk_from(field.at(2, 0))) && c[0].seed == 0, "one seed is a walk");
+    check(near(c[1].cost, 1.0 + walk_from(field.at(2, 15))) && c[1].seed == 1, "a nearer seed with access");
+    check(near(c[2].cost, walk_from(field.at(2, 0))) && c[2].seed == 1, "a dear seed loses");
+    check(c[3].seed == 0, "equal seeds: the lower index");
+    check(near(c[4].cost, walk_from(field.at(4, 0))) && c[4].seed == 17, "more seeds than fit inline");
+    for (const auto& one : c) check(one.status == Status::kOptimal && !one.elevation_gap, "each comparison proven");
+    const auto path = reconstruct(field.view(), Graph{}, r.dist, r.next_dir, r.next_state, field.at(2, 15),
+                                  field.at(2, 19));
+    check(path.states.size() == 5 && near(path.dist.front(), c[1].cost - 1.0), "a seed's walk");
+    Limits one;
+    one.max_expansions = 1;
+    const auto limited = journey(field.view(), p, field.at(2, 19), comparisons, one);
+    check(limited.status == Status::kLimit, "a limit stops the journey");
+    for (const auto& x : limited.comparisons) check(x.status == Status::kLimit, "a limit leaves each comparison open");
+}
+
 int main() {
     test_checksum();
     test_step_effort();
@@ -450,6 +491,7 @@ int main() {
     test_network();
     test_coverage();
     test_drive();
+    test_journey();
     if (failures) return EXIT_FAILURE;
     std::puts("ok");
     return EXIT_SUCCESS;

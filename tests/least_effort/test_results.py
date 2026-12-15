@@ -21,7 +21,7 @@ def journey():
 def test_json_keeps_leg_order_and_total():
     out = to_json(journey())
     assert [(leg["order"], leg["kind"], leg["on"]) for leg in out["legs"]] == [
-        (0, "drive", "terrain"), (1, "walk", "terrain"), (2, "walk", "network")]
+        (0, "drive", "road"), (1, "walk", "terrain"), (2, "walk", "network")]
     assert out["effort_min"] == pytest.approx(5.)
     network = out["legs"][2]
     assert (network["sources"], network["surfaces"], network["water_crossings"]) == (
@@ -32,7 +32,7 @@ def test_json_keeps_leg_order_and_total():
 def test_geojson_is_wgs84_in_leg_order():
     features = to_geojson(journey())["features"]
     assert [(f["properties"]["kind"], f["properties"]["on"]) for f in features] == [
-        ("drive", "terrain"), ("walk", "terrain"), ("walk", "network")]
+        ("drive", "road"), ("walk", "terrain"), ("walk", "network")]
     assert features[2]["properties"]["sources"] == ["dra:7", "osm:way:9"]
     assert features[2]["properties"]["surfaces"] == {"good_road": 30.0, "maintained_trail": 10.0}
     lon, lat = features[0]["geometry"]["coordinates"][0]

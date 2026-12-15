@@ -174,7 +174,9 @@ class VehicleNetwork:
     tables, DriveParams); edge_flags: BRIDGE, TUNNEL, UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN bits;
     edge_sources: index into source_ids (-1: none). stops: (S, 3) int32 rows of (vertex, pedestrian node,
     PARKING_CONFIRMED or PARKING_UNCERTAIN): where a driver may leave the car for the pedestrian network.
-    parking: vertices of documented parking (vehicle.attach makes them confirmed stops).
+    parking: vertices of documented parking (vehicle.attach makes them confirmed stops). area: the road area
+    (xmin, ymin, xmax, ymax) its lines were clipped to (None: not clipped); a vertex on its boundary is where a
+    road leaves it.
     """
     nodes: np.ndarray
     edges: np.ndarray
@@ -186,6 +188,7 @@ class VehicleNetwork:
     edge_sources: np.ndarray | None = None
     stops: np.ndarray | None = None
     parking: np.ndarray | None = None
+    area: tuple | None = None
 
     def __post_init__(self):
         nodes = np.asarray(self.nodes, dtype=np.float64)
@@ -196,6 +199,11 @@ class VehicleNetwork:
         self.nodes = np.ascontiguousarray(nodes)
         self.edges = _integers(self.edges, "edges (node indices)", 0, len(self.nodes), columns=2)
         n = len(self.edges)
+        if self.area is not None:
+            self.area = tuple(float(v) for v in self.area)
+            if len(self.area) != 4 or not all(map(math.isfinite, self.area)) or not (
+                    self.area[0] < self.area[2] and self.area[1] < self.area[3]):
+                raise ValueError("area must be (xmin, ymin, xmax, ymax) with xmin < xmax and ymin < ymax")
         if self.length_m is None:
             self.length_m = np.hypot(*(self.nodes[self.edges[:, 1]] - self.nodes[self.edges[:, 0]]).T) if n else np.zeros(0)
         self.length_m = _array(self.length_m, np.float64, 1, "length_m")
@@ -228,14 +236,23 @@ class VehicleNetwork:
         np.savez_compressed(path, nodes=self.nodes, edges=self.edges, length_m=self.length_m,
                             edge_class=self.edge_class, edge_surface=self.edge_surface, edge_flags=self.edge_flags,
                             source_ids=np.array(self.source_ids, dtype=str), edge_sources=self.edge_sources,
-                            stops=self.stops, parking=self.parking)
+                            stops=self.stops, parking=self.parking,
+                            area=np.full(4, np.nan) if self.area is None else np.array(self.area))
 
     @classmethod
     def load(cls, path):
         with np.load(path, allow_pickle=False) as data:
+            area = data["area"] if "area" in data else np.full(4, np.nan)
             return cls(data["nodes"], data["edges"], data["length_m"], data["edge_class"], data["edge_surface"],
                        data["edge_flags"], data["source_ids"].tolist(), data["edge_sources"], data["stops"],
-                       data["parking"])
+                       data["parking"], None if np.isnan(area).any() else tuple(area.tolist()))
+
+    def with_parts(self, **parts):
+        """A copy with some fields replaced (the others shared)."""
+        values = {f: getattr(self, f) for f in ("nodes", "edges", "length_m", "edge_class", "edge_surface",
+                                                 "edge_flags", "source_ids", "edge_sources", "stops", "parking",
+                                                 "area")}
+        return VehicleNetwork(**(values | parts))
 
 
 @dataclass
@@ -266,7 +283,11 @@ class DriveParams:
 
     @classmethod
     def from_settings(cls, settings: Settings):
-        d = settings.drive
+        return cls.from_drive(settings.drive)
+
+    @classmethod
+    def from_drive(cls, d):
+        """From a settings.Drive section."""
         speeds = [[getattr(d, f"{surface}_speed_kmh")[name] for surface in ROAD_SURFACES] for name in ROAD_CLASSES]
         return cls(speeds, [getattr(d, f"{surface}_effort") for surface in ROAD_SURFACES], d.parking_min,
                    d.max_drive_km * 1000, d.max_drive_min)
@@ -289,12 +310,27 @@ class Drive:
     target: int | None = None
     path: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    # Labels of the search: per vertex the label of its arrival (-1: none), per label its parent label (-1: the
+    # start) and the edge from the parent's vertex.
+    label: np.ndarray | None = None
+    label_parent: np.ndarray | None = None
+    label_edge: np.ndarray | None = None
 
     def __post_init__(self):
         if self.status not in ("optimal", "limit"):
             raise ValueError(f"unknown drive status {self.status!r}")
         if self.policy not in POLICIES:
             raise ValueError(f"unknown policy {self.policy!r}")
+
+    def path_to(self, vertex):
+        """The edges of the arrival at `vertex` from the start, in order ([] at the start or where none is)."""
+        if self.label is None:
+            raise ValueError("this drive holds no labels")
+        edges, label = [], int(self.label[vertex])
+        while label >= 0 and self.label_parent[label] >= 0:
+            edges.append(int(self.label_edge[label]))
+            label = int(self.label_parent[label])
+        return edges[::-1]
 
 
 @dataclass
@@ -347,7 +383,7 @@ class EffortParams:
                    e.off_network_factor, curve[:, 0] / 100, curve[:, 1], [getattr(e, name) for name in SURFACE_FACTORS])
 
 
-LEG_ON = ("terrain", "network")
+LEG_ON = ("terrain", "network", "road")
 
 
 @dataclass
@@ -356,36 +392,58 @@ class Leg:
     network) or `on` the network (mapped roads and trails); neighbouring legs share their transfer point.
     A network leg names its `sources` (source ids, in the order walked), `surfaces` (metres along the
     ground by SURFACES class) and `water_crossings` (runs of edges over BARRIER cells without a bridge or
-    tunnel flag)."""
+    tunnel flag). A drive leg is `on` the road: its length is horizontal (VehicleNetwork.length_m), `time_min`
+    its driving minutes, `road_ids` the source ids driven (in order), `surfaces` metres by ROAD_SURFACES class,
+    `uncertain` and `direction_assumed` the runs [i, j] of coordinates (i to j) on edges with those flags."""
     kind: str  # "walk" or "drive"
     coordinates: list  # [(x, y), ...] in the grid's CRS
     effort_min: float
-    length_m: float  # along the ground (3D)
-    on: str = "terrain"
+    length_m: float  # walk: along the ground (3D); drive: horizontal
+    on: str | None = None  # default: "terrain" for a walk, "road" for a drive
     sources: list = field(default_factory=list)
     surfaces: dict = field(default_factory=dict)
     water_crossings: int = 0
+    time_min: float | None = None
+    road_ids: list = field(default_factory=list)
+    uncertain: list = field(default_factory=list)
+    direction_assumed: list = field(default_factory=list)
 
     def __post_init__(self):
         if self.kind not in ("walk", "drive"):
             raise ValueError(f"unknown leg kind {self.kind!r}")
+        if self.on is None:
+            self.on = "road" if self.kind == "drive" else "terrain"
         if self.on not in LEG_ON:
             raise ValueError(f"unknown leg surface {self.on!r}")
+        if (self.kind == "drive") != (self.on == "road"):
+            raise ValueError(f"a {self.kind} leg cannot be on {self.on!r}")
 
 
 @dataclass
 class Result:
-    """A journey. coverage (walks): `network` ("off", "given" or the status per source), `area` ("auto", or
-    "fixed" when the grid is the area the walk may use), and what a proven walk may depend on beyond the data
+    """A walk or a journey. coverage (walks): `network` ("off", "given" or the status per source), `area` ("auto",
+    or "fixed" when the grid is the area the walk may use), and what a proven walk may depend on beyond the data
     loaded: `unknown_cells_on_path`, `elevation_gap`, `grid_edge` (None without one; `grid_edge` also for an
     infeasible search: whether a walk outside the grid might join its ends; None in a fixed area); warnings
-    say so in words."""
+    say so in words. A journey's coverage adds `vehicle_sources` ("off", "given" or the status per source),
+    `road_edge` (a drive leaving the road area might be cheaper; None without driving) and `growth` (the area's
+    growth rounds; None until areas grow).
+
+    Journeys (engine.journey) also carry `parking` (where the drive ends: `point`, `penalty_min`, `parking`
+    "confirmed" or "uncertain", `stop` (VehicleNetwork.stops row), `vertex`, `node`; None without a drive),
+    `totals` (`driving_min`, `driving_km`, `effort` {`driving`, `parking`, `walking`}, `walk_m`), `endpoints`
+    (origin and destination, their offsets, `vehicle_access`) and, on the primary journey, `comparisons`
+    ({"walk_only": Result, "conservative": Result})."""
     status: str
     crs: str
     legs: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
     coverage: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    parking: dict | None = None
+    totals: dict = field(default_factory=dict)
+    endpoints: dict = field(default_factory=dict)
+    comparisons: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.status not in STATUSES:
@@ -393,4 +451,5 @@ class Result:
 
     @property
     def effort_min(self):
-        return sum(leg.effort_min for leg in self.legs)
+        """The legs' effort, and the parking penalty of a drive."""
+        return sum(leg.effort_min for leg in self.legs) + (self.parking["penalty_min"] if self.parking else 0.)

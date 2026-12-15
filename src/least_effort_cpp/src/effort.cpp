@@ -122,18 +122,94 @@ double connector_effort(const GridView& grid, const EffortParams& params, long r
     return straight_effort(params, horizontal, to_cell ? rise : -rise, params.surface);
 }
 
-double min_effort_per_m(const EffortParams& params) {
-    constexpr double kGradeStep = 1e-5, kMargin = 1e-6;
-    const double down = params.max_downhill_grade, up = params.max_uphill_grade;
-    const auto per_m = [](double i) { return std::sqrt(1 + i * i) * (minetti(i) / kMinetti[5]); };
-    double least = per_m(up);
-    const auto steps = static_cast<long>(std::floor((up + down) / kGradeStep));
-    for (long k = 0; k <= steps; ++k) least = std::min(least, per_m(-down + static_cast<double>(k) * kGradeStep));
+namespace {
+constexpr double kGradeStep = 1e-5, kMargin = 1e-6;
+
+double per_metre(double i) { return std::sqrt(1 + i * i) * (minetti(i) / kMinetti[5]); }
+
+double least_surface(const EffortParams& params) {
     double surface = params.surface;
     for (double f : params.surface_factors) surface = std::min(surface, f);
+    return surface;
+}
+
+double least_cross(const EffortParams& params) {
     double cross = params.cross_slope_factors.front();
     for (double f : params.cross_slope_factors) cross = std::min(cross, f);
-    return least * (1 - kMargin) * surface * cross / params.pace_m_per_min;
+    return cross;
+}
+}  // namespace
+
+double min_effort_per_m(const EffortParams& params) {
+    const double down = params.max_downhill_grade, up = params.max_uphill_grade;
+    double least = per_metre(up);
+    const auto steps = static_cast<long>(std::floor((up + down) / kGradeStep));
+    for (long k = 0; k <= steps; ++k) least = std::min(least, per_metre(-down + static_cast<double>(k) * kGradeStep));
+    return least * (1 - kMargin) * least_surface(params) * least_cross(params) / params.pace_m_per_min;
+}
+
+EffortBound::EffortBound(const EffortParams& params)
+    : up_(params.max_uphill_grade), down_(params.max_downhill_grade), surface_(least_surface(params)),
+      cross_(least_cross(params)), pace_(params.pace_m_per_min), flat_(min_effort_per_m(params)) {
+    // The grid's grades below the uphill limit, then the limit; the lower hull by Andrew's monotone chain.
+    const auto steps = static_cast<long>(std::floor((up_ + down_) / kGradeStep));
+    const auto add = [&](double x) {
+        const double y = per_metre(x);
+        while (grade_.size() >= 2) {
+            const std::size_t k = grade_.size();
+            const double cross = (grade_[k - 1] - grade_[k - 2]) * (y - value_[k - 2]) -
+                                 (value_[k - 1] - value_[k - 2]) * (x - grade_[k - 2]);
+            if (cross > 0) break;
+            grade_.pop_back();
+            value_.pop_back();
+        }
+        grade_.push_back(x);
+        value_.push_back(y);
+    };
+    for (long k = 0; k <= steps; ++k) {
+        const double x = -down_ + static_cast<double>(k) * kGradeStep;
+        if (x < up_) add(x);
+    }
+    add(up_);
+    double climb = kInf, descent = kInf;
+    for (std::size_t k = 0; k < grade_.size(); ++k) {
+        if (grade_[k] > 0 && value_[k] / grade_[k] < climb) {
+            climb = value_[k] / grade_[k];
+            climb_grade_ = grade_[k];
+        } else if (grade_[k] < 0 && value_[k] / -grade_[k] < descent) {
+            descent = value_[k] / -grade_[k];
+            descent_grade_ = grade_[k];
+        }
+    }
+    climb_ratio_ = climb;
+    descent_ratio_ = descent;
+}
+
+double EffortBound::envelope(double grade) const {
+    const auto it = std::upper_bound(grade_.begin(), grade_.end(), grade);
+    if (it == grade_.begin()) return value_.front();
+    if (it == grade_.end()) return value_.back();
+    const auto k = static_cast<std::size_t>(it - grade_.begin()) - 1;
+    if (grade == grade_[k]) return value_[k];
+    return value_[k] + (grade - grade_[k]) * (value_[k + 1] - value_[k]) / (grade_[k + 1] - grade_[k]);
+}
+
+double EffortBound::operator()(double horizontal_m, double rise_m) const {
+    if (!std::isfinite(rise_m)) return horizontal_m * flat_;
+    if (rise_m == 0 && horizontal_m <= 0) return 0.0;
+    // l g(dz / l) is convex in l: least at the shortest feasible length or at the optimal grade's.
+    double length = horizontal_m;
+    if (rise_m > 0) length = std::max(length, rise_m / up_);
+    if (rise_m < 0) length = std::max(length, -rise_m / down_);
+    double raw;
+    if (rise_m > 0 && rise_m / length > climb_grade_) {
+        raw = rise_m * climb_ratio_;
+    } else if (rise_m < 0 && rise_m / length < descent_grade_) {
+        raw = -rise_m * descent_ratio_;
+    } else {
+        raw = length * envelope(rise_m / length);
+    }
+    return raw * (1 - kMargin) * surface_ * cross_ / pace_;
 }
 
 double connector_length(const GridView& grid, long row, long col, double x, double y, double z) {

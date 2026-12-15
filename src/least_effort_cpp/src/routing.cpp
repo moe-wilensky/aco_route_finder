@@ -6,16 +6,17 @@
 
 namespace least_effort {
 
-Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& search, std::size_t source,
-                 std::size_t goal) {
+Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<double>& dist,
+                 const std::vector<std::int8_t>& next_dir, const std::vector<std::int64_t>& next_state,
+                 std::size_t source, std::size_t goal) {
     const std::size_t n = grid.size(), states = n + graph.vertices();
-    if (search.next_dir.size() != n || search.next_state.size() != graph.vertices() || search.dist.size() != states ||
-        source >= n || goal >= n)
-        throw std::logic_error("reconstruct: arrays or cells do not match the grid");
+    if (next_dir.size() != n || next_state.size() != graph.vertices() || dist.size() != states || source >= states ||
+        goal >= states)
+        throw std::logic_error("reconstruct: arrays or states do not match the grid and graph");
     Path path;
     std::size_t state = source;
     path.states.push_back(state);
-    path.dist.push_back(search.dist[state]);
+    path.dist.push_back(dist[state]);
     path.cumulative_m.push_back(0.0);
     while (state != goal) {
         if (path.states.size() > states) throw std::logic_error("reconstruct: the moves have a cycle");
@@ -23,7 +24,7 @@ Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& s
         double length;
         std::int64_t edge = -1;
         if (state < n) {
-            const int dir = search.next_dir[state];
+            const int dir = next_dir[state];
             const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
             if (dir >= 0 && dir < kDirections) {
                 if (!grid.inside(row + kDr[dir], col + kDc[dir]))
@@ -39,7 +40,7 @@ Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& s
             }
         } else {
             const std::size_t v = state - n;
-            const std::int64_t to = search.next_state[v];
+            const std::int64_t to = next_state[v];
             if (to < 0 || static_cast<std::size_t>(to) >= states)
                 throw std::logic_error("reconstruct: next_state does not lead to the goal");
             next = static_cast<std::size_t>(to);
@@ -62,7 +63,7 @@ Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& s
         path.length_m += length;
         state = next;
         path.states.push_back(state);
-        path.dist.push_back(search.dist[state]);
+        path.dist.push_back(dist[state]);
         path.cumulative_m.push_back(path.length_m);
         path.edges.push_back(edge);
     }

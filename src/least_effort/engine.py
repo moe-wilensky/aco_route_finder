@@ -1,10 +1,16 @@
 """Calls into the optional native engine (`least_effort_native`)."""
+import dataclasses
 import importlib
+import math
+import time
 
 import numpy as np
 
-from .contract import (BARRIER, POLICIES, SURFACES, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network,
-                       Result, TerrainGrid, VehicleNetwork)
+from . import settings as settings_module
+from . import vehicle as vehicles
+from .contract import (BARRIER, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, ROAD_SURFACES, SURFACES,
+                       UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
+                       VehicleNetwork)
 from .geodata import KNOWN
 from .network import edge_cell
 from .settings import Search
@@ -76,29 +82,52 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     return Result(status, grid.crs, legs=legs, stats=stats, coverage=coverage, warnings=warnings)
 
 
-def _coverage(grid, network, network_info, out, cells, fixed_area=False):
-    """(status, coverage, warnings) of a native walk's outcome. grid_edge: for a proven walk the native flag
-    (an edge cell or a boundary vertex close enough that a walk leaving the grid might be cheaper), for an
-    infeasible search its edge_join (both ends reach the grid's edge); None otherwise and in a fixed area."""
+def _sources(data, info):
+    """(sources, missing) of a network's info: "off" without the network, "given" without its info (taken as
+    complete), else the status per source and the sources not loaded."""
+    if data is None:
+        return "off", []
+    if info is None:
+        return "given", []
+    sources = {name: record.get("status") for name, record in info["sources"].items()}
+    missing = [name for name, state in sources.items() if state not in KNOWN]
+    if not info["complete"] and not missing:
+        missing = list(sources)
+    return sources, missing
+
+
+def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving=None):
+    """(status, coverage, warnings) of a native walk's outcome (or a journey comparison's). grid_edge: for a
+    proven walk the native flag (an edge cell or a boundary vertex close enough that a walk leaving the grid
+    might be cheaper), for an infeasible search its edge_join (both ends reach the grid's edge); None otherwise
+    and in a fixed area. driving (journeys only): {"sources", "missing", "road_edge", "outside"} of the
+    comparison's driving ("off", [] and None when it does not drive): coverage gains vehicle_sources, road_edge
+    and growth; `outside` (parking outside the grid and walking in might be cheaper: outside_stops) sets
+    grid_edge in an auto area."""
     status = STATUS[out["status"]]
-    if network is None:
-        sources, missing = "off", []
-    elif network_info is None:
-        sources, missing = "given", []
-    else:
-        sources = {name: record.get("status") for name, record in network_info["sources"].items()}
-        missing = [name for name, state in sources.items() if state not in KNOWN]
-        if not network_info["complete"] and not missing:
-            missing = list(sources)
+    sources, missing = _sources(network, network_info)
     walked = out["status"] == "optimal"  # the flags weigh a proven walk's cost; None otherwise
     edge = (None if fixed_area else bool(out["grid_edge"]) if walked
             else bool(out["edge_join"]) if out["status"] == "exhausted_infeasible" else None)
+    if driving is not None and driving.get("outside") and not fixed_area and out["status"] != "limit":
+        edge = True
     coverage = {"network": sources, "area": "fixed" if fixed_area else "auto",
                 "unknown_cells_on_path": sum(int(grid.mask[cell] == UNKNOWN) for cell in cells) if walked else None,
                 "elevation_gap": bool(out["elevation_gap"]) if walked else None, "grid_edge": edge}
+    road_edge = None
+    if driving is not None:
+        road_edge = None if out["status"] == "limit" else driving["road_edge"]
+        coverage |= {"vehicle_sources": driving["sources"], "road_edge": road_edge, "growth": None}
     warnings = []
     if missing and out["status"] != "limit":
         warnings.append(f"Network sources not loaded ({', '.join(missing)}): mapped roads or trails may be missing.")
+    if driving is not None and driving["missing"] and out["status"] != "limit":
+        missing = missing + driving["missing"]
+        warnings.append(f"Vehicle sources not loaded ({', '.join(driving['missing'])}): roads a car may use, gates "
+                        "or one-way rules may be missing.")
+    if road_edge:
+        warnings.append("The drive comes close enough to the road area's edge that a cheaper journey driving "
+                        "outside it cannot be ruled out: widen the road area.")
     if walked:
         if coverage["elevation_gap"]:
             warnings.append("Cells or network nodes without elevation lie close enough that a cheaper walk "
@@ -118,7 +147,7 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False):
         if edge:
             warnings.append("No walk exists within the grid, but both ends reach its edge: a walk outside it "
                             "cannot be ruled out: widen the area.")
-        if edge or missing:
+        if edge or missing or road_edge:
             status = "incomplete_coverage"
     return status, coverage, warnings
 
@@ -168,4 +197,302 @@ def drive(vehicle: VehicleNetwork, params: DriveParams, start, policy="primary",
              "expanded": out["expanded"], "labels": out["labels"], "peak_bytes": out["peak_bytes"],
              "runtime_s": out["runtime_s"]}
     return Drive("optimal" if out["status"] == "optimal" else "limit", policy, int(start), out["cost"], out["minutes"],
-                 out["metres"], None if target is None else int(target), [int(e) for e in out["path_edges"]], stats)
+                 out["metres"], None if target is None else int(target), [int(e) for e in out["path_edges"]], stats,
+                 out["label"], out["label_parent"], out["label_edge"])
+
+
+# --- Journeys: driving, parking and walking ---
+
+# The journeys engine.journey compares (the first is the result, the others its `comparisons`): primary drives
+# any road and parks at any stop; walk_only never drives; conservative uses no UNCERTAIN road and parks only
+# where parking is confirmed.
+COMPARISONS = ("primary", "walk_only", "conservative")
+POLICY = {"primary": "primary", "walk_only": None, "conservative": "conservative"}
+ROAD_BOUNDARY_M = 1e-6  # a vehicle vertex this close to the road area's boundary lies on it (a road leaves there)
+
+
+def drive_effort_per_m(params: DriveParams):
+    """The least driving effort (minutes) per metre of any road class and surface."""
+    return float(np.min(params.effort[None, :] * 0.06 / params.speed_kmh))
+
+
+def _runs(flags):
+    """Runs of consecutive True edges as [first coordinate, last coordinate] of the drive's polyline."""
+    runs, first = [], None
+    for k, on in enumerate(list(flags) + [False]):
+        if on and first is None:
+            first = k
+        elif not on and first is not None:
+            runs.append([first, k])
+            first = None
+    return runs
+
+
+def _drive_leg(vehicle, drive_, edges, vertex):
+    """The drive leg to `vertex` along `edges` (from drive_.start)."""
+    vertices = [drive_.start] + [int(vehicle.edges[e, 1]) for e in edges]
+    roads, surfaces = [], {}
+    for e in edges:
+        source = int(vehicle.edge_sources[e])
+        if source >= 0 and vehicle.source_ids[source] not in roads:
+            roads.append(vehicle.source_ids[source])
+        name = ROAD_SURFACES[vehicle.edge_surface[e]]
+        surfaces[name] = surfaces.get(name, 0.) + float(vehicle.length_m[e])
+    flags = [int(vehicle.edge_flags[e]) for e in edges]
+    return Leg("drive", [tuple(map(float, vehicle.nodes[v])) for v in vertices], float(drive_.cost[vertex]),
+               float(drive_.metres[vertex]), "road", surfaces=surfaces, time_min=float(drive_.minutes[vertex]),
+               road_ids=roads, uncertain=_runs([f & UNCERTAIN != 0 for f in flags]),
+               direction_assumed=_runs([f & DIRECTION_ASSUMED != 0 for f in flags]))
+
+
+def road_edge(vehicle, drive_, params: DriveParams, walk_per_m, goal_xy, cost):
+    """Whether a journey driving out of the road area might be cheaper than `cost` (infinite: none found): a
+    vertex on the area's boundary that the drive reaches (within its caps) at c_b with c_b + parking + its
+    distance to the goal x the least effort per metre of driving or walking (walk_per_m) below it. False for a
+    network not clipped to an area."""
+    if vehicle.area is None or not len(vehicle.nodes):
+        return False
+    xmin, ymin, xmax, ymax = vehicle.area
+    x, y = vehicle.nodes[:, 0], vehicle.nodes[:, 1]
+    reached = (((x <= xmin + ROAD_BOUNDARY_M) | (x >= xmax - ROAD_BOUNDARY_M) | (y <= ymin + ROAD_BOUNDARY_M)
+                | (y >= ymax - ROAD_BOUNDARY_M)) & np.isfinite(drive_.cost))
+    per_m = min(drive_effort_per_m(params), walk_per_m)
+    lower = drive_.cost + params.parking_min + np.hypot(x - goal_xy[0], y - goal_xy[1]) * per_m
+    return bool((lower[reached] < cost).any())
+
+
+def edge_states(grid, network):
+    """(states, points, slack) of the grid's edge states: the cells of its outer rows and columns (centres;
+    slack one cell at min_effort_per_m's rate, as the native grid_edge rule) and the network's nodes on its
+    boundary (within ROAD_BOUNDARY_M; slack 0). Slack is in cells (× cell_m × the rate by the caller)."""
+    rows, cols = grid.shape
+    rr, cc = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
+    outer = (rr == 0) | (cc == 0) | (rr == rows - 1) | (cc == cols - 1)
+    r, c = rr[outer], cc[outer]
+    states = r * cols + c
+    points = np.column_stack([grid.origin_x + (c + .5) * grid.cell_m, grid.origin_y - (r + .5) * grid.cell_m])
+    slack = np.ones(len(states))
+    if network is not None and len(network.nodes):
+        west, north = grid.origin_x, grid.origin_y
+        east, south = west + cols * grid.cell_m, north - rows * grid.cell_m
+        x, y = network.nodes[:, 0], network.nodes[:, 1]
+        on = ((x <= west + ROAD_BOUNDARY_M) | (x >= east - ROAD_BOUNDARY_M) | (y >= north - ROAD_BOUNDARY_M)
+              | (y <= south + ROAD_BOUNDARY_M))
+        nodes = np.flatnonzero(on)
+        states = np.concatenate([states, rows * cols + nodes])
+        points = np.vstack([points, network.nodes[nodes]])
+        slack = np.concatenate([slack, np.zeros(len(nodes))])
+    return states.astype(np.int64), points, slack
+
+
+def _segment_gap(points, a, b):
+    """Distances (len(a), len(points)) from each point to each segment a[i]-b[i]."""
+    d = b - a
+    length2 = np.maximum((d * d).sum(axis=1), 1e-300)[:, None]
+    t = np.clip(((points[None, :, 0] - a[:, None, 0]) * d[:, None, 0]
+                 + (points[None, :, 1] - a[:, None, 1]) * d[:, None, 1]) / length2, 0., 1.)
+    return np.hypot(a[:, None, 0] + t * d[:, None, 0] - points[None, :, 0],
+                    a[:, None, 1] + t * d[:, None, 1] - points[None, :, 1])
+
+
+def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m, points, dist, slack, cost):
+    """Whether parking outside the walk grid and walking in might beat `cost` (infinite: no journey found):
+    stops exist only inside the grid, but a car may stop on any road outside it (not highway or arterial,
+    bridge, tunnel or a gate's; conservative: no UNCERTAIN road) that the drive reaches. A walk from a point x
+    of such an edge u -> v enters the grid last at an edge state e (points, with `dist` its effort to the goal
+    within the grid and `slack` its allowance in cells) and costs at least walk_per_m × |x - e| (heights
+    outside are unknown) before it; driving to x costs at least the drive's effort at u. So: flagged when
+    D(u) + parking + walk_per_m × (the edge's distance to e − slack × cell_m) + dist[e] < cost for an edge
+    outside the grid's box and an edge state with dist[e] <= cost."""
+    from .contract import BRIDGE, GATE_UNKNOWN, ROAD_CLASSES, TUNNEL
+    keep = np.isfinite(dist) & (dist <= cost)
+    if not keep.any() or not len(vehicle.edges):
+        return False
+    points, dist, slack = points[keep], dist[keep], slack[keep] * grid.cell_m
+    rows, cols = grid.shape
+    west, north = grid.origin_x, grid.origin_y
+    east, south = west + cols * grid.cell_m, north - rows * grid.cell_m
+    a, b = vehicle.nodes[vehicle.edges[:, 0]], vehicle.nodes[vehicle.edges[:, 1]]
+    mid = (a + b) / 2
+    bad = GATE_UNKNOWN | BRIDGE | TUNNEL | (UNCERTAIN if policy == "conservative" else 0)
+    no_stop = [ROAD_CLASSES.index(name) for name in vehicles.NO_STOP_CLASSES]
+    tail = drive_.cost[vehicle.edges[:, 0]]
+    candidate = (np.isfinite(tail) & (vehicle.edge_flags & bad == 0) & ~np.isin(vehicle.edge_class, no_stop)
+                 & ((mid[:, 0] < west) | (mid[:, 0] > east) | (mid[:, 1] > north) | (mid[:, 1] < south)))
+    # Prune by the distance to the grid's box and the cheapest edge state.
+    box_gap = np.hypot(np.maximum(0, np.maximum(west - np.maximum(a[:, 0], b[:, 0]), np.minimum(a[:, 0], b[:, 0]) - east)),
+                       np.maximum(0, np.maximum(south - np.maximum(a[:, 1], b[:, 1]), np.minimum(a[:, 1], b[:, 1]) - north)))
+    least = float(np.min(dist - walk_per_m * slack))
+    candidate &= tail + params.parking_min + walk_per_m * box_gap + least < cost
+    edges = np.flatnonzero(candidate)
+    for chunk in range(0, len(edges), max(1, 2_000_000 // len(points))):
+        e = edges[chunk:chunk + max(1, 2_000_000 // len(points))]
+        gap = _segment_gap(points, a[e], b[e])
+        lower = tail[e][:, None] + params.parking_min + walk_per_m * (gap - slack[None, :]) + dist[None, :]
+        if (lower < cost).any():
+            return True
+    return False
+
+
+def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, vehicle: VehicleNetwork | None, origin,
+            destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
+            vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None):
+    """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
+    drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
+
+    1. Endpoints: a destination within drive_settings.destination_snap_m of a mapped line (an edge of `network`)
+       is moved onto it as a node (vehicle.snap_destination; a drive-only finish when a car may stop there),
+       else the goal is its cell. Driving is enabled when drive_settings.enabled and a road of `vehicle` lies
+       within origin_snap_m of the origin (vehicle.snap_origin; `origin_road_id` picks the line); the walking
+       origin is the origin's cell.
+    2. One native drive per policy (caps from drive_settings) gives each stop's access: its drive's effort plus
+       parking_min. A drive that hits a limit leaves its comparison at "limit".
+    3. One native reverse search from the goal serves the three comparisons, each a set of walking starts: the
+       origin's cell (access 0) and, when it drives, its policy's stops (conservative: confirmed parking only).
+    4. Results: the primary journey's Result with `comparisons` {"walk_only", "conservative"}; each has legs
+       (the drive, then the walk legs), `parking`, `totals`, `endpoints` and its own status and coverage
+       (network and vehicle sources, elevation_gap, grid_edge, road_edge); in an auto area grid_edge also
+       holds when parking on a road outside the grid and walking in might be cheaper (outside_stops).
+
+    search: limits shared by the drives and the walking search (time_limit_s is one deadline over all of them).
+    network_info, vehicle_info: the networks' info (their sources' status; None: taken as complete).
+    fixed_area: as walk's."""
+    search = search or Search()
+    drive_settings = drive_settings or settings_module.Drive()
+    dparams = DriveParams.from_drive(drive_settings)
+    started = time.monotonic()
+
+    def remaining():
+        left = search.time_limit_s - (time.monotonic() - started)
+        return dataclasses.replace(search, time_limit_s=max(left, 1e-9))
+
+    rows, cols = grid.shape
+    n = grid.elevation.size
+    origin, destination = tuple(map(float, origin)), tuple(map(float, destination))
+    cells = {}
+    for name, point in (("origin", origin), ("destination", destination)):
+        cell = grid.cell(*point)
+        if not (0 <= cell[0] < rows and 0 <= cell[1] < cols):
+            raise ValueError(f"the {name} {point} lies outside the grid")
+        cells[name] = cell
+    endpoints = {"origin": list(origin), "origin_cell": list(cells["origin"]), "destination": list(destination)}
+
+    # 1. Endpoints.
+    snap = None
+    if network is not None:
+        snap = vehicles.snap_destination(network, destination, drive_settings.destination_snap_m, vehicle)
+    if snap is not None:
+        network = snap.ped
+        vehicle = snap.vehicle if vehicle is not None else None
+        goal_state = n + snap.node
+        goal_xy = tuple(map(float, network.nodes[snap.node]))
+        endpoints |= {"destination_snapped": True, "destination_offset_m": snap.offset_m,
+                      "destination_point": list(goal_xy), "destination_line": snap.source_id,
+                      "destination_node": snap.node, "drive_only_stop": snap.stop}
+    else:
+        goal_state = cells["destination"][0] * cols + cells["destination"][1]
+        goal_xy = grid.centre(*cells["destination"])
+        endpoints |= {"destination_snapped": False, "destination_cell": list(cells["destination"])}
+    start = None
+    if not drive_settings.enabled:
+        access = "disabled"
+    elif vehicle is None or not len(vehicle.edges):
+        access = "no_vehicle_network"
+    else:
+        car = vehicles.snap_origin(vehicle, origin, drive_settings.origin_snap_m, origin_road_id)
+        if car is None:
+            access = "no_road"
+        else:
+            vehicle, start, access = car.vehicle, car.vertex, "road"
+            endpoints |= {"car_start": list(map(float, vehicle.nodes[start])), "origin_offset_m": car.offset_m,
+                          "origin_road": car.source_id}
+    endpoints["vehicle_access"] = access
+    if access == "no_road":
+        endpoints["vehicle_note"] = (f"No drivable road within {drive_settings.origin_snap_m:g} m of the origin: "
+                                     "every journey walks from it.")
+
+    # 2. Drives.
+    drives = {}
+    if start is not None:
+        for policy in POLICIES:
+            drives[policy] = drive(vehicle, dparams, start, policy, remaining())
+
+    # 3. Seeds and the one walking search.
+    origin_state = cells["origin"][0] * cols + cells["origin"][1]
+    plans = {}
+    for name in COMPARISONS:
+        seeds = [(origin_state, 0., None)]
+        d = drives.get(POLICY[name])
+        if d is not None and network is not None:
+            for row, (v, node, parking) in enumerate(vehicle.stops.tolist()):
+                if POLICY[name] == "conservative" and parking != PARKING_CONFIRMED:
+                    continue
+                if math.isfinite(d.cost[v]):
+                    seeds.append((n + node, float(d.cost[v]) + dparams.parking_min, row))
+        plans[name] = seeds
+    net = network if network is not None else Network.empty()
+    probes, probe_points, probe_slack = edge_states(grid, network)
+    if fixed_area or not drives:  # outside_stops needs the edge states' dist only for driving in an auto area
+        probes, probe_points, probe_slack = probes[:0], probe_points[:0], probe_slack[:0]
+    seed_rows = [(state, access_, k) for k, name in enumerate(COMPARISONS) for state, access_, _ in plans[name]]
+    out = native().journey(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
+                           params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
+                           params.cross_slopes, params.cross_slope_factors, int(goal_state),
+                           np.array([r[0] for r in seed_rows], np.int64), np.array([r[1] for r in seed_rows], np.float64),
+                           np.array([r[2] for r in seed_rows], np.int32), len(COMPARISONS), remaining().time_limit_s,
+                           search.max_expansions, int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
+                           params.surface_factors if network is not None else np.zeros(0),
+                           net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
+                           not fixed_area, probes)
+
+    # 4. Results.
+    vehicle_sources, vehicle_missing = _sources(vehicle, vehicle_info)
+    from .effort import min_effort_per_m
+    walk_per_m = min_effort_per_m(params, network is not None)
+    results = {}
+    for k, name in enumerate(COMPARISONS):
+        c = dict(out["comparisons"][k])
+        d = drives.get(POLICY[name])
+        stats = {"journey": name, "search_status": c["status"], "limit": c["limit"] or None,
+                 "limit_phase": c["limit_phase"] or None, "expanded": out["expanded"], "peak_bytes": out["peak_bytes"],
+                 "runtime_s": out["runtime_s"], "drive": d.stats if d is not None else None}
+        if d is not None and d.status == "limit":  # stops the drive did not settle may be cheaper: not proven
+            c["status"] = "limit"
+            stats |= {"search_status": "limit", "limit": d.stats["limit"], "limit_phase": "drive"}
+        walked = c["status"] == "optimal"
+        states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in c["states"]] if walked else []
+        stats |= {"cells": [s for s in states if isinstance(s, tuple)], "states": states}
+        legs, parking = [], None
+        if walked:
+            _, access_, row = plans[name][c["seed"]]
+            stats |= {"seed": c["seed"], "stop": row}
+            if row is not None:
+                v, node, klass = (int(x) for x in vehicle.stops[row])
+                path = d.path_to(v)
+                legs.append(_drive_leg(vehicle, d, path, v))
+                stats["drive_edges"] = path
+                parking = {"point": list(map(float, vehicle.nodes[v])), "penalty_min": dparams.parking_min,
+                           "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain", "stop": row,
+                           "vertex": v, "node": node}
+            legs += _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
+        driving = {"sources": "off", "missing": [], "road_edge": None}
+        if d is not None:
+            driving = {"sources": vehicle_sources, "missing": vehicle_missing,
+                       "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["cost"]),
+                       "outside": not fixed_area and outside_stops(
+                           grid, vehicle, d, dparams, POLICY[name], walk_per_m, probe_points, out["probe_dist"],
+                           probe_slack, c["cost"])}
+        status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
+        totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
+        if walked:
+            drove = [leg for leg in legs if leg.kind == "drive"]
+            walks = [leg for leg in legs if leg.kind == "walk"]
+            totals = {"driving_min": sum(leg.time_min for leg in drove), "driving_km": sum(leg.length_m for leg in drove) / 1000,
+                      "effort": {"driving": sum(leg.effort_min for leg in drove),
+                                 "parking": parking["penalty_min"] if parking else 0.,
+                                 "walking": sum(leg.effort_min for leg in walks)},
+                      "walk_m": sum(leg.length_m for leg in walks)}
+        results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))
+    primary = results["primary"]
+    primary.comparisons = {name: results[name] for name in COMPARISONS[1:]}
+    return primary

@@ -287,8 +287,14 @@ NETWORK_FIXTURES |= {f"rough_{seed}_network": (lambda seed=seed: random_network(
 # grid's edge that no walk leaving it could be cheaper (optimal); each variant adds one gap near the walk or
 # away from it. COVERAGE_FIXTURES: name -> (factory, the expected status, the flags set) ---
 
-def open_field(z=None, mask=None, cols=41):
-    return Case(grid(np.zeros((41, cols)) if z is None else z, mask), (20, 15), (20, 25), True)
+def open_field(z=None, mask=None, cols=41, source=(20, 15), goal=(20, 25)):
+    return Case(grid(np.zeros((41, cols)) if z is None else z, mask), source, goal, True)
+
+
+def edge_up_slope():
+    """A 41 x 28 field rising 1 m a cell (10%) to the east, the goal 2 cells from the east edge: the flat bound
+    (Phase 2) flags the edge, the elevation-aware one sees that a walk out over the rise costs more."""
+    return open_field(np.tile(np.arange(28.), (41, 1)), cols=28)
 
 
 def void_row(offset):
@@ -337,19 +343,24 @@ def road_into_void():
 
 
 def road_off_edge(end_x=300.):
-    """A 41 x 28 field whose east edge column (27) is a river; a road east along the goal's row (y = -203) from
-    x = 252, across the river and out of the grid at x = 280 (end_x past it; 279: it ends a metre short): no
-    edge cell lies near the walk, but the road's boundary vertex does."""
+    """A 41 x 28 field whose east edge column (27) is a river; the walk from (20, 16) to (20, 26) beside it; a
+    road east along the goal's row (y = -203) from x = 252, across the river and out of the grid at x = 280
+    (end_x past it; 279: it ends a metre short): no edge cell lies near enough the walk, but the road's boundary
+    vertex does."""
     mask = np.zeros((41, 28), np.uint8)
     mask[:, 27] = BARRIER
-    return with_network(open_field(np.zeros((41, 28)), mask, cols=28), [road([(252, -203), (end_x, -203)])])
+    field = open_field(np.zeros((41, 28)), mask, cols=28, source=(20, 16), goal=(20, 26))
+    return with_network(field, [road([(252, -203), (end_x, -203)])])
 
 
 COVERAGE_FIXTURES = {
     "open_field": (open_field, "optimal", ()),
     "void_beside": (lambda: void_row(2), "incomplete_coverage", ("elevation_gap",)),
     "void_away": (lambda: void_row(8), "optimal", ()),
-    "edge_near": (lambda: open_field(cols=28), "incomplete_coverage", ("grid_edge",)),  # goal 2 cells from it
+    # The goal 2 cells from the edge: level ground costs about twice the flat bound, so no walk out is cheaper.
+    "edge_near": (lambda: open_field(cols=28), "optimal", ()),
+    "edge_at_goal": (lambda: open_field(cols=26), "incomplete_coverage", ("grid_edge",)),  # the goal on it
+    "edge_up_slope": (edge_up_slope, "optimal", ()),
     "unknown_on_path": (lambda: unknown_cell(20), "incomplete_coverage", ("unknown_cells_on_path",)),
     "unknown_off_path": (lambda: unknown_cell(10), "optimal", ()),
     "road_across_field": (road_across_field, "optimal", ()),
@@ -681,4 +692,176 @@ VEHICLE_FIXTURES = {
     "junction_budget_uncapped": lambda: junction_budget(0.), "access_policies": access_policies, "one_way": one_way,
     "osm_transfer": osm_transfer, "gate_on_the_main_road": gate_on_the_main_road, "parking_classes": parking_classes, "origin_snap": origin_snap,
     "equal_effort": equal_effort,
+}
+
+
+# --- Journeys: drive, park, walk. Roads are DRA-like lines, each with its pedestrian twin where walkers may use
+# it; the car starts at S (15, -160), 15 m south of the origin cell (14, 1) of a 15 x 120 field (x 0..1200,
+# y 0..-150), unless a case says otherwise. JOURNEY_FIXTURES: name -> factory of a JourneyCase ---
+
+from least_effort.settings import Drive  # noqa: E402
+
+S = (15., -160.)
+ORIGIN = (15., -145.)
+GOAL = (1105., -55.)  # cell (5, 110)
+
+
+@dataclass
+class JourneyCase:
+    grid: TerrainGrid
+    ped: object  # contract.Network
+    vehicle: VehicleNetwork
+    origin: tuple
+    destination: tuple
+    drive: Drive
+    expect: dict  # what the case is about: e.g. {"primary": "dra:B"} (a road the primary drive takes)
+
+
+def journey_drive(**values):
+    """Default drive settings with some changed (caps off unless given)."""
+    out = Drive()
+    out.max_drive_km = 0.
+    for name, value in values.items():
+        setattr(out, name, value)
+    out.validate()
+    return out
+
+
+def journey_case(roads, destination=GOAL, z=None, origin=ORIGIN, area=AREA, osm=None, expect=None, mask=None,
+                 **drive):
+    """roads: (source, points, road_class, surface, kind) on a field of z (default flat 15 x 120) and mask."""
+    g = grid(np.zeros((15, 120)) if z is None else z, mask)
+    lines, walk = [], []
+    for source, points, cls, surface, kind in roads:
+        lines.append(road_line(source, points, cls, surface, kind))
+        ped_kind = networks.classify_dra(kind, cls, surface)
+        if ped_kind is not None:
+            walk.append(networks.Line(source, np.asarray(points, float), ped_kind[0], bridge=ped_kind[1]))
+    ped = networks.build(walk, g, SMOOTHING_M)
+    built, _ = vehicles.build(lines, area, g, ped, osm)
+    built, ped = vehicles.attach(built, ped)
+    return JourneyCase(g, ped, built, origin, destination, journey_drive(**drive), expect or {})
+
+
+def paved(source, points):
+    return source, points, "local", "paved", "road"
+
+
+def competing_journeys(max_drive_min=0., z=None, mask=None, expect=None):
+    """Two drives to roads that end 50 m either side of the goal's column: A paved by y = -1600 (6010 m, 7.2 min,
+    effort 0.72), B a loose resource road by y = -1200 (3280 m, 4.92 min, effort 0.738). No cap: A; under
+    max_drive_min 6: only B arrives in time."""
+    expect = {"primary": "dra:A" if not max_drive_min else "dra:B"} | (expect or {})
+    return journey_case([paved("dra:A", [S, (-1000, -160), (-1000, -1600), (1055, -1600), (1055, -100)]),
+                         ("dra:B", [S, (600, -160), (600, -1200), (1155, -1200), (1155, -100)], "resource", "loose", "road")],
+                        z=z, mask=mask, max_drive_min=max_drive_min, expect=expect)
+
+
+def walled_origin(void=False):
+    """competing_journeys with column 5 a river (void: without elevation) from edge to edge: no walk leaves the
+    origin's side, so walk_only is exhausted: both its ends reach the grid's edge (incomplete in an auto area);
+    without elevation the flood would join them (incomplete either way). The drives cross on the roads."""
+    z, mask = np.zeros((15, 120)), np.zeros((15, 120), np.uint8)
+    if void:
+        z[:, 5] = np.nan
+    else:
+        mask[:, 5] = BARRIER
+    return competing_journeys(z=z, mask=mask, expect={"walk_only": "exhausted"})
+
+
+def gap_by_stop():
+    """competing_journeys with cells without elevation in row 7, columns 112-118, beside the walk from A's
+    stops to the goal: the primary journey (a comparison of many seeds) borders the gap."""
+    z = np.zeros((15, 120))
+    z[7, 112:119] = np.nan
+    return competing_journeys(z=z, expect={"elevation_gap": True})
+
+
+def park_outside():
+    """A 40 x 120 field (y 0..-400), the destination (905, -205) 200 m from every edge but the east one. A road N
+    runs outside the grid (west of it, then 5 m north of its top edge) to (905, 5); the road into the grid, F,
+    comes up from the south to (1105, -305), 224 m from the destination. Parking on N and walking 210 m in
+    might be cheaper than any journey the grid holds: grid_edge, which no stop inside the grid sets."""
+    return journey_case([paved("dra:F", [S, (15, -450), (1105, -450), (1105, -305)]),
+                         paved("dra:N", [S, (-50, -160), (-50, 5), (905, 5)])], destination=(905., -205.),
+                        z=np.zeros((40, 120)), expect={"primary": "dra:F", "outside": True})
+
+
+def junction_journey(max_drive_km=3.5):
+    """A (paved, 3000 m) reaches J (1105, -1100) cheaper than B (loose resource, 2030 m), but the road JP on to the
+    grid (J -> (1105, -100), its first stop 950 m on) is out of A's reach under max_drive_km 3.5: the journey
+    drives B; without the cap A."""
+    return journey_case([paved("dra:A", [S, (15, -1585), (1105, -1585), (1105, -1100)]),
+                         ("dra:B", [S, (600, -160), (600, -1100), (1105, -1100)], "resource", "loose", "road"),
+                         paved("dra:JP", [(1105, -1100), (1105, -100)])],
+                        max_drive_km=max_drive_km, expect={"primary": "dra:B" if max_drive_km else "dra:A"})
+
+
+def expensive_first_stop():
+    """The road nearest the goal (N, ending 45 m from it) is a 100 km loop (effort about 12); a cheap road F
+    reaches the grid at x = 600 (about 500 m of walking): the search settles N's stops first but F wins."""
+    return journey_case([paved("dra:N", [S, (15, -50000), (1105, -50000), (1105, -100)]),
+                         paved("dra:F", [S, (600, -160), (600, -100)])], expect={"primary": "dra:F"})
+
+
+def road_behind_cliff():
+    """_cliff_grid (foot rows 0-6 at 0 m, top rows 7-14 at 20 m, a ramp in columns 24-29); the goal on the top
+    at (12, 3). Road A ends on the foot 60 m below the goal (a walk round by the ramp); road B reaches the top
+    from the east and ends 125 m from it. The car starts at (-30, -25), 35 m west of the origin (2, 0)."""
+    start = (-30., -25.)
+    return journey_case([paved("dra:A", [start, (-30, -65), (50, -65)]),
+                         paved("dra:B", [start, (-200, -25), (-200, -400), (400, -400), (400, -135), (160, -135)])],
+                        destination=(35., -125.), z=_cliff_grid().elevation, origin=(5., -25.),
+                        expect={"primary": "dra:B"})
+
+
+def drive_only(destination=(1109., -84.)):
+    """A paved road S -> (1105, -160) -> (1105, -60). A destination 4 m from it is moved onto it and a stop
+    made there: the journey ends with the drive (no walking). At (1120, -80), 15 m off, it is not."""
+    return journey_case([paved("dra:R", [S, (1105, -160), (1105, -60)])], destination=destination)
+
+
+def walk_wins():
+    """The goal 190 m east of the origin; a road S -> (225, -160) -> (225, -100) 20 m beside it: parking
+    (5 min) costs more than the walk."""
+    return journey_case([paved("dra:R", [S, (225, -160), (225, -100)])], destination=(205., -145.),
+                        expect={"primary": None})
+
+
+def no_road_near():
+    """walk_wins with the origin 200 m from the nearest road (origin_snap_m 50): every journey walks."""
+    return journey_case([paved("dra:R", [(215, -350), (1105, -350)])], destination=(205., -145.),
+                        expect={"primary": None, "vehicle_access": "no_road"})
+
+
+def journey_policies():
+    """Primary drives G (paved, 1180 m) through an OSM gate of unknown state at (500, -200); a rough resource
+    road R (uncertain, its stops' parking uncertain) also reaches the goal; conservative takes neither: it
+    drives the confirmed detour D by y = -3000 (6200 m)."""
+    roads = [paved("dra:G", [S, (15, -200), (1055, -200), (1055, -100)]),
+             ("dra:R", [S, (1105, -160), (1105, -100)], "resource", "rough", "road"),
+             paved("dra:D", [S, (-15, -160), (-15, -3000), (1155, -3000), (1155, -100)])]
+    osm = vehicles.OsmData([_osm_way([(15, -200), (1055, -200)], highway="unclassified")],
+                           [vehicles.OsmBarrier((500, -200), {"barrier": "gate"}, (0,))])
+    return journey_case(roads, osm=osm, expect={"primary": "dra:G", "conservative": "dra:D"})
+
+
+def road_area_edge(max_drive_km=0.):
+    """The road area ends at x = -1500 (box (-1500, -5000, 3000, 1000)); a road from S west leaves it there. A
+    drive out of the area might come back cheaper than parking and walking (road_edge), unless max_drive_km
+    (1.4) keeps the drive from reaching the boundary (1515 m from the start)."""
+    roads = [paved("dra:R", [S, (1105, -160), (1105, -100)]), paved("dra:W", [S, (-3000, -160)])]
+    return journey_case(roads, area=(-1500, -5000, 3000, 1000), max_drive_km=max_drive_km,
+                        expect={"road_edge": not max_drive_km})
+
+
+JOURNEY_FIXTURES = {
+    "competing": competing_journeys, "competing_cap": lambda: competing_journeys(6.),
+    "junction_budget": junction_journey, "junction_uncapped": lambda: junction_journey(0.),
+    "expensive_first_stop": expensive_first_stop, "road_behind_cliff": road_behind_cliff,
+    "drive_only": drive_only, "drive_only_off_line": lambda: drive_only((1120., -80.)),
+    "walk_wins": walk_wins, "no_road_near": no_road_near, "policies": journey_policies,
+    "road_area_edge": road_area_edge, "road_area_edge_capped": lambda: road_area_edge(1.4),
+    "walled_origin": walled_origin, "void_origin": lambda: walled_origin(void=True), "gap_by_stop": gap_by_stop,
+    "park_outside": park_outside,
 }

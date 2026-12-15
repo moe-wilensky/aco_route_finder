@@ -1,5 +1,10 @@
 """Result output: JSON, GeoJSON and GPX of ordered journey legs (one GPX track per leg; a walk without legs,
-start = goal, gives an empty FeatureCollection and a GPX without tracks)."""
+start = goal, gives an empty FeatureCollection and a GPX without tracks).
+
+A journey (a Result with `totals`, from engine.journey) exports the primary journey and each comparison: its
+features carry `journey` (primary, walk_only, conservative) and a Point feature marks its parking; its GPX tracks
+are named "<journey> <n> <drive|walk on ...>" and its parking is a waypoint. effort_min is None without a proven
+walk or journey (infeasible, a limit)."""
 from dataclasses import asdict
 from xml.sax.saxutils import escape
 
@@ -7,36 +12,81 @@ from pyproj import Transformer
 
 from .contract import Result
 
+PRIMARY = "primary"
+
+
+def _transform(result: Result):
+    return Transformer.from_crs(result.crs, "EPSG:4326", always_xy=True)
+
 
 def _wgs84(result: Result):
-    transform = Transformer.from_crs(result.crs, "EPSG:4326", always_xy=True)
+    transform = _transform(result)
     return [[transform.transform(x, y) for x, y in leg.coordinates] for leg in result.legs]
 
 
+def _effort(result: Result):
+    """The effort of a proven walk or journey (0 for start = goal), None without one (infeasible, a limit)."""
+    return result.effort_min if result.status == "optimal" or result.legs else None
+
+
+def _journeys(result: Result):
+    """(name, Result) of a journey and its comparisons; a walk alone as (None, result)."""
+    if not result.totals:
+        return [(None, result)]
+    return [(PRIMARY, result)] + list(result.comparisons.items())
+
+
 def to_json(result: Result):
-    return {"status": result.status, "crs": result.crs, "effort_min": result.effort_min,
-            "legs": [asdict(leg) | {"order": i} for i, leg in enumerate(result.legs)], "stats": result.stats,
-            "coverage": result.coverage, "warnings": result.warnings}
+    out = {"status": result.status, "crs": result.crs, "effort_min": _effort(result),
+           "legs": [asdict(leg) | {"order": i} for i, leg in enumerate(result.legs)], "stats": result.stats,
+           "coverage": result.coverage, "warnings": result.warnings}
+    if result.totals:
+        out |= {"parking": result.parking, "totals": result.totals, "endpoints": result.endpoints}
+    if result.comparisons:
+        out["comparisons"] = {name: to_json(other) for name, other in result.comparisons.items()}
+    return out
 
 
 def to_geojson(result: Result):
-    features = [{"type": "Feature",
-                 "geometry": {"type": "LineString", "coordinates": [list(p) for p in points]},
-                 "properties": {"order": i, "kind": leg.kind, "on": leg.on, "effort_min": leg.effort_min,
-                                "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces}}
-                for i, (leg, points) in enumerate(zip(result.legs, _wgs84(result)))]
-    return {"type": "FeatureCollection", "features": features,
-            "properties": {"status": result.status, "effort_min": result.effort_min, "coverage": result.coverage,
-                           "warnings": result.warnings}}
+    features = []
+    for name, one in _journeys(result):
+        tag = {} if name is None else {"journey": name}
+        for i, (leg, points) in enumerate(zip(one.legs, _wgs84(one))):
+            properties = tag | {"order": i, "kind": leg.kind, "on": leg.on, "effort_min": leg.effort_min,
+                                "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces}
+            if leg.kind == "drive":
+                properties |= {"time_min": leg.time_min, "road_ids": leg.road_ids, "uncertain": leg.uncertain,
+                               "direction_assumed": leg.direction_assumed}
+            features.append({"type": "Feature", "properties": properties,
+                             "geometry": {"type": "LineString", "coordinates": [list(p) for p in points]}})
+        if one.parking:
+            lon, lat = _transform(one).transform(*one.parking["point"])
+            features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                             "properties": tag | {"kind": "parking", "parking": one.parking["parking"],
+                                                  "penalty_min": one.parking["penalty_min"]}})
+    properties = {"status": result.status, "effort_min": _effort(result), "coverage": result.coverage,
+                  "warnings": result.warnings}
+    if result.totals:
+        properties |= {"totals": result.totals,
+                       "comparisons": {name: {"status": other.status, "effort_min": _effort(other),
+                                              "coverage": other.coverage, "warnings": other.warnings}
+                                       for name, other in result.comparisons.items()}}
+    return {"type": "FeatureCollection", "features": features, "properties": properties}
 
 
 def to_gpx(result: Result):
-    tracks = []
-    for i, (leg, points) in enumerate(zip(result.legs, _wgs84(result))):
-        pts = "".join(f'<trkpt lat="{lat:.7f}" lon="{lon:.7f}"/>' for lon, lat in points)
-        name = f"{i + 1} {leg.kind}" + (f" on {leg.on}" if leg.kind == "walk" else "")
-        tracks.append(f"<trk><name>{escape(name)}</name><type>{escape(leg.kind)}</type>"
-                      f"<trkseg>{pts}</trkseg></trk>")
+    waypoints, tracks = [], []
+    for name, one in _journeys(result):
+        prefix = "" if name is None else f"{name} "
+        if one.parking:
+            lon, lat = _transform(one).transform(*one.parking["point"])
+            waypoints.append(f'<wpt lat="{lat:.7f}" lon="{lon:.7f}"><name>{escape(prefix + "parking")}</name>'
+                             f'<type>parking</type></wpt>')
+        for i, (leg, points) in enumerate(zip(one.legs, _wgs84(one))):
+            pts = "".join(f'<trkpt lat="{lat:.7f}" lon="{lon:.7f}"/>' for lon, lat in points)
+            track = prefix + f"{i + 1} {leg.kind}" + (f" on {leg.on}" if leg.kind == "walk" else "")
+            tracks.append(f"<trk><name>{escape(track)}</name><type>{escape(leg.kind)}</type>"
+                          f"<trkseg>{pts}</trkseg></trk>")
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
             '<gpx version="1.1" creator="least_effort" xmlns="http://www.topografix.com/GPX/1/1">'
-            + "".join(tracks) + "</gpx>\n")
+            + "".join(waypoints) + "".join(tracks) + "</gpx>\n")

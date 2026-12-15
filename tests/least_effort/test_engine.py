@@ -499,7 +499,7 @@ def test_a_fixed_area_runs_no_flood_for_the_grids_edge():
 
 def test_a_fixed_area_does_not_judge_the_grids_edge():
     pytest.importorskip("least_effort_native")
-    for name in ("edge_near", "road_off_edge"):
+    for name in ("edge_at_goal", "road_off_edge"):
         case = COVERAGE_FIXTURES[name][0]()
         auto = engine.walk(case.grid, defaults(), case.source, case.goal, network=case.network)
         fixed = engine.walk(case.grid, defaults(), case.source, case.goal, network=case.network, fixed_area=True)

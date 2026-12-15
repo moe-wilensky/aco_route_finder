@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass, field
 
 from . import effort
-from .contract import BARRIER, DIRECTION_ASSUMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
+from .contract import BARRIER, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
 
 NEIGHBOURS = {(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)} - {(0, 0)}
 
@@ -571,4 +571,68 @@ def replay_drive(vehicle, edges, params, policy="primary", start=None):
             return fail(k, f"the drive passes max_drive_min ({out.minutes:.3f} > {params.max_drive_min:g})")
         if params.max_drive_m and out.metres > params.max_drive_m:
             return fail(k, f"the drive passes max_drive_km ({out.metres / 1000:.3f} > {params.max_drive_m / 1000:g})")
+    return out
+
+
+# --- Journeys: drive, park, walk ---
+
+TRANSFER_M = .01  # a stop's vehicle vertex and pedestrian node this close are one point
+
+
+@dataclass
+class JourneyReplay:
+    """A journey replayed: effort_min = the drive's effort + parking + the walk's effort (infinite when any part
+    fails, `reason` saying which)."""
+    feasible: bool
+    effort_min: float = 0.
+    drive: DriveReplay | None = None
+    parking_min: float = 0.
+    walk: WalkReplay | None = None
+    reason: str | None = None
+
+
+def replay_journey(grid, network, vehicle, params, drive_params, policy, states, drive_edges=None, start=None,
+                   stop=None, origin=None, goal=None):
+    """Replay a journey: the drive along `drive_edges` from vertex `start` (replay_drive under `policy`), the
+    transfer at row `stop` of vehicle.stops (its vertex where the drive ends, its node the walk's first state,
+    both at one point within TRANSFER_M; under the conservative policy its parking must be confirmed), charged
+    drive_params.parking_min, then the walk of `states` (replay_walk). drive_edges None: a walk only, which
+    must start at `origin` (a cell) when given. The walk must end at `goal` (a cell or a node index) when
+    given."""
+    out = JourneyReplay(feasible=True)
+
+    def fail(reason):
+        out.feasible, out.reason, out.effort_min = False, reason, math.inf
+        return out
+
+    states = list(states)
+    if not states:
+        return fail("the journey has no walk")
+    if goal is not None and _state(states[-1]) != _state(goal):
+        return fail(f"the walk ends at {states[-1]}, not at the goal {goal}")
+    if drive_edges is None and origin is not None and _state(states[0]) != _state(origin):
+        return fail(f"the walk starts at {states[0]}, not at the origin {origin}")
+    if drive_edges is not None and start is None:
+        return fail("a drive needs its start vertex")
+    if drive_edges is not None:
+        out.drive = replay_drive(vehicle, drive_edges, drive_params, policy, start)
+        if not out.drive.feasible:
+            return fail(f"drive: {out.drive.reason}")
+        end = out.drive.vertices[-1] if out.drive.vertices else int(start)
+        if stop is None or not 0 <= stop < len(vehicle.stops):
+            return fail(f"stop {stop} is not in the vehicle network")
+        vertex, node, parking = (int(v) for v in vehicle.stops[stop])
+        if vertex != end:
+            return fail(f"stop {stop} is at vertex {vertex}, the drive ends at {end}")
+        if not states or _state(states[0]) != node:
+            return fail(f"stop {stop} leads to node {node}, the walk starts at {states[0] if states else None}")
+        if math.hypot(*(vehicle.nodes[vertex] - network.nodes[node])) > TRANSFER_M:
+            return fail(f"stop {stop}: vertex {vertex} and node {node} are not one point")
+        if policy == "conservative" and parking != PARKING_CONFIRMED:
+            return fail(f"stop {stop}: its parking is not confirmed, which the conservative policy needs")
+        out.parking_min = float(drive_params.parking_min)
+    out.walk = replay_walk(grid, network, states, params)
+    if not out.walk.feasible:
+        return fail(f"walk: {out.walk.reason}")
+    out.effort_min = (out.drive.effort_min if out.drive else 0.) + out.parking_min + out.walk.effort_min
     return out
