@@ -109,8 +109,12 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         if (many) seed_bytes += seeds.size() * (sizeof(std::uint32_t) + 1 + sizeof(Spot));
     }
 
+    // Coverage: the bound L (its hull is part of the search's memory).
+    const bool judging = count > 0;
+    std::optional<EffortBound> bound;
+    if (judging) bound.emplace(params);
     const std::size_t base = net.bytes() + states * sizeof(double) + n * sizeof(std::int8_t) +
-                             vertices * sizeof(std::int64_t) + seed_bytes;
+                             vertices * sizeof(std::int64_t) + seed_bytes + (bound ? bound->bytes() : 0);
     const auto fits = [&](std::size_t bytes) { return limits.memory_limit_bytes == 0 || bytes <= limits.memory_limit_bytes; };
     const char* phase = "search";
     std::vector<Entry> heap;
@@ -121,6 +125,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     static_assert(sizeof(Record) == sizeof(Entry));
     const auto finish = [&] {
         out.runtime_s = elapsed();
+        out.gap_records = gap_records.size();
+        out.edge_records = edge_records.size();
         return std::move(out);
     };
     const auto stop = [&](const char* why) {
@@ -184,9 +190,6 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     };
 
     // Coverage: L(p, x) from a seed's spot to a state's; between cells the distance is cell_m x the offset.
-    const bool judging = count > 0;
-    std::optional<EffortBound> bound;
-    if (judging) bound.emplace(params);
     const double flat = judging ? bound->flat() : 0.0;
     const auto reach = [&](const Spot& from, const Spot& to) {
         const double horizontal =
@@ -277,6 +280,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             return;
         }
         const auto& seeds = comparisons[k].seeds;
+        const double began = elapsed();
         // dist + (L_k(x) - slack) < cost; seeds by access, none past one whose access alone fails (L >= 0).
         const auto cheaper = [&](const Record& record, double slack) {
             const Spot at = spot(record.state);
@@ -297,6 +301,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 result.grid_edge = true;
                 break;
             }
+        out.records_s += elapsed() - began;
     };
 
     if (standable_state(goal)) {

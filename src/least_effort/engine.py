@@ -295,7 +295,8 @@ def _segment_gap(points, a, b):
                     a[:, None, 1] + t * d[:, None, 1] - points[None, :, 1])
 
 
-def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m, points, dist, slack, cost):
+def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m, points, dist, slack, cost,
+                  record=None):
     """Whether parking outside the walk grid and walking in might beat `cost` (infinite: no journey found):
     stops exist only inside the grid, but a car may stop on any road outside it (not highway or arterial,
     bridge, tunnel or a gate's; conservative: no UNCERTAIN road) that the drive reaches. A walk from a point x
@@ -303,9 +304,12 @@ def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m
     within the grid and `slack` its allowance in cells) and costs at least walk_per_m × |x - e| (heights
     outside are unknown) before it; driving to x costs at least the drive's effort at u. So: flagged when
     D(u) + parking + walk_per_m × (the edge's distance to e − slack × cell_m) + dist[e] < cost for an edge
-    outside the grid's box and an edge state with dist[e] <= cost."""
+    outside the grid's box and an edge state with dist[e] <= cost. record (a dict): gets the check's size
+    (`edge_states` kept, `candidate_edges` after pruning, `pairs` = their product, an upper bound on the work)."""
     from .contract import BRIDGE, GATE_UNKNOWN, ROAD_CLASSES, TUNNEL
+    record = {} if record is None else record
     keep = np.isfinite(dist) & (dist <= cost)
+    record.update(edge_states=int(keep.sum()), candidate_edges=0, pairs=0)
     if not keep.any() or not len(vehicle.edges):
         return False
     points, dist, slack = points[keep], dist[keep], slack[keep] * grid.cell_m
@@ -325,6 +329,7 @@ def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m
     least = float(np.min(dist - walk_per_m * slack))
     candidate &= tail + params.parking_min + walk_per_m * box_gap + least < cost
     edges = np.flatnonzero(candidate)
+    record.update(candidate_edges=len(edges), pairs=len(edges) * len(points))
     for chunk in range(0, len(edges), max(1, 2_000_000 // len(points))):
         e = edges[chunk:chunk + max(1, 2_000_000 // len(points))]
         gap = _segment_gap(points, a[e], b[e])
@@ -476,12 +481,19 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            "vertex": v, "node": node}
             legs += _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
         driving = {"sources": "off", "missing": [], "road_edge": None}
+        # The coverage checks' size and time: the native search's records (judged per comparison of several
+        # seeds against each seed: records x seeds) and outside_stops (candidate edges x edge states).
+        check = {"seeds": len(plans[name]), "gap_records": out["gap_records"], "edge_records": out["edge_records"],
+                 "records_s": out["records_s"], "outside_stops": None}
         if d is not None:
+            outside = {}
+            at = time.monotonic()
+            found = not fixed_area and outside_stops(grid, vehicle, d, dparams, POLICY[name], walk_per_m, probe_points,
+                                                     out["probe_dist"], probe_slack, c["cost"], outside)
+            check["outside_stops"] = outside | {"s": time.monotonic() - at} if not fixed_area else None
             driving = {"sources": vehicle_sources, "missing": vehicle_missing,
-                       "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["cost"]),
-                       "outside": not fixed_area and outside_stops(
-                           grid, vehicle, d, dparams, POLICY[name], walk_per_m, probe_points, out["probe_dist"],
-                           probe_slack, c["cost"])}
+                       "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["cost"]), "outside": found}
+        stats["coverage_check"] = check
         status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
         totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
         if walked:

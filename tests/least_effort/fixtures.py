@@ -486,6 +486,48 @@ class Area:
                                                          osm_timestamp="2026-12-01T00:00:00Z", built_at=2.))
 
 
+    def write_road_tiles(self, roads, box, skip=(), retrieved_at=1.):
+        """Cache the Digital Road Atlas as least_effort.geodata.road_tiles reads it: the same (properties,
+        projected points) lines in every 10 km tile over `box` (projected), but the tiles in `skip` ((x, y)
+        tile indices: left unloaded)."""
+        import math
+
+        from aco_router import geodata
+        from rasterio.warp import transform_bounds
+
+        from least_effort.geodata import ROAD_TILE_M
+        features = [{"type": "Feature", "properties": props,
+                     "geometry": {"type": "LineString", "coordinates": [list(lonlat(x, y)) for x, y in points]}}
+                    for props, points in roads]
+        xmin, ymin, xmax, ymax = box
+        for x in range(math.floor(xmin / ROAD_TILE_M), math.ceil(xmax / ROAD_TILE_M)):
+            for y in range(math.floor(ymin / ROAD_TILE_M), math.ceil(ymax / ROAD_TILE_M)):
+                if (x, y) in skip:
+                    continue
+                part = (x * ROAD_TILE_M, y * ROAD_TILE_M, (x + 1) * ROAD_TILE_M, (y + 1) * ROAD_TILE_M)
+                bbox = transform_bounds("EPSG:32611", 4326, *part, densify_pts=21)
+                path = Path(self.settings.work_dir) / "layers" / (geodata.cache_key([geodata.LAYERS["roads"], bbox]) + ".json")
+                geodata.atomic_json(path, {"status": "available", "layer": geodata.LAYERS["roads"],
+                                           "retrieved_at": retrieved_at, "type": "FeatureCollection", "features": features})
+
+
+def write_extract(path, nodes, ways):
+    """An .osm.pbf: nodes (id, x, y, tags) at projected points, ways (id, node ids, tags)."""
+    import osmium
+    from osmium.osm.mutable import Node, Way
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with osmium.SimpleWriter(str(path)) as out:
+        for node_id, x, y, tags in nodes:
+            out.add_node(Node(id=node_id, location=lonlat(x, y), tags=tags))
+        for way_id, refs, tags in ways:
+            out.add_way(Way(id=way_id, nodes=list(refs), tags=tags))
+
+
+def dra(line_id, cls="local", surface="paved", kind="Road"):
+    """Digital Road Atlas properties of a line."""
+    return {"DIGITAL_ROAD_ATLAS_LINE_ID": line_id, "FEATURE_TYPE": kind, "ROAD_CLASS": cls, "ROAD_SURFACE": surface}
+
+
 def local_area(tmp_path):
     """A planar 10 m GeoTIFF DEM (900 x 500 m) and settings for a walk across it (a 790 x 400 m area); a
     lake ring between the endpoints with land north and south of it, cached by Area.write_layers."""
@@ -777,6 +819,23 @@ def gap_by_stop():
     return competing_journeys(z=z, expect={"elevation_gap": True})
 
 
+def ringed_goal(void=False):
+    """competing_journeys with the goal's cell (5, 110) ringed by barriers (void: by cells without elevation): no
+    walk reaches it, so every comparison is exhausted, the primary and conservative ones with several starts (the
+    origin and the stops). Barriers: infeasible (the goal's region holds no edge cell); without elevation the
+    flood from each comparison's starts meets the goal (incomplete_coverage)."""
+    z, mask = np.zeros((15, 120)), np.zeros((15, 120), np.uint8)
+    ring = (slice(4, 7), slice(109, 112))
+    if void:
+        z[ring] = np.nan
+        z[5, 110] = 0.
+    else:
+        mask[ring] = BARRIER
+        mask[5, 110] = 0
+    return competing_journeys(z=z, mask=mask, expect={name: "exhausted" for name in ("primary", "walk_only",
+                                                                                     "conservative")})
+
+
 def park_outside():
     """A 40 x 120 field (y 0..-400), the destination (905, -205) 200 m from every edge but the east one. A road N
     runs outside the grid (west of it, then 5 m north of its top edge) to (905, 5); the road into the grid, F,
@@ -863,5 +922,5 @@ JOURNEY_FIXTURES = {
     "walk_wins": walk_wins, "no_road_near": no_road_near, "policies": journey_policies,
     "road_area_edge": road_area_edge, "road_area_edge_capped": lambda: road_area_edge(1.4),
     "walled_origin": walled_origin, "void_origin": lambda: walled_origin(void=True), "gap_by_stop": gap_by_stop,
-    "park_outside": park_outside,
+    "park_outside": park_outside, "ringed_goal": ringed_goal, "void_ringed_goal": lambda: ringed_goal(void=True),
 }

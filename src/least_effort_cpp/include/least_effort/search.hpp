@@ -137,9 +137,13 @@ struct JourneyResult {
     const char* limit = "";
     const char* limit_phase = "";
     std::size_t expanded = 0;
-    std::size_t peak_bytes = 0;  // as SearchResult's, plus the seed tables (above kInlineSeeds) and the
-                                 // coverage records of comparisons with several seeds
+    std::size_t peak_bytes = 0;  // as SearchResult's, plus the seed tables (above kInlineSeeds), the coverage
+                                 // bound's hull and the coverage records of comparisons with several seeds
     double runtime_s = 0.0;
+    // The coverage check of comparisons with several seeds: records kept (gap movements, edge states) and the
+    // time spent judging them against each comparison's seeds (O(records x seeds)).
+    std::size_t gap_records = 0, edge_records = 0;
+    double records_s = 0.0;
     std::vector<ComparisonResult> comparisons;
     std::vector<double> dist;
     std::vector<std::int8_t> next_dir;

@@ -48,3 +48,8 @@ parking_match_m = 50
 # roads are loaded over the walk grid's box plus road_margin_m, growing up to max_road_margin_m
 road_margin_m = 10000
 max_road_margin_m = 60000
+
+[area]
+# an auto area (endpoints plus a buffer) doubles its buffer while a journey outside the walk grid might be
+# cheaper (grid_edge), up to max_buffer_m
+max_buffer_m = 20000

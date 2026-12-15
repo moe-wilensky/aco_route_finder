@@ -1,4 +1,4 @@
-"""CLI: `python -m least_effort info|benchmark|walk` (later: route)."""
+"""CLI: `python -m least_effort info|benchmark|walk|journey`."""
 import argparse
 import json
 import sys
@@ -15,6 +15,63 @@ def _point(text):
     except ValueError:
         raise argparse.ArgumentTypeError(f"expected X,Y in the grid's CRS, not {text!r}") from None
     return x, y
+
+
+def _latlon(text):
+    try:
+        lat, lon = (float(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected LAT,LON in decimal degrees, not {text!r}") from None
+    return lat, lon
+
+
+def _summary(result):
+    """A journey's printed summary: status, effort, totals, the stop and its parking, coverage flags, warnings."""
+    proven = result.stats["search_status"] == "optimal"
+    parking = result.parking or {}
+    return {"status": result.status, "effort_min": result.effort_min if proven else None, "totals": result.totals,
+            "stop": {"parking": parking.get("parking"), "point": parking.get("point")} if parking else None,
+            "legs": [{"kind": leg.kind, "on": leg.on, "length_m": leg.length_m, "effort_min": leg.effort_min}
+                     for leg in result.legs],
+            "coverage": {k: v for k, v in result.coverage.items() if k != "growth"}, "warnings": result.warnings}
+
+
+def journey(args, parser):
+    from dataclasses import replace
+
+    from aco_router.settings import Settings as ExistingSettings
+
+    from . import geodata
+    try:
+        settings = Settings.from_ini(args.config)
+        existing = ExistingSettings.from_ini(args.existing_config)
+        existing = replace(existing, start_lat=args.start[0], start_lon=args.start[1], end_lat=args.end[0],
+                           end_lon=args.end[1])
+        existing.validate()
+    except (OSError, KeyError, ValueError) as exc:
+        parser.error(f"cannot read --config/--existing-config or the endpoints: {exc}")
+    try:
+        result, context = geodata.journey(existing, settings, args.resolution, args.no_lidar_resolution,
+                                          fetch=not args.offline, origin_road_id=args.origin_road,
+                                          progress=lambda text: print(f"[journey] {text}", file=sys.stderr, flush=True))
+    except (RuntimeError, ValueError) as exc:  # native engine missing, endpoints off the data
+        parser.error(str(exc))
+    if args.output:
+        out = Path(args.output)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "result.json").write_text(json.dumps(results.to_json(result) | {
+            "settings": settings.to_dict(), "existing_settings": existing.to_dict(),
+            "grid": {k: v for k, v in context["grid_info"].items() if k != "endpoints"},
+            "network": context["network_info"], "vehicle": context["vehicle_info"]}, indent=2))
+        (out / "journey.geojson").write_text(json.dumps(results.to_geojson(result)))
+        (out / "journey.gpx").write_text(results.to_gpx(result))
+    journeys = {engine.COMPARISONS[0]: result} | result.comparisons
+    print(json.dumps({"journey": args.policy} | _summary(journeys[args.policy])
+                     | {"others": {name: {"status": j.status, "effort_min": _summary(j)["effort_min"]}
+                                   for name, j in journeys.items() if name != args.policy},
+                        "growth": [{k: r[k] for k in ("buffer_m", "road_margin_m", "shape", "time_s")}
+                                   for r in context["rounds"]]}))
+    return 0
 
 
 def walk(args, parser):
@@ -69,14 +126,18 @@ def main(argv=None):
     bench.add_argument("--cases-file", default=benchmark.CASES)
     bench.add_argument("--cases", help="comma-separated case names (default: every ready case)")
     bench.add_argument("--seconds", type=float, help="time_limit_s per case (default: the config's)")
-    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/<baseline|walk|network>-"
-                                        "<date>; network when a walk uses the network)")
-    bench.add_argument("--baseline", help="walk: comma-separated directories of saved existing runs (<case>-result.json); "
-                                          "the first holding a case gives its area and route")
-    bench.add_argument("--resolution", type=float, default=10., help="walk: grid spacing (m)")
-    bench.add_argument("--no-lidar-resolution", type=float, default=25., help="walk: spacing where the area has no LiDAR")
+    bench.add_argument("--output", help=f"output directory (default: {benchmark.OUTPUT_ROOT}/<baseline|walk|network|"
+                                        "journey>-<date>; network when a walk uses the network)")
+    bench.add_argument("--baseline", help="walk, journey: comma-separated directories of saved existing runs "
+                                          "(<case>-result.json); the first holding a case gives its area and route "
+                                          "(journey: a case without one uses its own area)")
+    bench.add_argument("--resolution", type=float, default=10., help="walk, journey: grid spacing (m)")
+    bench.add_argument("--no-lidar-resolution", type=float, default=25.,
+                       help="walk, journey: spacing where the area has no LiDAR")
     bench.add_argument("--network", default="off", help="walk: comma-separated network modes to walk: off (terrain "
                                                         "only) and/or on (with mapped roads and trails)")
+    bench.add_argument("--offline", action="store_true", help="journey: cached data only (no layer, road or OSM "
+                                                              "downloads)")
     walker = commands.add_parser("walk", help="least-effort walk on a prepared grid (.npz), optionally with a network")
     walker.add_argument("--grid", required=True, help="TerrainGrid.save .npz")
     walker.add_argument("--network", help="Network.save .npz built on that grid (default: none); an info.json beside "
@@ -86,9 +147,23 @@ def main(argv=None):
     walker.add_argument("--output", help="directory for result.json, route.geojson and route.gpx")
     walker.add_argument("--fixed-area", action="store_true", help="the grid is the area the walk may use: a walk "
                                                                   "leaving it is not considered (grid_edge not judged)")
+    trip = commands.add_parser("journey", help="least-effort journey (drive, park, walk) between two points on BC data, "
+                                               "with the walk-only and conservative comparisons")
+    trip.add_argument("--from", dest="start", type=_latlon, required=True, help="origin LAT,LON")
+    trip.add_argument("--to", dest="end", type=_latlon, required=True, help="destination LAT,LON")
+    trip.add_argument("--existing-config", default="config.ini", help="aco_router config: data and work directories, "
+                                                                      "the area's buffer, bounds or polygon")
+    trip.add_argument("--policy", choices=engine.COMPARISONS, default="primary", help="the journey printed in full")
+    trip.add_argument("--resolution", type=float, default=10., help="grid spacing (m)")
+    trip.add_argument("--no-lidar-resolution", type=float, default=25., help="spacing where the area has no LiDAR")
+    trip.add_argument("--origin-road", help="Digital Road Atlas line (dra:<id>) the car starts on")
+    trip.add_argument("--offline", action="store_true", help="cached data only (no layer, road or OSM downloads)")
+    trip.add_argument("--output", help="directory for result.json, journey.geojson and journey.gpx")
     args = parser.parse_args(argv)
     if args.command == "walk":
         return walk(args, parser)
+    if args.command == "journey":
+        return journey(args, parser)
     if args.command == "benchmark":
         names = [name.strip() for name in args.cases.split(",")] if args.cases else None
         try:
@@ -97,7 +172,8 @@ def main(argv=None):
                                                 args.seconds, args.output, effort_config=args.config,
                                                 baselines=baselines, resolution_m=args.resolution,
                                                 no_lidar_resolution_m=args.no_lidar_resolution,
-                                                networks=[m.strip() for m in args.network.split(",")])
+                                                networks=[m.strip() for m in args.network.split(",")],
+                                                fetch=not args.offline)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         for record in records:
@@ -108,7 +184,11 @@ def main(argv=None):
                                                  if walk["status"] == "error" else
                                                  {k: walk[k] for k in ("status", "effort_min", "expanded")})
                                            for mode, walk in record["walks"].items()}}
-                                if args.engine == "walk" else {})))
+                                if args.engine == "walk" else {})
+                             | ({"journeys": {name: {k: j[k] for k in ("status", "effort_min")}
+                                              for name, j in record["journeys"].items()},
+                                 "checks": record["checks"], "rounds": len(record["growth"])}
+                                if args.engine == "journey" else {})))
         print(root.resolve())
         return 0
     if args.command == "info":

@@ -99,7 +99,8 @@ void test_search() {
     check(path.states.size() == 5 && path.states.front() == flat.at(2, 0) && path.states.back() == flat.at(2, 4),
           "flat path");
     check(near(path.length_m, 40.0), "flat path length");
-    check(r.peak_bytes >= 25 * 9, "peak bytes cover dist and next_dir");
+    check(r.peak_bytes >= 25 * 9 + EffortBound(p).bytes() && EffortBound(p).bytes() > 0,
+          "peak bytes cover dist, next_dir and the coverage bound's hull");
 
     Grid wall(5, 5);
     for (std::size_t row = 0; row < 5; ++row) wall.mask[wall.at(row, 2)] = kBarrier;
@@ -118,7 +119,7 @@ void test_search() {
     Grid split(600, 600);
     for (std::size_t row = 0; row < 600; ++row) split.mask[split.at(row, 598)] = kBarrier;
     Limits arrays_only;
-    arrays_only.memory_limit_bytes = split.z.size() * 9 + 1024 * 16;
+    arrays_only.memory_limit_bytes = split.z.size() * 9 + 1024 * 16 + EffortBound(p).bytes();  // + the bound's hull
     r = reverse_dijkstra(split.view(), p, split.at(300, 300), split.at(300, 599), arrays_only);
     check(r.status == Status::kLimit && std::strcmp(r.limit_phase, "coverage") == 0, "the edge flood has a cost");
     r = reverse_dijkstra(split.view(), p, split.at(300, 300), split.at(300, 599), arrays_only, nullptr, false);
@@ -167,7 +168,7 @@ void test_search() {
     for (std::size_t row = 0; row < 100; ++row) big.mask[big.at(row, 98)] = kBarrier;
     big.z[big.at(0, 99)] = nan;
     r = reverse_dijkstra(big.view(), p, big.at(50, 0), big.at(50, 99), {});
-    const std::size_t first = big.z.size() * 9 + 1024 * 16;
+    const std::size_t first = big.z.size() * 9 + 1024 * 16 + EffortBound(p).bytes();
     check(r.status == Status::kExhausted && r.peak_bytes > first, "the flood proves it and grows the stack");
     Limits snug;
     snug.memory_limit_bytes = first;

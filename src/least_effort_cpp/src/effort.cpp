@@ -183,6 +183,8 @@ EffortBound::EffortBound(const EffortParams& params)
     }
     climb_ratio_ = climb;
     descent_ratio_ = descent;
+    grade_.shrink_to_fit();  // bytes() counts what the search holds
+    value_.shrink_to_fit();
 }
 
 double EffortBound::envelope(double grade) const {

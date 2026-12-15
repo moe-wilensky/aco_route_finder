@@ -489,7 +489,8 @@ def test_a_fixed_area_runs_no_flood_for_the_grids_edge():
     mask = np.zeros((600, 600), np.uint8)
     mask[:, 598] = BARRIER
     grid = TerrainGrid(np.zeros((600, 600)), mask, CELL, 0, 0, "EPSG:3005")
-    search = Search(memory_limit_mb=(grid.elevation.size * 9 + 1024 * 16) / 2**20)
+    hull = 16 * len(effort.Bound(defaults()).grades)  # the coverage bound's hull counts too
+    search = Search(memory_limit_mb=(grid.elevation.size * 9 + 1024 * 16 + hull) / 2**20)
     auto = engine.walk(grid, defaults(), (300, 300), (300, 599), search)
     assert (auto.status, auto.stats["limit_phase"]) == ("limit", "coverage")
     fixed = engine.walk(grid, defaults(), (300, 300), (300, 599), search, fixed_area=True)

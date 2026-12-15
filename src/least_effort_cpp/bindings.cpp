@@ -288,6 +288,9 @@ PYBIND11_MODULE(least_effort_native, m) {
             out["expanded"] = r.expanded;
             out["peak_bytes"] = r.peak_bytes;
             out["runtime_s"] = r.runtime_s;
+            out["gap_records"] = r.gap_records;
+            out["edge_records"] = r.edge_records;
+            out["records_s"] = r.records_s;
             return out;
         },
         py::arg("elevation").noconvert(), py::arg("mask").noconvert(), py::arg("cell_m"), py::arg("pace_m_per_min"),

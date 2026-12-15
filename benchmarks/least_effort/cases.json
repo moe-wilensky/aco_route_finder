@@ -146,6 +146,22 @@
    "notes": "Seed trip from road_cases.json (network slocan, area of 5km-slocan-valley): drive from road 2532095, then walk; journey drive_walk runs as road_calibration.py's 'combined' variant (least_effort.benchmark.JOURNEYS)."
   },
   {
+   "name": "slocan-park-drive-walk",
+   "status": "ready",
+   "category": "slocan",
+   "journey": "drive_walk",
+   "profile": "reasonably_fit",
+   "start_lat": 49.5199834,
+   "start_lon": -117.6295264,
+   "end_lat": 49.56525,
+   "end_lon": -117.41115,
+   "settings": {
+    "road_origin_id": "2514891",
+    "alternatives": false
+   },
+   "notes": "Phase 3 gate (2026-12-14): origin on Hwy 6 at Slocan Park (an interior vertex of DRA line 2514891, arterial, paved), destination the 15km-slocan-valley case's remote start, 16 km east across the valley. No existing run yet: the journey engine uses the case's own area (buffer auto: aco_router's cap)."
+  },
+  {
    "name": "flat-throughput",
    "status": "todo",
    "category": "flat_throughput",

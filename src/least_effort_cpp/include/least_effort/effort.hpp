@@ -77,6 +77,7 @@ public:
     explicit EffortBound(const EffortParams& params);
     double operator()(double horizontal_m, double rise_m) const;
     double flat() const { return flat_; }  // min_effort_per_m
+    std::size_t bytes() const { return (grade_.capacity() + value_.capacity()) * sizeof(double); }  // the hull
 
 private:
     double envelope(double grade) const;  // unscaled, linear between the hull's vertices

@@ -32,7 +32,7 @@ import psutil
 
 CASES = "benchmarks/least_effort/cases.json"
 OUTPUT_ROOT = ".trail-planner/least-effort/benchmarks"
-ENGINES = ("existing", "walk")
+ENGINES = ("existing", "walk", "journey")
 NETWORK_MODES = ("off", "on")  # walk: terrain only, or with the pedestrian network
 RSS_INTERVAL_S = 0.1
 MB = 1024 ** 2
@@ -342,7 +342,137 @@ def measure_walk(payload, name):
             "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, "error": None}
 
 
-MEASURE = {"existing": measure_case, "walk": measure_walk}
+def _snapped(context, drive):
+    """(ped, vehicle, goal, start, origin cell) as engine.journey snaps the endpoints of geodata.journey's last
+    round (goal: a node index or a cell; start: None without driving)."""
+    from . import vehicle as vehicles
+    grid, ped, vehicle = context["grid"], context["network"], context["vehicle"]
+    snap = vehicles.snap_destination(ped, context["destination"], drive.destination_snap_m, vehicle)
+    if snap is not None:
+        ped, vehicle, goal = snap.ped, snap.vehicle if vehicle is not None else None, snap.node
+    else:
+        goal = grid.cell(*context["destination"])
+    start = None
+    if drive.enabled and vehicle is not None and len(vehicle.edges):
+        car = vehicles.snap_origin(vehicle, context["origin"], drive.origin_snap_m, context.get("origin_road_id"))
+        if car is not None:
+            vehicle, start = car.vehicle, car.vertex
+    return ped, vehicle, goal, start, grid.cell(*context["origin"])
+
+
+def rescore_journey(grid, params, dparams, baseline):
+    """A saved aco_router route re-scored with this engine's model on the journey's grid: its drive leg from its
+    edge records (DRA class and surface -> minutes and effort, as vehicle.classify_dra_vehicle and DriveParams
+    rate them), its walk by validation.replay_line, plus parking when it drives. None without a route."""
+    from . import geodata, validation
+    from . import vehicle as vehicles
+    route = (baseline or {}).get("route")
+    if not route:
+        return None
+    legs = route.get("legs") or [{"mode": "walk", "coordinates": route.get("coordinates")}]
+    drive = {"km": 0., "minutes": 0., "effort_min": 0., "unrated_m": 0.}
+    walk, drove = None, False
+    for leg in legs:
+        if leg.get("mode") == "drive":
+            drove = True
+            for edge in leg.get("edges") or []:
+                kind = vehicles.classify_dra_vehicle("road", edge.get("road_class") or "unknown",
+                                                     edge.get("surface") or "unknown")
+                metres = float(edge.get("distance_m") or 0.)
+                drive["km"] += metres / 1000
+                if kind is None:  # a road this engine never drives
+                    drive["unrated_m"] += metres
+                    continue
+                minutes = metres * .06 / dparams.speed_kmh[kind.road_class, kind.surface]
+                drive["minutes"] += minutes
+                drive["effort_min"] += minutes * dparams.effort[kind.surface]
+        elif leg.get("coordinates"):
+            points = geodata.to_grid_xy(grid, leg["coordinates"])
+            walk = _line_record(validation.replay_line(grid, points, params))
+    parking = dparams.parking_min if drove else 0.
+    walk_effort = walk["effort_min"] if walk else 0.
+    feasible = (walk is None or walk["feasible"]) and not drive["unrated_m"]
+    return {"drive": drive if drove else None, "parking_min": parking,
+            "walk": {k: walk[k] for k in ("feasible", "effort_min", "horizontal_m", "infeasible_pieces",
+                                          "barrier_samples")} if walk else None,
+            "effort_min": drive["effort_min"] + parking + walk_effort, "feasible": feasible}
+
+
+def measure_journey(payload, name):
+    """geodata.journey for one case in this process, twice: the first run (fetching what is not cached) and
+    again on warm caches (latency); each journey of the first replayed by validation.replay_journey; the
+    baseline route re-scored."""
+    from aco_router.settings import Settings as ExistingSettings
+
+    from . import engine, geodata, results, validation
+    from .contract import DriveParams, EffortParams
+    from .settings import Settings
+    settings = ExistingSettings.from_dict(payload["settings"])
+    layer_settings = ExistingSettings.from_dict(payload["layer_settings"]) if payload.get("layer_settings") else None
+    effort = Settings.from_dict(payload["least_effort"])
+    params, dparams = EffortParams.from_settings(effort), DriveParams.from_drive(effort.drive)
+    say = lambda text: print(f"[{name}] {text}", flush=True)
+    # The car starts on the case's road (as the existing run's road_origin_id), else on the nearest one.
+    road_id = f"dra:{settings.road_origin_id}" if settings.road_origin_id else None
+    with PeakRSS() as rss:
+        began = time.monotonic()
+        result, context = geodata.journey(settings, effort, payload["resolution_m"], payload["no_lidar_resolution_m"],
+                                          layer_settings, fetch=payload["fetch"], origin_road_id=road_id, progress=say)
+        first_s = time.monotonic() - began
+        say("again on warm caches")
+        at = time.monotonic()
+        warm, warm_context = geodata.journey(settings, effort, payload["resolution_m"],
+                                             payload["no_lidar_resolution_m"], layer_settings,
+                                             fetch=payload["fetch"], origin_road_id=road_id)
+        warm_s = time.monotonic() - at
+    say("replaying")
+    journeys = {engine.COMPARISONS[0]: result} | result.comparisons
+    warm_journeys = {engine.COMPARISONS[0]: warm} | warm.comparisons
+    ped, vehicle, goal, start, origin = _snapped(context, effort.drive)
+    records = {}
+    for journey_name, one in journeys.items():
+        proven = one.stats["search_status"] == "optimal"
+        replay = None
+        if proven:
+            policy = engine.POLICY[journey_name]
+            replayed = validation.replay_journey(context["grid"], ped, vehicle, params, dparams, policy,
+                                                 one.stats["states"], one.stats.get("drive_edges"),
+                                                 start if one.stats.get("drive_edges") is not None else None,
+                                                 one.stats.get("stop"), origin=origin, goal=goal)
+            replay = {"feasible": replayed.feasible, "reason": replayed.reason,
+                      "effort_min": replayed.effort_min if replayed.feasible else None,
+                      "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)
+                      if replayed.feasible else None}
+        drive = one.stats.get("drive") or {}
+        records[journey_name] = {
+            "status": one.status, "search_status": one.stats["search_status"],
+            "effort_min": one.effort_min if proven else None, "totals": one.totals, "parking": one.parking,
+            "legs": [{"kind": leg.kind, "on": leg.on, "length_m": leg.length_m, "effort_min": leg.effort_min,
+                      "road_ids": leg.road_ids} for leg in one.legs],
+            "coverage": {k: v for k, v in one.coverage.items() if k != "growth"}, "warnings": one.warnings,
+            "expanded": one.stats["expanded"], "peak_bytes": one.stats["peak_bytes"], "search_s": one.stats["runtime_s"],
+            "drive_s": drive.get("runtime_s"), "drive_labels": drive.get("labels"),
+            "coverage_check": one.stats.get("coverage_check"), "replay": replay,
+            "warm_equal": warm_journeys[journey_name].effort_min == one.effort_min
+            and warm_journeys[journey_name].status == one.status}
+    rounds = context["rounds"]
+    last = warm_context["rounds"][-1]
+    latency = {"warm_s": warm_s, "warm_rounds": len(warm_context["rounds"]),
+               "last_round": {k: last[k] for k in ("prepare_s", "journey_s", "time_s")},
+               # cached driving: the vehicle network from its cache and the drives
+               "driving_s": warm_context["vehicle_info"]["load_s"] + sum(
+                   (j.stats.get("drive") or {}).get("runtime_s") or 0. for j in warm_journeys.values())}
+    scores = rescore_journey(context["grid"], params, dparams, payload.get("baseline"))
+    return {"journeys": records, "rounds": rounds, "latency": latency, "rescore": scores,
+            "result": results.to_json(result), "geojson": results.to_geojson(result),
+            "grid": {k: v for k, v in context["grid_info"].items() if k != "endpoints"},
+            "network": context["network_info"], "vehicle": context["vehicle_info"],
+            "endpoints": result.endpoints, "first_s": first_s, "wall_s": time.monotonic() - began,
+            "peak_rss_mb": rss.peak_mb, "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+            "error": None}
+
+
+MEASURE = {"existing": measure_case, "walk": measure_walk, "journey": measure_journey}
 
 
 def _measure(engine, payload, name):
@@ -416,6 +546,74 @@ def walk_payload(base, case, baseline, effort, seconds=None, resolution_m=10., n
             "baseline": {"file": str(path), "status": result.get("status"), "cost": route.get("cost"),
                          "route_status": route.get("status"), "area": {"buffer_m": buffer_m, "bounds": saved.get("bounds"),
                                                                         "search_polygon": saved.get("search_polygon")}}}
+
+
+def journey_payload(base, case, baseline, effort, seconds=None, resolution_m=10., no_lidar_resolution_m=25.,
+                    fetch=True):
+    """What measure_journey needs for a case: the area of its saved run when there is one (as walk_payload),
+    else the case's own settings (buffer "auto": aco_router's cap), the least-effort settings (seconds sets
+    time_limit_s), and the baseline route (its legs) to re-score."""
+    if baseline is not None:
+        payload = walk_payload(base, case | {"journey": "walk"}, baseline, effort, seconds, resolution_m,
+                               no_lidar_resolution_m)
+        route = (baseline[1].get("routes") or [None])[0]
+        payload["baseline"] |= {"route": {"legs": route.get("legs"), "coordinates": route.get("coordinates"),
+                                          "mode": route.get("mode")} if route else None}
+    else:
+        settings = existing_settings(base, case)
+        values = effort.to_dict()
+        if seconds is not None:
+            values["search"]["time_limit_s"] = float(seconds)
+        payload = {"settings": settings.to_dict(), "layer_settings": None, "least_effort": values,
+                   "resolution_m": float(resolution_m), "no_lidar_resolution_m": float(no_lidar_resolution_m),
+                   "baseline": None}
+    payload.pop("baseline_route", None)
+    payload.pop("networks", None)
+    return payload | {"fetch": bool(fetch)}
+
+
+def _journey_record(case, payload, outcome, root):
+    files = {}
+    if outcome.get("result") is not None:
+        files["result"] = f"{case['name']}-journey.json"
+        _atomic_json(root / files["result"], {k: v for k, v in outcome.items() if k != "geojson"}
+                     | {"payload": payload})
+        features = [f | {"properties": f["properties"] | {"engine": "least_effort"}}
+                    for f in outcome["geojson"].get("features", [])]
+        route = ((payload.get("baseline") or {}).get("route") or {})
+        for leg in route.get("legs") or [{"mode": "walk", "coordinates": route.get("coordinates")}]:
+            if leg.get("coordinates"):
+                features.append({"type": "Feature", "geometry": {"type": "LineString", "coordinates": [
+                    list(p[:2]) for p in leg["coordinates"]]}, "properties": {"engine": "existing",
+                                                                            "kind": leg.get("mode", "walk")}})
+        files["geojson"] = f"{case['name']}-journey.geojson"
+        _atomic_json(root / files["geojson"], {"type": "FeatureCollection", "features": features})
+    journeys = outcome.get("journeys") or {}
+    effort = {name: j["effort_min"] for name, j in journeys.items()}
+    primary = effort.get("primary")
+    ge = lambda name: None if primary is None or effort.get(name) is None else effort[name] >= primary
+    replays = [j["replay"] for j in journeys.values() if j["replay"] is not None]
+    checks = {"replays_feasible": all(r["feasible"] for r in replays) if replays else None,
+              "max_replay_rel_diff": max((r["rel_diff"] for r in replays if r["rel_diff"] is not None), default=None),
+              "walk_only_ge_primary": ge("walk_only"), "conservative_ge_primary": ge("conservative"),
+              "warm_equal": all(j["warm_equal"] for j in journeys.values()) if journeys else None}
+    rounds = outcome.get("rounds") or []
+    return {"case": case, "engine": "journey", "settings": {k: payload[k] for k in (
+                "settings", "layer_settings", "least_effort", "resolution_m", "no_lidar_resolution_m", "fetch")},
+            "baseline": {k: v for k, v in (payload.get("baseline") or {}).items() if k != "route"} or None,
+            "status": "done" if journeys else "error", "error": outcome["error"], "wall_s": outcome["wall_s"],
+            "first_s": outcome.get("first_s"), "peak_rss_mb": outcome["peak_rss_mb"],
+            "ru_maxrss_mb": outcome["ru_maxrss_mb"], "checks": checks,
+            "journeys": {name: {k: v for k, v in j.items() if k != "legs"} | {"legs": len(j["legs"])}
+                         for name, j in journeys.items()},
+            "endpoints": outcome.get("endpoints"),
+            "growth": [{k: r[k] for k in ("buffer_m", "road_margin_m", "shape", "flags", "water_known", "cache_hit", "prepare_s",
+                                          "journey_s", "time_s")} for r in rounds],
+            "latency": outcome.get("latency"), "baseline_rescore": outcome.get("rescore"),
+            "grid": outcome.get("grid"), "network": {k: (outcome.get("network") or {}).get(k) for k in (
+                "sources", "complete", "cache_key")} if outcome.get("network") else None,
+            "vehicle": {k: v for k, v in (outcome.get("vehicle") or {}).items() if k != "km_by_surface"} or None,
+            "files": files}
 
 
 def layer_buffer(result):
@@ -500,7 +698,7 @@ def _walk_record(case, payload, outcome, root):
 
 def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, seconds=None, output=None,
               isolate=True, *, effort_config=None, baselines=(), resolution_m=10., no_lidar_resolution_m=25.,
-              networks=("off",)):
+              networks=("off",), fetch=True):
     """Run the cases and write <output>/run.json, summary.json and per case: `existing`: <name>-result.json
     (and <name>-routes.geojson when a route validated); `walk`: <name>-walk.json and <name>-walk.geojson
     (a walk per network mode in `networks` and the baseline route). isolate=False (tests) runs in-process."""
@@ -523,9 +721,19 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
                 raise ValueError(f"The walk engine runs walk journeys only; {case['name']} is {case['journey']}")
         plans = [(case, walk_payload(base, case, baseline_result(baselines, case["name"]), effort, seconds,
                                      resolution_m, no_lidar_resolution_m, networks)) for case in selected]
+    elif engine == "journey":
+        effort = EffortSettings.from_ini(effort_config or DEFAULT_CONFIG)
+        plans = []
+        for case in selected:
+            try:
+                baseline = baseline_result(baselines, case["name"])
+            except ValueError:
+                baseline = None  # no saved run: the case's own area
+            plans.append((case, journey_payload(base, case, baseline, effort, seconds, resolution_m,
+                                                no_lidar_resolution_m, fetch)))
     else:
         plans = [(case, existing_settings(base, case, seconds)) for case in selected]
-    kind = "baseline" if engine != "walk" else "network" if "on" in networks else "walk"
+    kind = {"existing": "baseline", "journey": "journey"}.get(engine) or ("network" if "on" in networks else "walk")
     root = Path(output or Path(OUTPUT_ROOT) / f"{kind}-{datetime.date.today():%Y%m%d}")
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "run.json", {
@@ -533,9 +741,17 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
         "seconds": seconds, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "git": _git(), "hardware": hardware(root), "rss_interval_s": RSS_INTERVAL_S}
         | ({"least_effort_config": str(effort_config or DEFAULT_CONFIG), "baselines": [str(b) for b in baselines],
-            "resolution_m": resolution_m, "no_lidar_resolution_m": no_lidar_resolution_m, "networks": networks}
-           if engine == "walk" else {}))
+            "resolution_m": resolution_m, "no_lidar_resolution_m": no_lidar_resolution_m}
+           | ({"networks": networks} if engine == "walk" else {"fetch": fetch})
+           if engine in ("walk", "journey") else {}))
     records = []
+    if engine == "journey":
+        for case, payload in plans:
+            outcome = (_isolated(payload, case["name"], "journey") if isolate
+                       else _measure("journey", payload, case["name"]))
+            records.append(_journey_record(case, payload, outcome, root))
+            _atomic_json(root / "summary.json", records)
+        return root, records
     if engine == "walk":
         for case, payload in plans:
             outcome = _isolated(payload, case["name"], "walk") if isolate else _measure("walk", payload, case["name"])

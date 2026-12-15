@@ -57,7 +57,8 @@ def test_repo_cases_have_runnable_inputs_and_todo_placeholders():
                    walk_skid_tracks=True, road_origin_id="1", search_polygon=[[-117.5, 49.7], [-117.4, 49.7], [-117.4, 49.8]])
     ready = benchmark.load_cases(CASES)
     assert [case["name"] for case in ready] == ["5km-slocan-valley", "15km-slocan-valley", "30km-north-west",
-                                                "hillside-polygon", "slocan-drive", "slocan-drive-walk"]
+                                                "hillside-polygon", "slocan-drive", "slocan-drive-walk",
+                                                "slocan-park-drive-walk"]
     for case in ready:
         settings = benchmark.existing_settings(base, case, seconds=600)
         assert (settings.start_lat, settings.end_lon, settings.profile) == (case["start_lat"], case["end_lon"], case["profile"])
@@ -403,3 +404,127 @@ def test_walk_finds_the_water_layers_an_auto_run_fetched(tmp_path, grid_m, cap_m
                                        baselines=[saved], no_lidar_resolution_m=10)
     assert record["grid"]["water_known"] and record["grid"]["barrier_cells"] > 0
     assert record["settings"]["settings"]["buffer_m"] == grid_m and record["settings"]["layer_settings"]["buffer_m"] == 200
+
+
+def journey_setup(tmp_path, roads=()):
+    """walk_setup's area as journeys: roads R1 (local, paved: from beside the origin round the lake's north end to
+    55 m east of the destination) and R2 (resource, loose: west from R1's start) in every road tile round it, a
+    saved drive_walk run of case "drive" (1 km along R1, then the walk), the config's buffer 200 m (the cached
+    water layers' area) and a least-effort config whose buffer grows to 400 m at most."""
+    from fixtures import X0, Y0, dra, lonlat
+    area, config, cases, saved, route = walk_setup(tmp_path)
+    area.write_road_tiles([(dra(1), [(X0 + 100, Y0 - 230), (X0 + 380, Y0 - 230), (X0 + 380, Y0 - 120),
+                                     (X0 + 700, Y0 - 120), (X0 + 700, Y0 - 255)]),
+                           (dra(2, "resource", "loose"), [(X0 + 100, Y0 - 230), (X0 - 3000, Y0 - 230)])] + list(roads),
+                          (X0 - 12_000, Y0 - 12_000, X0 + 12_000, Y0 + 12_000))
+    ini = configparser.ConfigParser()
+    ini.read(config)
+    ini["planner"]["buffer_m"] = "200"
+    with config.open("w") as out:
+        ini.write(out)
+    effort = configparser.ConfigParser()
+    effort.read(ROOT / "least_effort.ini")
+    effort["area"]["max_buffer_m"] = "400"
+    effort_ini = tmp_path / "least_effort.ini"
+    with effort_ini.open("w") as out:
+        effort.write(out)
+    walk = [list(lonlat(x, y)) for x, y in ((X0 + 700, Y0 - 255), (X0 + 645, Y0 - 255))]
+    drive = {"mode": "drive", "coordinates": [list(lonlat(X0 + 100, Y0 - 230)), walk[0]],
+             "edges": [{"id": "1", "surface": "paved", "road_class": "local", "distance_m": 1000.}]}
+    (saved / "drive-result.json").write_text(json.dumps(
+        {"status": "valid", "settings": area.settings.to_dict(),
+         "routes": [{"cost": 50., "status": "valid", "mode": "drive_walk", "coordinates": walk,
+                     "legs": [drive, {"mode": "walk", "coordinates": walk}]}]}))
+    return area, config, cases, saved, effort_ini
+
+
+def test_journey_benchmark_replays_every_journey_and_rescores_the_baseline(tmp_path, capsys, monkeypatch):
+    pytest.importorskip("least_effort_native")
+    from least_effort import geodata, validation
+    from least_effort.contract import DriveParams, EffortParams
+    from least_effort.settings import Settings as EffortSettings
+    area, config, cases, saved, effort_ini = journey_setup(tmp_path)
+    root, records = benchmark.benchmark("journey", config, cases, ["area", "drive"], seconds=30, output=tmp_path / "out",
+                                        isolate=False, effort_config=effort_ini, baselines=[saved],
+                                        no_lidar_resolution_m=10, fetch=False)
+    walk_case, drive_case = records
+    for record in records:
+        assert record["error"] is None and record["status"] == "done", record["error"]
+        assert record["checks"] == {"replays_feasible": True, "max_replay_rel_diff": record["checks"]["max_replay_rel_diff"],
+                                    "walk_only_ge_primary": True, "conservative_ge_primary": True, "warm_equal": True}
+        assert record["checks"]["max_replay_rel_diff"] < 1e-9
+        assert set(record["journeys"]) == {"primary", "walk_only", "conservative"}
+        assert [g["buffer_m"] for g in record["growth"]] == [200., 400.]  # walk_only's grid_edge, up to the cap
+        assert record["latency"]["warm_rounds"] == 2 and record["latency"]["driving_s"] >= 0
+        assert record["vehicle"]["sources"]["osm"]["status"] == "unavailable"  # no index: two-way, assumed
+        assert record["settings"]["fetch"] is False and record["peak_rss_mb"] > 0
+        primary = record["journeys"]["primary"]
+        assert primary["parking"]["parking"] == "confirmed" and primary["totals"]["driving_km"] > 0
+        assert primary["coverage_check"]["seeds"] > 1 and primary["coverage_check"]["outside_stops"] is not None
+    assert walk_case["baseline_rescore"]["drive"] is None  # a walk: re-scored as a line, no parking
+    effort = EffortSettings.from_ini(effort_ini)
+    params, dparams = EffortParams.from_settings(effort), DriveParams.from_drive(effort.drive)
+    rescored = drive_case["baseline_rescore"]
+    assert rescored["drive"] == {"km": 1., "minutes": pytest.approx(1.2), "effort_min": pytest.approx(.12),
+                                 "unrated_m": 0.}
+    saved_run = json.loads((root / drive_case["files"]["result"]).read_text())
+    grid, _ = geodata.prepare_grid(replace(area.settings, buffer_m=400.), 10)
+    line = validation.replay_line(grid, geodata.to_grid_xy(grid, saved_run["payload"]["baseline"]["route"]["legs"][1]
+                                                           ["coordinates"]), params)
+    assert rescored["walk"]["effort_min"] == pytest.approx(line.effort_min, rel=1e-12)
+    assert rescored["effort_min"] == pytest.approx(.12 + dparams.parking_min + line.effort_min)
+    features = json.loads((root / drive_case["files"]["geojson"]).read_text())["features"]
+    assert {f["properties"]["engine"] for f in features} == {"least_effort", "existing"}
+    assert {f["properties"].get("journey") for f in features if f["properties"]["engine"] == "least_effort"} == {
+        "primary", "walk_only", "conservative"}
+    assert json.loads((root / "summary.json").read_text()) == json.loads(json.dumps(records))
+    assert json.loads((root / "run.json").read_text())["engine"] == "journey"
+    run = benchmark.benchmark  # the CLI, in-process
+    monkeypatch.setattr(benchmark, "benchmark", lambda *args, **kw: run(*args, **kw | {"isolate": False}))
+    capsys.readouterr()
+    assert cli.main(["--config", str(effort_ini), "benchmark", "--engine", "journey", "--existing-config", str(config),
+                     "--cases-file", str(cases), "--cases", "area", "--baseline", str(saved), "--offline",
+                     "--no-lidar-resolution", "10", "--output", str(tmp_path / "cli")]) == 0
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-2])  # the case's line, then the output root
+    assert printed["checks"]["replays_feasible"] and printed["rounds"] == 2
+    assert set(printed["journeys"]) == {"primary", "walk_only", "conservative"}
+
+
+def test_journey_cli_writes_the_journey_and_its_comparisons(tmp_path, capsys):
+    pytest.importorskip("least_effort_native")
+    area, config, _, _, effort_ini = journey_setup(tmp_path)
+    s = area.settings
+    out = tmp_path / "trip"
+    assert cli.main(["--config", str(effort_ini), "journey", "--from", f"{s.start_lat},{s.start_lon}", "--to",
+                     f"{s.end_lat},{s.end_lon}", "--existing-config", str(config), "--offline", "--resolution", "10",
+                     "--no-lidar-resolution", "10", "--policy", "walk_only", "--output", str(out)]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["journey"] == "walk_only" and printed["stop"] is None and printed["legs"][0]["kind"] == "walk"
+    assert set(printed["others"]) == {"primary", "conservative"}
+    assert printed["others"]["primary"]["effort_min"] < printed["effort_min"]
+    assert [g["buffer_m"] for g in printed["growth"]] == [200., 400.]
+    saved = json.loads((out / "result.json").read_text())
+    assert set(saved["comparisons"]) == {"walk_only", "conservative"} and saved["vehicle"]["edges"] > 0
+    assert saved["existing_settings"]["start_lat"] == s.start_lat
+    assert (out / "journey.geojson").exists() and "<trk>" in (out / "journey.gpx").read_text()
+    with pytest.raises(SystemExit):  # not LAT,LON
+        cli.main(["journey", "--from", "49.6", "--to", "1,2"])
+
+
+def test_the_journey_benchmark_starts_the_car_on_the_cases_road(tmp_path, monkeypatch):
+    pytest.importorskip("least_effort_native")
+    from fixtures import X0, Y0, dra
+    # R3, a dead end 35 m south of the origin: farther than R1 (25 m north), but the case's road.
+    area, config, cases, saved, effort_ini = journey_setup(tmp_path, [(dra(3), [(X0 + 100, Y0 - 290),
+                                                                               (X0 + 300, Y0 - 290)])])
+    listed = json.loads(cases.read_text())
+    listed["cases"].append(listed["cases"][0] | {"name": "on-r3", "settings": {"road_origin_id": "3"}})
+    cases.write_text(json.dumps(listed))
+    _, (nearest, on_r3) = benchmark.benchmark("journey", config, cases, ["area", "on-r3"], output=tmp_path / "out",
+                                              isolate=False, effort_config=effort_ini, no_lidar_resolution_m=10,
+                                              fetch=False)
+    assert nearest["endpoints"]["origin_road"] == "dra:1"
+    assert on_r3["endpoints"]["origin_road"] == "dra:3"
+    assert on_r3["endpoints"]["origin_offset_m"] == pytest.approx(35, abs=1)
+    assert on_r3["checks"]["replays_feasible"] and on_r3["checks"]["max_replay_rel_diff"] < 1e-9
+    assert on_r3["journeys"]["primary"]["effort_min"] > nearest["journeys"]["primary"]["effort_min"]

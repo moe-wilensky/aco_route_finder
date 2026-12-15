@@ -174,7 +174,18 @@ class Drive:
                 raise ValueError(f"{effort_name} must be finite and not negative")
 
 
-SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive}
+@dataclass
+class Area:
+    # An auto area (endpoints plus a buffer; not a drawn polygon or bounds) doubles its buffer while a journey
+    # might be cheaper outside the walk grid (coverage grid_edge), up to max_buffer_m.
+    max_buffer_m: float = 20000.
+
+    def validate(self):
+        if not 0 <= self.max_buffer_m < math.inf:
+            raise ValueError("max_buffer_m must be finite and not negative")
+
+
+SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive, "area": Area}
 
 
 def _parse(key, value):
@@ -193,12 +204,14 @@ class Settings:
     search: Search = field(default_factory=Search)
     network: Network = field(default_factory=Network)
     drive: Drive = field(default_factory=Drive)
+    area: Area = field(default_factory=Area)
 
     def validate(self):
         self.effort.validate()
         self.search.validate()
         self.network.validate()
         self.drive.validate()
+        self.area.validate()
         return self
 
     def to_dict(self):
