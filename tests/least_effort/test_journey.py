@@ -176,6 +176,20 @@ def test_walking_wins_when_parking_costs_more_and_without_a_road_or_driving():
     assert {one.effort_min for one in [far, *far.comparisons.values()]} == {far.effort_min}
 
 
+def test_an_origin_road_the_car_cannot_start_on_is_named_in_a_warning():
+    native()
+    missing = run(JOURNEY_FIXTURES["walk_wins"](), origin_road_id="dra:nope")
+    assert "dra:nope is not in the vehicle network" in missing.endpoints["vehicle_note"]
+    far = run(JOURNEY_FIXTURES["no_road_near"](), origin_road_id="dra:R")  # 200 m away, origin_snap_m 50
+    assert "dra:R does not pass within 50 m" in far.endpoints["vehicle_note"]
+    for one in (missing, far):
+        assert one.endpoints["vehicle_access"] == "no_road"
+        assert all(one.endpoints["vehicle_note"] in j.warnings for j in [one, *one.comparisons.values()])
+    nearest = run(JOURNEY_FIXTURES["no_road_near"]())  # no road named: the note, but no warning
+    assert "No drivable road within 50 m" in nearest.endpoints["vehicle_note"]
+    assert not any("drivable" in w or "origin road" in w for w in nearest.warnings)
+
+
 def test_the_policies_drive_different_roads():
     native()
     case = JOURNEY_FIXTURES["policies"]()

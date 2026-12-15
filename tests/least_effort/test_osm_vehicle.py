@@ -80,7 +80,9 @@ def test_a_box_reads_its_tiles_and_each_way_once(tmp_path):
     loaded = osm_vehicle.load(settings, (edge - .05, lat - .05, edge + .05, lat + .05), fetch=False)
     assert [w["id"] for w in loaded["ways"]] == [1]  # way 2 lies outside the box
     beyond = osm_vehicle.load(settings, (edge - .05, lat - .05, edge + 1.5, lat + .05), fetch=False)
-    assert beyond["status"] == "unavailable" and "beyond" in beyond["reason"] and beyond["ways"] == []
+    # Reaching beyond the boundary, the edge of what journeys consider: nothing is missing.
+    assert beyond["status"] == "available" and beyond["reason"] is None
+    assert sorted(w["id"] for w in beyond["ways"]) == [1, 2]
 
 
 def test_without_an_index_nothing_is_fetched_offline(tmp_path):

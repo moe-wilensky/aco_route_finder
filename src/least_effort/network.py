@@ -14,15 +14,17 @@ Pure numpy/scipy; `least_effort.geodata` reads the sources (BC Digital Road Atla
   the run's ends, so run ends keep their raw height and a junction has one height. Bridge and tunnel
   lines are linear in distance between their ends (or nodes already given a height). A window holding a
   missing height gives NaN.
-- Edges whose cell lies outside the search area (`outside`, cells outside a drawn polygon) are dropped.
+- Edges whose cell lies outside the search area (`outside`, cells outside a drawn polygon or British Columbia) are
+  dropped; missing elevation out there leaves no gap in the heights inside (_fill_outside).
 - Connectors: each non-bridge, non-tunnel edge entering a new cell (a line's first edge included) gives one
   connector between its first node and that cell; none closer than CONNECTOR_MIN_SHARE of a cell to the
   cell's centre.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 
 from .contract import BARRIER, BRIDGE, SURFACES, TUNNEL, Network
@@ -352,13 +354,26 @@ def topology(lines, grid, box=None, blocked_nodes=()):
     return np.array(positions, np.float64).reshape(-1, 2), np.array(blocked, bool), sequences
 
 
+def _fill_outside(grid, outside):
+    """grid with each cell outside the search area that lacks elevation given its nearest inside cell's: a line cut
+    at the area's edge takes its last heights there from inside, so missing data outside leave no gap inside."""
+    gaps = None if outside is None else outside & ~np.isfinite(grid.elevation)
+    if gaps is None or not gaps.any() or outside.all():
+        return grid
+    r, c = distance_transform_edt(outside, return_distances=False, return_indices=True)
+    elevation = grid.elevation.copy()
+    elevation[gaps] = grid.elevation[r[gaps], c[gaps]]
+    return replace(grid, elevation=elevation)
+
+
 def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
     """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
     outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped)."""
     positions, blocked, sequences = topology(lines, grid, blocked_nodes=blocked_nodes)
 
     # Heights.
-    raw = np.array([_bilinear(grid, x, y)[0] for x, y in positions]) if len(positions) else np.zeros(0)
+    ground = _fill_outside(grid, outside)
+    raw = np.array([_bilinear(ground, x, y)[0] for x, y in positions]) if len(positions) else np.zeros(0)
     uses = np.zeros(len(positions), int)
     for _, sequence in sequences:
         np.add.at(uses, sequence, 1)

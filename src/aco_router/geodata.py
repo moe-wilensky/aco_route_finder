@@ -599,13 +599,14 @@ def acquire_data(settings, *, cancelled=lambda:False, progress=lambda x:None, se
 
 
 def load_layers(settings, session=None, cancelled=lambda:False, fetch=True, *, road_bounds=None,
-                refresh=False, budget=None):
-    """BC water and context layers for the search bounds: cached, otherwise fetched (fetch=False: cache only)."""
+                refresh=False, budget=None, names=None):
+    """BC water and context layers for the search bounds: cached, otherwise fetched (fetch=False: cache only).
+    names: only these layers (default: all)."""
     session = session or default_session()
     bounds = road_bounds or search_bounds(settings)[2]
     result = {}
     for name, typename in LAYERS.items():
-        if road_bounds and name != "roads":
+        if (road_bounds and name != "roads") or (names is not None and name not in names):
             continue
         path = Path(settings.work_dir)/"layers"/(cache_key([typename,bounds])+".json")
         cached = None

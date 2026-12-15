@@ -217,7 +217,9 @@ def _download_and_index(settings, session, cancelled, progress):
         return info
 
 
-def load(settings, session=None, *, fetch=True, cancelled=lambda: False, progress=lambda info: None):
+def load(settings, session=None, *, fetch=True, clip=False, cancelled=lambda: False, progress=lambda info: None):
+    """The indexed trails of the search area. An area reaching beyond the extract's boundary is unavailable, or
+    with clip (a caller that itself excludes what lies outside, as least_effort does) holds the trails inside."""
     west, south, east, north = geodata.search_bounds(settings)[2]
     result = dict(type="FeatureCollection", features=[], source=EXTRACT_URL,
                   attribution=ATTRIBUTION, copyright=COPYRIGHT, status="unavailable")
@@ -245,7 +247,7 @@ def load(settings, session=None, *, fetch=True, cancelled=lambda: False, progres
             return result | {"reason": "not enough memory to index the OpenStreetMap extract"}
         except (OSError, ValueError, RuntimeError) as exc:
             return result | {"reason": str(exc)}
-    if not covers(info["polygon"], west, south, east, north):
+    if not clip and not covers(info["polygon"], west, south, east, north):
         return result | {"reason": f"the search area extends beyond the {info['name']} extract"}
     elements, seen = [], set()
     for x, y in _tiles(west, south, east, north):

@@ -348,7 +348,8 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     1. Endpoints: a destination within drive_settings.destination_snap_m of a mapped line (an edge of `network`)
        is moved onto it as a node (vehicle.snap_destination; a drive-only finish when a car may stop there),
        else the goal is its cell. Driving is enabled when drive_settings.enabled and a road of `vehicle` lies
-       within origin_snap_m of the origin (vehicle.snap_origin; `origin_road_id` picks the line); the walking
+       within origin_snap_m of the origin (vehicle.snap_origin; `origin_road_id` picks the line: when it is not
+       in `vehicle` or not within reach, no journey drives and each carries a warning saying so); the walking
        origin is the origin's cell.
     2. One native drive per policy (caps from drive_settings) gives each stop's access: its drive's effort plus
        parking_min. A drive that hits a limit leaves its comparison at "limit".
@@ -412,9 +413,16 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             endpoints |= {"car_start": list(map(float, vehicle.nodes[start])), "origin_offset_m": car.offset_m,
                           "origin_road": car.source_id}
     endpoints["vehicle_access"] = access
+    road_refused = None  # the origin road named but not usable: every journey walks, with a warning
     if access == "no_road":
-        endpoints["vehicle_note"] = (f"No drivable road within {drive_settings.origin_snap_m:g} m of the origin: "
-                                     "every journey walks from it.")
+        reason = f"No drivable road within {drive_settings.origin_snap_m:g} m of the origin"
+        if origin_road_id is not None and origin_road_id not in vehicle.source_ids:
+            reason = road_refused = (f"The origin road {origin_road_id} is not in the vehicle network (not drivable, "
+                                     "or outside the road area)")
+        elif origin_road_id is not None:
+            reason = road_refused = (f"The origin road {origin_road_id} does not pass within "
+                                     f"{drive_settings.origin_snap_m:g} m of the origin")
+        endpoints["vehicle_note"] = f"{reason}: every journey walks from it."
 
     # 2. Drives.
     drives = {}
@@ -495,6 +503,8 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                        "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["cost"]), "outside": found}
         stats["coverage_check"] = check
         status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
+        if road_refused:
+            warnings.append(endpoints["vehicle_note"])
         totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
         if walked:
             drove = [leg for leg in legs if leg.kind == "drive"]

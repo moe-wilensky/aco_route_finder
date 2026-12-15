@@ -456,7 +456,7 @@ def measure_journey(payload, name):
             "warm_equal": warm_journeys[journey_name].effort_min == one.effort_min
             and warm_journeys[journey_name].status == one.status}
     rounds = context["rounds"]
-    last = warm_context["rounds"][-1]
+    last = next(r for r in warm_context["rounds"] if r["used"])  # the round reported
     latency = {"warm_s": warm_s, "warm_rounds": len(warm_context["rounds"]),
                "last_round": {k: last[k] for k in ("prepare_s", "journey_s", "time_s")},
                # cached driving: the vehicle network from its cache and the drives
@@ -607,8 +607,8 @@ def _journey_record(case, payload, outcome, root):
             "journeys": {name: {k: v for k, v in j.items() if k != "legs"} | {"legs": len(j["legs"])}
                          for name, j in journeys.items()},
             "endpoints": outcome.get("endpoints"),
-            "growth": [{k: r[k] for k in ("buffer_m", "road_margin_m", "shape", "flags", "water_known", "cache_hit", "prepare_s",
-                                          "journey_s", "time_s")} for r in rounds],
+            "growth": [{k: r.get(k) for k in ("buffer_m", "road_margin_m", "shape", "flags", "water_known", "cache_hit",
+                                              "prepare_s", "journey_s", "time_s", "used", "stopped")} for r in rounds],
             "latency": outcome.get("latency"), "baseline_rescore": outcome.get("rescore"),
             "grid": outcome.get("grid"), "network": {k: (outcome.get("network") or {}).get(k) for k in (
                 "sources", "complete", "cache_key")} if outcome.get("network") else None,

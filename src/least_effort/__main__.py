@@ -69,8 +69,8 @@ def journey(args, parser):
     print(json.dumps({"journey": args.policy} | _summary(journeys[args.policy])
                      | {"others": {name: {"status": j.status, "effort_min": _summary(j)["effort_min"]}
                                    for name, j in journeys.items() if name != args.policy},
-                        "growth": [{k: r[k] for k in ("buffer_m", "road_margin_m", "shape", "time_s")}
-                                   for r in context["rounds"]]}))
+                        "growth": [{k: r.get(k) for k in ("buffer_m", "road_margin_m", "shape", "time_s", "used",
+                                                          "stopped")} for r in context["rounds"]]}))
     return 0
 
 

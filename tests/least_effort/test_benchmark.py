@@ -410,9 +410,16 @@ def journey_setup(tmp_path, roads=()):
     """walk_setup's area as journeys: roads R1 (local, paved: from beside the origin round the lake's north end to
     55 m east of the destination) and R2 (resource, loose: west from R1's start) in every road tile round it, a
     saved drive_walk run of case "drive" (1 km along R1, then the walk), the config's buffer 200 m (the cached
-    water layers' area) and a least-effort config whose buffer grows to 400 m at most."""
+    water layers' area; the lake is cached for a 400 m buffer too, so a grown grid knows its water) and a
+    least-effort config whose buffer grows to 400 m at most."""
+    from dataclasses import replace
+
     from fixtures import X0, Y0, dra, lonlat
     area, config, cases, saved, route = walk_setup(tmp_path)
+    first = area.settings
+    area.settings = replace(first, buffer_m=400.)
+    area.write_layers(lakes=[area.lake], rivers=[])
+    area.settings = first
     area.write_road_tiles([(dra(1), [(X0 + 100, Y0 - 230), (X0 + 380, Y0 - 230), (X0 + 380, Y0 - 120),
                                      (X0 + 700, Y0 - 120), (X0 + 700, Y0 - 255)]),
                            (dra(2, "resource", "loose"), [(X0 + 100, Y0 - 230), (X0 - 3000, Y0 - 230)])] + list(roads),

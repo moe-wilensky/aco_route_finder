@@ -12,7 +12,9 @@ same lock, refused past max_download_gb):
 Ways go into every `TILE_DEG` tile their box touches, parking points into the tile holding them, under
 `<work_dir>/least-effort/osm/vehicle-v{INDEX_VERSION}/`; the manifest (with the extract's boundary polygon,
 `aco_router.osm.POLY_URL`) is written last, so a build cut short is never read. `load` reads the tiles a box
-touches; a box reaching beyond the boundary polygon is not covered (status unavailable).
+touches. The boundary polygon (`boundary`) stands for British Columbia's and is the edge of what journeys
+consider: `least_effort.geodata` excludes terrain, paths and roads outside it, so a box reaching beyond it is
+still complete.
 
 OSM geometry never becomes a road: `least_effort.geodata` projects these records into `vehicle.OsmData`, and
 `vehicle.build` moves their attributes onto Digital Road Atlas lines.
@@ -44,6 +46,14 @@ def manifest(settings):
         return info if info.get("version") == INDEX_VERSION and info.get("polygon") else None
     except (OSError, ValueError):
         return None
+
+
+def boundary(settings):
+    """The extract's boundary polygon ([ring, hole] pairs, WGS84) from this index or aco_router's trail index;
+    None before either was built."""
+    from aco_router import osm
+    info = manifest(settings) or osm.manifest(settings)
+    return info["polygon"] if info else None
 
 
 def tiles(west, south, east, north):
@@ -170,7 +180,8 @@ def ensure_index(settings, session=None, cancelled=lambda: False, progress=lambd
 def load(settings, bounds, session=None, *, fetch=True, cancelled=lambda: False, progress=lambda info: None):
     """The indexed records within WGS84 `bounds` (west, south, east, north): {status, reason, ways (id, tags,
     geometry [[lon, lat]], barriers [[node id, lon, lat, tags]]), parking ([[lon, lat]]), osm_timestamp,
-    built_at}. Without an index: built first when fetch and online (ensure_index), else unavailable."""
+    built_at}. Bounds reaching beyond the extract's boundary are no gap: journeys do not go there (`boundary`).
+    Without an index: built first when fetch and online (ensure_index), else unavailable."""
     import requests
 
     from aco_router import geodata, osm
@@ -199,8 +210,6 @@ def load(settings, bounds, session=None, *, fetch=True, cancelled=lambda: False,
             return result | {"reason": "not enough memory to index the OpenStreetMap extract"}
         except (OSError, ValueError, RuntimeError) as exc:
             return result | {"reason": str(exc)}
-    if not osm.covers(info["polygon"], west, south, east, north):
-        return result | {"reason": f"the road area extends beyond the {info['name']} extract"}
     ways, parking, seen = [], [], set()
     for x, y in tiles(west, south, east, north):
         if cancelled():

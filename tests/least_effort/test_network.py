@@ -120,6 +120,19 @@ def test_bridges_and_tunnels_have_no_connectors_and_a_straight_profile(flag):
     assert len(deck) == 7 and (net.edge_flags[net.edge_sources == net.source_ids.index("deck")] == (BRIDGE if flag == "bridge" else TUNNEL)).all()
 
 
+def test_missing_elevation_outside_the_search_area_leaves_no_gap_inside():
+    outside = np.zeros((12, 12), bool)
+    outside[:, 8:] = True
+    z = plane(gx=0, gy=.05)
+    z[outside] = np.nan
+    road = line([[5, 55], [115, 55]])
+    net = build([road], grid(z), 30, outside=outside)
+    assert net.nodes[:, 0].max() == 80 and np.allclose(net.node_z, .05 * 55, atol=1e-5)
+    z[:, 7] = np.nan  # elevation missing inside, next to the edge: still a gap
+    net = build([road], grid(z), 30, outside=outside)
+    assert np.isnan(net.node_z[net.nodes[:, 0] >= 70]).all() and np.isfinite(net.node_z[net.nodes[:, 0] <= 45]).all()
+
+
 def test_edges_outside_the_search_area_are_dropped_and_not_counted_as_water():
     mask = np.zeros((12, 12), np.uint8)
     outside = np.zeros((12, 12), bool)

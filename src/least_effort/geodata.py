@@ -2,7 +2,8 @@
 
 `prepare_grid` builds a `TerrainGrid` on local data only: elevation from `aco_router.geodata.prepare_dem`
 (cached DEM tiles, LiDAR mosaicked in), mapped lakes and rivers from the cached BC water layers
-(`load_layers(fetch=False)`) as BARRIER, and cells outside a `search_polygon` as BARRIER. When a water layer is not cached, every cell that is not a
+(`load_layers(fetch=False)`) as BARRIER, and cells outside a `search_polygon` or beyond British Columbia's
+boundary (`osm_vehicle.boundary`, once an OpenStreetMap index gives it) as BARRIER. When a water layer is not cached, every cell that is not a
 barrier is UNKNOWN: passable, but not confirmed open. Streams are not barriers (Phase 1).
 
 Grid coordinates are metres of the projected CRS `aco_router` picks for the endpoints (`_metric_crs`,
@@ -18,7 +19,7 @@ cached BC Digital Road Atlas layer (`load_layers(fetch=False)["roads"]`) and the
 extract (`osm.load(fetch=False)`, ways `osm.permitted` allows), cached as `.npz` under
 `<work_dir>/least-effort/network/<key>/`, keyed by the grid's key, the sources' area, the polygon, the road
 layer, the OSM index (or why it is unavailable), grade_smoothing_m and NETWORK_VERSION. Surface factors are
-not in the key: edges store their class. Edges in cells outside a `search_polygon` are dropped.
+not in the key: edges store their class. Edges in cells outside a `search_polygon` or British Columbia are dropped.
 
 Journeys (3c): `road_tiles` reads the Digital Road Atlas in 10 km tiles (fetched when missing and online),
 `prepare_vehicle_network` builds the `VehicleNetwork` over a road area from those tiles and the OSM vehicle
@@ -27,6 +28,7 @@ index (`osm_vehicle`), cached under `<work_dir>/least-effort/vehicle/<key>/`, an
 """
 import json
 import math
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -36,7 +38,7 @@ from .contract import BARRIER, OPEN, UNKNOWN, TerrainGrid
 
 TERRAIN_VERSION = 1
 # Bump when network.build or the classification changes, so cached networks are rebuilt.
-NETWORK_VERSION = 1
+NETWORK_VERSION = 2
 WATER = ("lakes", "rivers")
 KNOWN = ("available", "stale")  # stale: cached copy kept after a failed refresh
 
@@ -53,6 +55,72 @@ def _layer_key(layer):
     return key + [layer["tiles_key"]] if "tiles_key" in layer else key  # road_tiles: every tile's key
 
 
+def _beyond(settings, crs, box):
+    """The BC boundary (osm_vehicle.boundary) when `box` (in crs) reaches beyond it, else None (also when no
+    index gives a boundary yet)."""
+    from aco_router import osm
+    from rasterio.warp import transform_bounds
+
+    from . import osm_vehicle
+    rings = osm_vehicle.boundary(settings)
+    return None if not rings or osm.covers(rings, *transform_bounds(crs, 4326, *box, densify_pts=21)) else rings
+
+
+def _inside(rings, lon, lat):
+    """Which WGS84 points lie inside the boundary's rings (even-odd, its sides straight in lon/lat)."""
+    lon, lat = np.asarray(lon, float), np.asarray(lat, float)
+    inside = np.zeros(lon.shape, bool)
+    if not lat.size:
+        return inside
+    south, north = lat.min(), lat.max()
+    for ring, _ in rings:  # a hole's crossings cancel its outer ring's
+        for (x1, y1), (x2, y2) in zip(ring, [*ring[1:], ring[0]]):
+            if y1 != y2 and max(y1, y2) > south and min(y1, y2) <= north:  # else no point's parallel meets the side
+                inside ^= ((y1 > lat) != (y2 > lat)) & (lon < x1 + (lat - y1) * (x2 - x1) / (y2 - y1))
+    return inside
+
+
+def _apart(rings, crs, box):
+    """Whether `box` (in crs) lies wholly outside the boundary: no side of the boundary meets its outline, a
+    corner is outside and it does not hold the whole boundary."""
+    from pyproj import Transformer
+    west, south, east, north = box
+    t = np.linspace(0, 1, 21)[:-1]  # the box's sides bend in lon/lat
+    corners = np.array([(west, south), (east, south), (east, north), (west, north)], float)
+    outline = np.concatenate([p + t[:, None] * (q - p) for p, q in zip(corners, np.roll(corners, -1, axis=0))])
+    p = np.column_stack(Transformer.from_crs(crs, 4326, always_xy=True).transform(*outline.T))
+    q = np.roll(p, -1, axis=0)
+
+    def side(a, b, c):  # which side of a -> b c lies on
+        return np.sign((b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0]))
+    for ring, _ in rings:
+        a = np.asarray(ring, float)[:, None]
+        b = np.roll(a, -1, axis=0)
+        apart_sides = (np.maximum(a, b) < np.minimum(p, q)) | (np.minimum(a, b) > np.maximum(p, q))
+        if ((side(a, b, p) * side(a, b, q) <= 0) & (side(p, q, a) * side(p, q, b) <= 0)
+                & ~apart_sides.any(axis=-1) & (a != b).any(axis=-1)).any():
+            return False
+    x, y = Transformer.from_crs(4326, crs, always_xy=True).transform(*rings[0][0][0])
+    return not (_inside(rings, p[:1, 0], p[:1, 1])[0] or (west <= x <= east and south <= y <= north))
+
+
+def _outside(settings, crs, cell_m, origin, shape, rings):
+    """Cells (centres) outside the drawn search_polygon or, with `rings` (_beyond), outside British Columbia;
+    None when neither applies. origin: the grid's north-west corner (x, y)."""
+    from aco_router import geodata
+    outside = None
+    if settings.search_polygon:
+        metadata = {"crs": crs, "transform": [cell_m, 0., origin[0], 0., -cell_m, origin[1]]}
+        outside = ~geodata.polygon_mask(settings.search_polygon, metadata, shape)
+    if rings:
+        from pyproj import Transformer
+        x, y = np.meshgrid(origin[0] + (np.arange(shape[1]) + .5) * cell_m,
+                           origin[1] - (np.arange(shape[0]) + .5) * cell_m)
+        beyond = ~_inside(rings, *Transformer.from_crs(crs, 4326, always_xy=True).transform(x, y))
+        outside = beyond if outside is None else outside | beyond
+    return outside
+
+
 def prepare_grid(settings, resolution_m, layer_settings=None):
     """(TerrainGrid, info) for an `aco_router` Settings (endpoints, buffer or bounds) at resolution_m.
 
@@ -64,7 +132,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
     info: `endpoints` (source and goal cells), `crs`, `grid_scale_factor`, `lidar_share` (cells from
     LiDAR tiers), `valid_fraction`, `water` (status per layer), `water_known`, `barrier_cells`,
     `unknown_cells`, `dem_cache_key`, `cache_key`, `cache_hit`, `fixed_area` (a search_polygon or bounds
-    set the area: engine.walk's fixed_area).
+    set the area: engine.walk's fixed_area), `boundary_clipped` (the grid reaches beyond British Columbia,
+    whose outside is BARRIER).
     """
     from aco_router import geodata
     from rasterio import Affine
@@ -75,10 +144,12 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
     dem, metadata, endpoints, source = geodata.prepare_dem(settings)
     layers = geodata.load_layers(layer_settings or settings, fetch=False)
     water, known = _water(layers)
+    transform, shape = Affine(*metadata["transform"]), np.shape(dem)
+    rings = _beyond(settings, metadata["crs"], (transform.c, transform.f - shape[0] * float(resolution_m),
+                                                transform.c + shape[1] * float(resolution_m), transform.f))
     key = geodata.cache_key([metadata["cache_key"], float(resolution_m), [_layer_key(layers.get(n, {})) for n in WATER],
-                             settings.search_polygon, TERRAIN_VERSION])
+                             settings.search_polygon, TERRAIN_VERSION] + ([rings] if rings else []))
     root = Path(settings.work_dir) / "least-effort" / "terrain" / key
-    transform = Affine(*metadata["transform"])
     hit = (root / "grid.npz").exists() and (root / "info.json").exists()
     if hit:
         grid = TerrainGrid.load(root / "grid.npz")
@@ -90,8 +161,9 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
         # all_touched, as aco_router.geodata.terrain_with_layers blocks water.
         blocked = (rasterize(shapes, out_shape=elevation.shape, transform=transform, all_touched=True, dtype="uint8")
                    .astype(bool) if shapes else np.zeros(elevation.shape, bool))
-        if settings.search_polygon:
-            blocked |= ~geodata.polygon_mask(settings.search_polygon, metadata, elevation.shape)
+        outside = _outside(settings, metadata["crs"], float(resolution_m), (transform.c, transform.f), shape, rings)
+        if outside is not None:
+            blocked |= outside
         mask = np.where(blocked, BARRIER, OPEN if known else UNKNOWN).astype(np.uint8)
         grid = TerrainGrid(elevation, mask, float(resolution_m), transform.c, transform.f, metadata["crs"])
         flags = np.array([t["lidar"] for t in metadata["tiers"]] + [False])
@@ -105,7 +177,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
         grid.save(root / "grid.npz")
         geodata.atomic_json(root / "info.json", info)
     return grid, info | {"endpoints": [tuple(map(int, cell)) for cell in endpoints], "cache_hit": hit,
-                         "fixed_area": bool(settings.search_polygon or settings.bounds)}
+                         "fixed_area": bool(settings.search_polygon or settings.bounds),
+                         "boundary_clipped": bool(rings)}
 
 
 def _network_lines(roads, trails, crs):
@@ -158,7 +231,7 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
     area = layer_settings or settings
     if roads is None:
         roads = geodata.load_layers(area, fetch=False).get("roads", {})
-    trails = osm.load(area, fetch=False)
+    trails = osm.load(area, fetch=False, clip=True)  # beyond the boundary: excluded below, as in prepare_grid
     sources = {"dra": {"status": roads.get("status", "unavailable"), "reason": roads.get("reason"),
                        "retrieved_at": roads.get("retrieved_at"), "features": len(roads.get("features") or [])},
                "osm": {"status": trails.get("status", "unavailable"), "reason": trails.get("reason"),
@@ -172,10 +245,8 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
     if hit:
         return Network.load(root / "network.npz"), json.loads((root / "info.json").read_text()) | {"cache_hit": True}
     lines, used = _network_lines(roads, trails, grid.crs)
-    outside = None
-    if settings.search_polygon:  # as prepare_grid: cells outside the drawn area
-        metadata = {"crs": grid.crs, "transform": [grid.cell_m, 0., grid.origin_x, 0., -grid.cell_m, grid.origin_y]}
-        outside = ~geodata.polygon_mask(settings.search_polygon, metadata, grid.shape)
+    outside = _outside(settings, grid.crs, grid.cell_m, (grid.origin_x, grid.origin_y), grid.shape,
+                       _beyond(settings, grid.crs, grid_box(grid)))
     built = network.build(lines, grid, smoothing, trails.get("blocked_nodes") or (), outside)
     for name in sources:
         sources[name]["used"] = used[name]
@@ -217,7 +288,8 @@ def road_area(grid, margin_m, origin=None, reach_m=0.):
 def road_tiles(settings, crs, box, fetch=True, session=None, cancelled=lambda: False):
     """The Digital Road Atlas over `box` ((xmin, ymin, xmax, ymax) in crs) from ROAD_TILE_M tiles on the CRS's
     grid, as aco_router.geodata.road_tiles fetches them (the same cached layers; a tile past the WFS feature
-    limit split in four, up to ROAD_SPLIT_DEPTH times): each tile from the cache, else fetched when fetch.
+    limit split in four, up to ROAD_SPLIT_DEPTH times): each tile from the cache, else fetched when fetch. Tiles
+    wholly beyond British Columbia (_beyond) are left out: they are neither fetched nor missing.
 
     Returns a layer: `features` (each DRA line once), `status` (available; stale when a tile is a cached copy
     kept after a failed refresh; partial or unavailable when tiles are missing, with `reason`), `tiles`,
@@ -231,20 +303,32 @@ def road_tiles(settings, crs, box, fetch=True, session=None, cancelled=lambda: F
         a, b, c, d = part
         return [(x, y, x + (c - a) / 2, y + (d - b) / 2) for x in (a, (a + c) / 2) for y in (b, (b + d) / 2)]
 
-    def cached(part, depth):
-        """Whether the tile, or (once split past the feature limit) each of its quarters, is cached."""
-        bbox = transform_bounds(crs, 4326, *part, densify_pts=21)
-        if (Path(settings.work_dir) / "layers" / (geodata.cache_key([layer_name, bbox]) + ".json")).exists():
-            return True
-        return depth < ROAD_SPLIT_DEPTH and all(cached(q, depth + 1) for q in quarters(part))
+    boxes, layers = {}, Path(settings.work_dir) / "layers"
+    cached = {path.name for path in layers.glob("*.json")} if layers.is_dir() else set()
+
+    def wgs84(part):
+        if part not in boxes:
+            boxes[part] = transform_bounds(crs, 4326, *part, densify_pts=21)
+        return boxes[part]
+
+    def hit(part):
+        return geodata.cache_key([layer_name, wgs84(part)]) + ".json" in cached
+
+    def split(part, depth):
+        """Whether a part of the tile was cached on its own (the tile was split past the feature limit before),
+        even when the download stopped before every part was."""
+        return depth < ROAD_SPLIT_DEPTH and any(hit(q) or split(q, depth + 1) for q in quarters(part))
+
+    rings = _beyond(settings, crs, box)
 
     def tile(part, depth):
-        bbox = transform_bounds(crs, 4326, *part, densify_pts=21)
-        hit = (Path(settings.work_dir) / "layers" / (geodata.cache_key([layer_name, bbox]) + ".json")).exists()
-        if not hit and depth < ROAD_SPLIT_DEPTH and all(cached(q, depth + 1) for q in quarters(part)):
-            for q in quarters(part):  # split before (past the feature limit): its quarters are cached
+        if rings and _apart(rings, crs, part):
+            return
+        if not hit(part) and split(part, depth):
+            for q in quarters(part):  # read the cached parts, fetch (or miss) the rest; never the whole tile again
                 tile(q, depth + 1)
             return
+        bbox = wgs84(part)
         layer = geodata.load_layers(settings, session, cancelled, fetch=fetch, road_bounds=bbox)["roads"]
         status = layer.get("status", "unavailable")
         if status not in KNOWN and depth < ROAD_SPLIT_DEPTH and "Feature limit" in str(layer.get("reason")):
@@ -257,10 +341,12 @@ def road_tiles(settings, crs, box, fetch=True, session=None, cancelled=lambda: F
             return
         for feature in layer.get("features") or []:
             props = feature.get("properties") or {}
-            line_id = props.get("DIGITAL_ROAD_ATLAS_LINE_ID") or props.get("OBJECTID")
-            if line_id is not None and line_id in seen:
-                continue
-            seen.add(line_id)
+            line_id = props.get("DIGITAL_ROAD_ATLAS_LINE_ID")
+            key = ("line", line_id) if line_id is not None else ("object", props.get("OBJECTID"))
+            if key[1] is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
             features.append(feature)
 
     xmin, ymin, xmax, ymax = box
@@ -277,8 +363,18 @@ def road_tiles(settings, crs, box, fetch=True, session=None, cancelled=lambda: F
             "tiles_key": geodata.cache_key(states)}
 
 
-def _road_lines(roads, crs):
-    """vehicle.RoadLine objects (in crs) of the drivable DRA lines; with the count used."""
+def _clip_lines(found, rings):
+    """(id, lon/lat coordinates, kind) lines cut to their runs of vertices inside the boundary."""
+    out = []
+    for source_id, coords, kind in found:
+        inside = np.flatnonzero(_inside(rings, coords[:, 0], coords[:, 1]))
+        out += [(source_id, coords[run], kind) for run in np.split(inside, np.flatnonzero(np.diff(inside) > 1) + 1)
+                if len(run) >= 2]
+    return out
+
+
+def _road_lines(roads, crs, rings=None):
+    """vehicle.RoadLine objects (in crs) of the drivable DRA lines, inside `rings` (_beyond) when given."""
     from pyproj import Transformer
 
     from aco_router.road_walking import attributes, lines
@@ -290,6 +386,8 @@ def _road_lines(roads, crs):
         line_id = str(props.get("DIGITAL_ROAD_ATLAS_LINE_ID") or "")
         if kind and line_id:
             found.append((f"dra:{line_id}", coords, kind))
+    if rings:
+        found = _clip_lines(found, rings)
     if not found:
         return []
     points = np.concatenate([coords for _, coords, _ in found])
@@ -337,8 +435,6 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
     info: vehicle.info counts plus `sources` (`dra`: status, reason, tiles, tiles_missing, features, used;
     `osm`: status, reason, osm_timestamp, ways, barriers, parking), `complete` (both loaded), `matches`
     (transfer_osm's counts), `area`, `cache_key`, `cache_hit`, `load_s`."""
-    import time
-
     from aco_router import geodata
     from rasterio.warp import transform_bounds
 
@@ -355,16 +451,18 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
                        "osm_timestamp": records.get("osm_timestamp"), "ways": len(records["ways"]),
                        "barriers": len({b[0] for w in records["ways"] for b in w["barriers"]}),
                        "parking": len(records["parking"])}}
+    rings = _beyond(settings, grid.crs, area)
     key = geodata.cache_key([grid_info["cache_key"], ped_info["cache_key"], list(area), roads["tiles_key"],
                              [records["status"], records.get("reason"), records.get("built_at"),
                               records.get("osm_timestamp"), osm_vehicle.INDEX_VERSION],
-                             drive_settings.osm_match_m, drive_settings.parking_match_m, VEHICLE_VERSION])
+                             drive_settings.osm_match_m, drive_settings.parking_match_m, VEHICLE_VERSION]
+                            + ([rings] if rings else []))
     root = Path(settings.work_dir) / "least-effort" / "vehicle" / key
     hit = not rebuild and (root / "vehicle.npz").exists() and (root / "info.json").exists()
     if hit:
         built, info = VehicleNetwork.load(root / "vehicle.npz"), json.loads((root / "info.json").read_text())
     else:
-        lines = _road_lines(roads, grid.crs)
+        lines = _road_lines(roads, grid.crs, rings)
         osm = _osm_data(records, grid.crs) if records["status"] in KNOWN else None
         built, counts = vehicle.build(lines, area, grid, ped, osm, drive_settings)
         sources["dra"]["used"] = len(lines)
@@ -375,7 +473,24 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
         built.save(root / "vehicle.npz")
         geodata.atomic_json(root / "info.json", info)
     built, ped = vehicle.attach(built, ped)
-    return built, ped, info | {"cache_hit": hit, "load_s": time.monotonic() - began}
+    return built, ped, info | {"boundary_clipped": bool(rings), "cache_hit": hit, "load_s": time.monotonic() - began}
+
+
+def _fill_elevation(settings, session, progress):
+    """The national 30 m DEM for settings' area where local data leave it without elevation (as
+    aco_router.geodata.acquire_data fetches it; no LiDAR is downloaded here). A failed download leaves the gap,
+    which the search's elevation_gap then judges."""
+    import rasterio
+    import requests
+
+    from aco_router import geodata as aco
+    if not aco.uncovered(settings):
+        return
+    progress("downloading the national 30 m DEM where local data leave gaps")
+    try:
+        aco.acquire_mrdem(settings, session)
+    except (requests.RequestException, rasterio.errors.RasterioError, OSError) as exc:
+        progress(f"national 30 m DEM download failed ({exc}): cells without elevation stay unknown")
 
 
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
@@ -388,38 +503,73 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     - the walk grid: in an auto area (no polygon or bounds) while any journey's coverage has grid_edge, its buffer
       (settings' buffer_m; "auto": aco_router's cap) doubles, up to [area] max_buffer_m;
     - the road area (road_area: the grid's box plus [drive] road_margin_m, within max_drive_km of the origin)
-      while any journey's coverage has road_edge, its margin doubles, up to [drive] max_road_margin_m.
+      while any journey's coverage has road_edge, its margin doubles (from at least ROAD_TILE_M), up to [drive]
+      max_road_margin_m.
 
-    Each round rebuilds the grid (water layers for its area: layer_settings' for the first round when given,
-    else fetched when fetch), the pedestrian network (Digital Road Atlas from road_tiles over the grid) and the
-    vehicle network, from their caches when they hold them, and runs engine.journey. Every journey's
-    coverage["growth"] lists the rounds (buffer_m, road_margin_m, shape, road_area, the flags per journey,
-    cache hits, time_s).
+    Each round rebuilds the grid (when fetch: the national 30 m DEM where local data leave gaps, and the water
+    layers for its area; layer_settings' water for the first round when given), the pedestrian network (Digital
+    Road Atlas from road_tiles over the grid) and the vehicle network, from their caches when they hold them, and
+    runs engine.journey. The rounds share [search] time_limit_s: each searches on the time earlier rounds' searches
+    left (data preparation is not counted). Growth stops, keeping the round before, when the grown area's water
+    layers cannot be loaded where that round's were, or when the grown round's primary journey is not proven
+    where that round's was; and it stops when the time is used up. Every journey's coverage["growth"] lists the
+    rounds (buffer_m, road_margin_m, shape, road_area, the flags per journey, cache hits, time_s, `used`: the
+    round reported; the last round's `stopped`: why growth stopped early, else None); an early stop also adds a
+    warning to every journey.
+
+    Only the primary journey decides whether a grown round is kept: a comparison the grown round leaves unproven
+    is reported so.
+
+    British Columbia's boundary (osm_vehicle.boundary; the vehicle index is built first when fetch) is the edge of
+    what journeys consider: terrain, paths and roads outside it are excluded, and being cut off there leaves
+    nothing uncovered. Endpoints outside it raise ValueError. Without an index (its sources are then missing
+    anyway) the boundary is unknown and nothing is cut.
 
     origin_road_id: the DRA line (dra:<id>) the car starts on (vehicle.snap_origin).
 
-    Returns (result, context): context holds the last round's grid, grid_info, network, network_info, vehicle,
-    vehicle_info, origin and destination (grid CRS), origin_road_id and the rounds."""
-    import time
+    Returns (result, context): context holds the reported round's grid, grid_info, network, network_info,
+    vehicle, vehicle_info, origin and destination (grid CRS), origin_road_id, the rounds and `stopped`."""
     from dataclasses import replace as replace_settings
 
     from aco_router import geodata as aco
     from aco_router.settings import AUTO
 
-    from . import engine
+    from . import engine, osm_vehicle
     from .contract import EffortParams
     params = EffortParams.from_settings(effort)
     fixed = bool(settings.search_polygon or settings.bounds)
     buffer = None if fixed else float(aco.auto_buffer_cap(settings) if settings.buffer_m == AUTO else settings.buffer_m)
     margin, spacing, rounds = float(effort.drive.road_margin_m), None, []
     lonlat = [[settings.start_lon, settings.start_lat], [settings.end_lon, settings.end_lat]]
+    reach = effort.drive.max_drive_km * 1000
+    spent, stopped, kept, water, new_area = 0., None, None, None, True
+    if fetch and osm_vehicle.boundary(settings) is None:  # the boundary is needed before the first grid
+        progress("preparing the OpenStreetMap vehicle index")
+        lons, lats = zip(*lonlat)
+        osm_vehicle.load(settings, (min(lons), min(lats), max(lons), max(lats)), session)
+    rings = osm_vehicle.boundary(settings)
+    if rings:
+        for name, inside in zip(("start", "end"), _inside(rings, *zip(*lonlat))):
+            if not inside:
+                raise ValueError(f"the {name} lies outside British Columbia, the edge of what journeys consider")
+
+    def proven(found):
+        return found.stats["search_status"] == "optimal"
+
     while True:
         began = time.monotonic()
         current = settings if fixed else replace_settings(settings, buffer_m=buffer)
-        water = layer_settings if not rounds and layer_settings is not None else current
-        if fetch and water is current:
-            progress(f"fetching map layers for a {buffer or 0:g} m buffer")
-            aco.load_layers(current, session, fetch=True)
+        if new_area:  # the first round, or a grown grid: its elevation and water (else the round before's)
+            water = layer_settings if not rounds and layer_settings is not None else current
+            if fetch:
+                _fill_elevation(current, session, progress)
+                if water is current:
+                    progress(f"fetching water layers for a {buffer or 0:g} m buffer")
+                    aco.load_layers(current, session, fetch=True, names=WATER)
+            if (kept and kept["info"]["water_known"]
+                    and not _water(aco.load_layers(water, fetch=False, names=WATER))[1]):
+                stopped = f"the water layers for a {buffer or 0:g} m buffer could not be loaded: the round before is kept"
+                break
         progress(f"preparing the grid (buffer {buffer or 0:g} m)")
         grid, info = prepare_grid(current, spacing or resolution_m, water)
         if spacing is None and info["lidar_share"] == 0 and no_lidar_resolution_m not in (None, resolution_m):
@@ -429,18 +579,19 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         progress("preparing the pedestrian network")
         roads = road_tiles(current, grid.crs, grid_box(grid), fetch, session)
         ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads)
-        area = road_area(grid, margin, origin, effort.drive.max_drive_km * 1000)
+        area = road_area(grid, margin, origin, reach)
         progress(f"preparing the vehicle network (road margin {margin:g} m)")
         vehicle, ped, vehicle_info = prepare_vehicle_network(current, grid, info, ped, ped_info, effort.drive, area,
                                                              fetch, session)
         progress(f"searching {grid.shape[0]} x {grid.shape[1]} cells")
         searched = time.monotonic()
-        result = engine.journey(grid, params, ped, vehicle, origin, destination, effort.search, effort.drive,
+        search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
+        result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id)
+        spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
-                        "status": j.status,
-                        "effort_min": j.effort_min if j.stats["search_status"] == "optimal" else None}
+                        "status": j.status, "effort_min": j.effort_min if proven(j) else None}
                  for name, j in journeys.items()}
         rounds.append({"round": len(rounds), "buffer_m": buffer, "road_margin_m": margin, "shape": list(grid.shape),
                        "resolution_m": grid.cell_m, "road_area": list(area), "flags": flags,
@@ -448,23 +599,39 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                        "cache_hit": {"grid": info["cache_hit"], "network": ped_info["cache_hit"],
                                      "vehicle": vehicle_info["cache_hit"]},
                        "prepare_s": searched - began, "journey_s": time.monotonic() - searched,
-                       "time_s": time.monotonic() - began})
+                       "time_s": time.monotonic() - began, "used": False})
+        if kept and proven(kept["result"]) and not proven(result):
+            stopped = (f"the grown round's primary journey ended {result.stats['search_status']}: "
+                       "the round before is kept")
+            break
+        kept = {"result": result, "round": rounds[-1], "grid": grid, "info": info, "ped": ped, "ped_info": ped_info,
+                "vehicle": vehicle, "vehicle_info": vehicle_info, "origin": origin, "destination": destination}
         grow_grid = (not fixed and buffer < effort.area.max_buffer_m
                      and any(f["grid_edge"] for f in flags.values()))
-        wider = min(2 * margin, effort.drive.max_road_margin_m)
+        wider = min(max(2 * margin, ROAD_TILE_M), effort.drive.max_road_margin_m)
         grow_roads = (any(f["road_edge"] for f in flags.values())
-                      and road_area(grid, wider, origin, effort.drive.max_drive_km * 1000) != area)
+                      and road_area(grid, wider, origin, reach) != area)
         if not (grow_grid or grow_roads):
             break
+        if spent >= effort.search.time_limit_s:
+            stopped = f"the searches used up time_limit_s ({effort.search.time_limit_s:g} s)"
+            break
+        new_area = grow_grid
         if grow_grid:
             buffer = min(2 * buffer, effort.area.max_buffer_m)
         if grow_roads:
             margin = wider
-    for j in journeys.values():
+    kept["round"]["used"] = True
+    rounds[-1]["stopped"] = stopped
+    result = kept["result"]
+    for j in [result, *result.comparisons.values()]:
         j.coverage["growth"] = rounds
-    context = {"grid": grid, "grid_info": info, "network": ped, "network_info": ped_info, "vehicle": vehicle,
-               "vehicle_info": vehicle_info, "origin": origin, "destination": destination,
-               "origin_road_id": origin_road_id, "rounds": rounds}
+        if stopped:
+            j.warnings.append(f"Growing the area stopped early: {stopped}.")
+    context = {"grid": kept["grid"], "grid_info": kept["info"], "network": kept["ped"],
+               "network_info": kept["ped_info"], "vehicle": kept["vehicle"], "vehicle_info": kept["vehicle_info"],
+               "origin": kept["origin"], "destination": kept["destination"], "origin_road_id": origin_road_id,
+               "rounds": rounds, "stopped": stopped}
     return result, context
 
 
