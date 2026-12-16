@@ -58,7 +58,8 @@ def test_repo_cases_have_runnable_inputs_and_todo_placeholders():
     ready = benchmark.load_cases(CASES)
     assert [case["name"] for case in ready] == ["5km-slocan-valley", "15km-slocan-valley", "30km-north-west",
                                                 "hillside-polygon", "slocan-drive", "slocan-drive-walk",
-                                                "slocan-park-drive-walk"]
+                                                "slocan-park-drive-walk", "dense-logging-roads",
+                                                "remote-wilderness", "remote-drive-walk"]
     for case in ready:
         settings = benchmark.existing_settings(base, case, seconds=600)
         assert (settings.start_lat, settings.end_lon, settings.profile) == (case["start_lat"], case["end_lon"], case["profile"])
@@ -72,7 +73,7 @@ def test_repo_cases_have_runnable_inputs_and_todo_placeholders():
     assert hillside.search_polygon == repo_cases()["hillside-polygon"]["settings"]["search_polygon"]
     assert (hillside.time_limit_s, hillside.road_time_limit_s) == (base.time_limit_s, base.road_time_limit_s)
     todo = {case["category"] for case in repo_cases().values() if case["status"] == "todo"}
-    assert todo == {"flat_throughput", "dense_logging_roads", "remote_wilderness", "mixed_lidar_coverage",
+    assert todo == {"flat_throughput", "mixed_lidar_coverage",
                     "dense_vegetation", "gpx_reference"}
 
 

@@ -159,7 +159,29 @@
     "road_origin_id": "2514891",
     "alternatives": false
    },
-   "notes": "Phase 3 gate (2026-12-14): origin on Hwy 6 at Slocan Park (an interior vertex of DRA line 2514891, arterial, paved), destination the 15km-slocan-valley case's remote start, 16 km east across the valley. No existing run yet: the journey engine uses the case's own area (buffer auto: aco_router's cap)."
+   "notes": "Phase 3 gate (2026-12-14): origin on Hwy 6 at Slocan Park (an interior vertex of DRA line 2514891, arterial, paved), destination the 15km-slocan-valley case's remote start, 16 km east across the valley. No existing run yet: the journey engine uses the case's own area (buffer auto: aco_router's cap).",
+   "repeat_origins": [
+    [
+     49.5184294,
+     -117.6174366
+    ],
+    [
+     49.5167549,
+     -117.6028664
+    ],
+    [
+     49.5166566,
+     -117.6019089
+    ],
+    [
+     49.5127595,
+     -117.597818
+    ],
+    [
+     49.523776,
+     -117.5548116
+    ]
+   ]
   },
   {
    "name": "flat-throughput",
@@ -169,15 +191,72 @@
   },
   {
    "name": "dense-logging-roads",
-   "status": "todo",
+   "status": "ready",
    "category": "dense_logging_roads",
-   "notes": "Area with a dense mesh of resource and abandoned logging roads; no case chosen yet."
+   "journey": "drive_walk",
+   "distance_km": 11,
+   "profile": "reasonably_fit",
+   "start_lat": 49.448107,
+   "start_lon": -117.4614674,
+   "end_lat": 49.4146607,
+   "end_lon": -117.3186934,
+   "settings": {
+    "road_origin_id": "2257847",
+    "alternatives": false
+   },
+   "notes": "Across the resource road network to a destination 542 m from the nearest cached DRA or OSM trail segment.",
+   "repeat_origins": [
+    [
+     49.4504301,
+     -117.4447812
+    ],
+    [
+     49.4497424,
+     -117.4340274
+    ],
+    [
+     49.4501079,
+     -117.4227587
+    ],
+    [
+     49.4478651,
+     -117.4136616
+    ],
+    [
+     49.4500877,
+     -117.3980485
+    ]
+   ]
   },
   {
    "name": "remote-wilderness",
-   "status": "todo",
+   "status": "ready",
    "category": "remote_wilderness",
-   "notes": "Journey far from any road or trail; no case chosen yet."
+   "journey": "walk",
+   "distance_km": 10,
+   "profile": "reasonably_fit",
+   "start_lat": 49.6258,
+   "start_lon": -117.635,
+   "end_lat": 49.537575,
+   "end_lon": -117.6080774,
+   "notes": "Start and finish 3550 m and 1802 m from the nearest cached DRA or OSM trail segment."
+  },
+  {
+   "name": "remote-drive-walk",
+   "status": "ready",
+   "category": "remote_drive_walk",
+   "journey": "drive_walk",
+   "distance_km": 11.8,
+   "profile": "reasonably_fit",
+   "start_lat": 49.5199834,
+   "start_lon": -117.6295264,
+   "end_lat": 49.6258,
+   "end_lon": -117.635,
+   "settings": {
+    "road_origin_id": "2514891",
+    "alternatives": false
+   },
+   "notes": "From Hwy 6 at Slocan Park to the remote-wilderness start."
   },
   {
    "name": "mixed-lidar-coverage",
