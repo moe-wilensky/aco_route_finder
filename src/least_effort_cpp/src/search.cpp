@@ -1,4 +1,4 @@
-#include "least_effort/search.hpp"
+#include "least_effort/core.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,30 +15,10 @@ namespace least_effort {
 
 namespace {
 
-struct Entry {
-    double cost;
-    std::size_t cell;
-    bool operator>(const Entry& other) const {
-        return cost > other.cost || (cost == other.cost && cell > other.cell);
-    }
-};
-
-// A coverage event a comparison of several seeds evaluates at the end: an edge state settled, or a state
-// lacking elevation that a settled one borders; dist is the settled state's.
-struct Record {
-    std::size_t state;
-    double dist;
-};
-
 struct SeedRef {
     std::size_t state;
     std::uint32_t comparison, index;
 };
-
-constexpr std::size_t kMinHeap = 1024;
-constexpr std::size_t kMinRecords = 64;
-constexpr std::size_t kTimeCheckEvery = 1024;
-constexpr double kInf = std::numeric_limits<double>::infinity();
 
 // A state's position: a cell's centre and elevation, or a vertex's point and height (NaN where missing).
 struct Spot {
@@ -113,16 +93,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     const bool judging = count > 0;
     std::optional<EffortBound> bound;
     if (judging) bound.emplace(params);
-    const std::size_t base = net.bytes() + states * sizeof(double) + n * sizeof(std::int8_t) +
-                             vertices * sizeof(std::int64_t) + seed_bytes + (bound ? bound->bytes() : 0);
-    const auto fits = [&](std::size_t bytes) { return limits.memory_limit_bytes == 0 || bytes <= limits.memory_limit_bytes; };
+    SearchCore core(grid, net, params, limits, out, start);
     const char* phase = "search";
-    std::vector<Entry> heap;
-    std::vector<Record> gap_records, edge_records;
-    const auto held = [&] {
-        return base + (heap.capacity() + gap_records.capacity() + edge_records.capacity()) * sizeof(Entry);
-    };
-    static_assert(sizeof(Record) == sizeof(Entry));
+    auto& gap_records = core.gap_records;
+    auto& edge_records = core.edge_records;
     const auto finish = [&] {
         out.runtime_s = elapsed();
         out.gap_records = gap_records.size();
@@ -135,43 +109,14 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.limit_phase = phase;
         for (std::size_t k = 0; k < count; ++k) {
             if (done[k]) continue;
-            out.comparisons[k] = ComparisonResult{};
+            out.comparisons[k].seed = -1;
             out.comparisons[k].status = Status::kLimit;
             out.comparisons[k].limit = why;
             out.comparisons[k].limit_phase = phase;
         }
         return finish();
     };
-    if (!fits(base + kMinHeap * sizeof(Entry))) return stop("memory");
-    out.dist.assign(states, kInf);
-    out.next_dir.assign(n, -1);
-    out.next_state.assign(vertices, -1);
-    heap.reserve(kMinHeap);
-    out.peak_bytes = held();
-
-    // Grows a buffer for one more entry, the old buffer and the new counted while it doubles; false when the
-    // memory limit forbids it.
-    const auto grow = [&](auto& buffer, std::size_t first) {
-        if (buffer.size() < buffer.capacity()) return true;
-        const std::size_t grown = std::max(first, 2 * buffer.capacity());
-        const std::size_t during = held() + grown * sizeof(Entry);
-        if (!fits(during)) return false;
-        buffer.reserve(grown);
-        out.peak_bytes = std::max(out.peak_bytes, during);
-        return true;
-    };
-    const auto room = [&] { return grow(heap, kMinHeap); };
-    const std::greater<Entry> later;
-    // Offers state u the cost `cost`; false when the heap cannot grow.
-    const auto relax = [&](std::size_t u, double cost, auto&& record) {
-        if (!(cost < out.dist[u])) return true;
-        if (!room()) return false;
-        out.dist[u] = cost;
-        record();
-        heap.push_back({cost, u});
-        std::push_heap(heap.begin(), heap.end(), later);
-        return true;
-    };
+    if (!core.initialize(seed_bytes + (bound ? bound->bytes() : 0))) return stop("memory");
 
     const auto spot = [&](std::size_t s) {
         if (s < n) {
@@ -180,15 +125,6 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         }
         return Spot{net.x(s - n), net.y(s - n), net.z(s - n), -1, -1};
     };
-    const auto standable_state = [&](std::size_t s) {
-        return s < n ? grid.standable(static_cast<long>(s / grid.cols), static_cast<long>(s % grid.cols))
-                     : !std::isnan(net.z(s - n));
-    };
-    const auto void_state = [&](std::size_t s) {
-        return s < n ? grid.lacks_elevation(static_cast<long>(s / grid.cols), static_cast<long>(s % grid.cols))
-                     : std::isnan(net.z(s - n));
-    };
-
     // Coverage: L(p, x) from a seed's spot to a state's; between cells the distance is cell_m x the offset.
     const double flat = judging ? bound->flat() : 0.0;
     const auto reach = [&](const Spot& from, const Spot& to) {
@@ -223,7 +159,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     };
     // Whether the states that can reach g border a movement closed only by missing elevation (or g lacks it),
     // and include an edge state.
-    bool goal_gap = void_state(goal), goal_edge = false;
+    bool goal_gap = core.void_state(goal), goal_edge = false;
     bool recording_failed = false;
     const auto any_lazy_open = [&] {
         for (std::size_t k = 0; k < count; ++k)
@@ -239,18 +175,12 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             if (!done[k] && comparisons[k].seeds.size() == 1)
                 gap_least[k] = std::min(gap_least[k], dist + (comparisons[k].seeds[0].access + reach(seed_spots[k][0], at)));
         if (lazy && any_lazy_open()) {
-            if (!grow(gap_records, kMinRecords)) {
+            if (!core.grow(gap_records, kMinRecords)) {
                 recording_failed = true;
                 return;
             }
             gap_records.push_back({w, dist});
         }
-    };
-    // Connector k is closed only by missing elevation: its cell is no barrier, and it or the node lacks a height.
-    const auto connector_void = [&](std::size_t k) {
-        const auto c = static_cast<std::size_t>(net.conn_cell[k]);
-        return grid.mask[c] != kBarrier &&
-               (std::isnan(grid.elevation[c]) || std::isnan(net.z(static_cast<std::size_t>(net.conn_node[k]))));
     };
     const auto is_seed = [&](std::size_t s) {
         if (many) return ((seed_bits[s >> 6] >> (s & 63)) & 1U) != 0;
@@ -304,21 +234,16 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.records_s += elapsed() - began;
     };
 
-    if (standable_state(goal)) {
+    if (core.standable_state(goal)) {
         bool open = count == 0;
-        for (const SeedRef& ref : refs) open = open || standable_state(ref.state) || void_state(ref.state);
+        for (const SeedRef& ref : refs) open = open || core.standable_state(ref.state) || core.void_state(ref.state);
         if (open) {
-            out.dist[goal] = 0.0;
-            heap.push_back({0.0, goal});
+            if (!core.seed(goal)) return stop("memory");
         }
     }
-    while (!heap.empty()) {
-        std::pop_heap(heap.begin(), heap.end(), later);
-        const Entry top = heap.back();
-        heap.pop_back();
-        if (top.cost > out.dist[top.cell]) continue;  // stale (lazy deletion)
-        if (limits.max_expansions && out.expanded >= limits.max_expansions) return stop("expansions");
-        if (out.expanded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
+    Entry top;
+    while (core.pop(top)) {
+        if (const char* why = core.limit()) return stop(why);
         ++out.expanded;
         const double d = top.cost;
         if (count && is_seed(top.cell)) {
@@ -328,9 +253,11 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 settled[it->comparison][it->index] = 1;
                 if (done[it->comparison]) continue;
                 auto& result = out.comparisons[it->comparison];
+                ++result.seeds_settled;
                 const double total = comparisons[it->comparison].seeds[it->index].access + d;
                 if (total < best[it->comparison] ||
                     (total == best[it->comparison] && static_cast<std::int64_t>(it->index) < result.seed)) {
+                    if (total < best[it->comparison]) result.trace.emplace_back(elapsed(), total);
                     best[it->comparison] = total;
                     result.seed = it->index;
                 }
@@ -350,7 +277,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                     edge_least[k] = std::min(edge_least[k],
                                              d + ((comparisons[k].seeds[0].access + reach(seed_spots[k][0], at)) - slack));
             if (lazy && any_lazy_open()) {
-                if (grow(edge_records, kMinRecords)) {
+                if (core.grow(edge_records, kMinRecords)) {
                     edge_records.push_back({top.cell, d});
                 } else {
                     recording_failed = true;
@@ -361,45 +288,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         for (std::size_t k = 0; k < count; ++k)
             if (now[k]) decide(k);
         if (all_done) break;
-        if (top.cell >= n) {  // a vertex v: its neighbours u charge u -> v, its connectors' cells c -> v
-            const std::size_t v = top.cell - n;
-            for (auto k = net.offsets[v]; k < net.offsets[v + 1]; ++k) {
-                const std::size_t u = static_cast<std::size_t>(net.target[k]);
-                if (std::isnan(net.z(u))) border(n + u, d);
-                if (!relax(n + u, d + net.in_cost[k], [&] { out.next_state[u] = static_cast<std::int64_t>(top.cell); }))
-                    return stop("memory");
-            }
-            for (auto i = net.node_conn[v]; i < net.node_conn[v + 1]; ++i) {
-                const auto k = static_cast<std::size_t>(net.conn_of[i]);
-                const auto c = static_cast<std::size_t>(net.conn_cell[k]);
-                if (connector_void(k)) border(c, d);
-                if (!relax(c, d + net.to_node[k], [&] { out.next_dir[c] = static_cast<std::int8_t>(kDirections + net.conn_rank[k]); }))
-                    return stop("memory");
-            }
-        } else {
-            const long row = static_cast<long>(top.cell / grid.cols), col = static_cast<long>(top.cell % grid.cols);
-            for (int dir = 0; dir < kDirections; ++dir) {
-                // u steps in direction dir onto v = top.cell.
-                const long ur = row - kDr[dir], uc = col - kDc[dir];
-                if (!grid.inside(ur, uc)) continue;
-                const double step = step_effort(grid, params, ur, uc, dir);
-                if (!std::isfinite(step)) {
-                    if (step_needs_elevation(grid, ur, uc, dir)) border(grid.index(ur, uc), d);
-                    continue;
-                }
-                const std::size_t u = grid.index(ur, uc);
-                if (!relax(u, d + step, [&] { out.next_dir[u] = static_cast<std::int8_t>(dir); })) return stop("memory");
-            }
-            if (net.has_connectors(top.cell)) {  // vertices walk to this cell's centre
-                const auto [first, last] = net.cell_connectors(top.cell);
-                for (std::size_t k = first; k < last; ++k) {
-                    const auto v = static_cast<std::size_t>(net.conn_node[k]);
-                    if (connector_void(k)) border(n + v, d);
-                    if (!relax(n + v, d + net.to_cell[k], [&] { out.next_state[v] = static_cast<std::int64_t>(top.cell); }))
-                        return stop("memory");
-                }
-            }
-        }
+        if (!core.expand<Direction::reverse>(top, border)) return stop("memory");
         if (recording_failed) return stop("memory");
     }
     // The heap is empty (or every comparison decided): every state that can reach g within a comparison's
@@ -409,104 +298,9 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     out.runtime_s = elapsed();
     if (count == 0) return finish();
 
-    // Comparisons no seed of which was reached: could missing elevation join a seed to g? A flood from its
-    // seeds over open movements and those closed only by missing elevation (cells and nodes without it as
-    // wildcards; grade still closes movements between known heights) until it reaches g or a state that can
-    // reach g (finite dist). States it marks are not g's region (open movements alone would have joined them),
-    // and states without elevation never are. Without a gap at g's region it cannot reach it, and runs only to
-    // find an edge state (g's region holding one): it stops at the first.
     phase = "coverage";
-    const auto marked = [&](std::size_t s) {
-        return s < n ? out.next_dir[s] == kFromSource : out.next_state[s - n] == kFromSourceState;
-    };
-    const auto mark = [&](std::size_t s, bool on) {
-        if (s < n) {
-            out.next_dir[s] = on ? kFromSource : -1;
-        } else {
-            out.next_state[s - n] = on ? kFromSourceState : -1;
-        }
-    };
-    bool flooded_before = false;
-    for (std::size_t k = 0; k < count; ++k) {
-        if (done[k]) continue;
-        auto& result = out.comparisons[k];
-        result.status = Status::kExhausted;
-        if (!goal_gap && !goal_edge) continue;
-        if (flooded_before) {  // clear the last flood's marks (no state it marked has a finite dist)
-            for (std::size_t s = 0; s < n; ++s)
-                if (out.next_dir[s] == kFromSource) out.next_dir[s] = -1;
-            for (std::size_t v = 0; v < vertices; ++v)
-                if (out.next_state[v] == kFromSourceState) out.next_state[v] = -1;
-        }
-        flooded_before = true;
-        bool gap = false;  // a seed on g: a goal without elevation, the walk's only state
-        bool edge_reached = false;
-        const auto reach_state = [&](std::size_t s) {  // false when the stack cannot grow
-            if (marked(s)) return true;
-            if (s == goal || std::isfinite(out.dist[s])) {
-                gap = true;
-                return true;
-            }
-            if (!room()) return false;
-            mark(s, true);
-            edge_reached = edge_reached || edge_state(s);
-            heap.push_back({0.0, s});
-            return true;
-        };
-        heap.clear();  // reused as the flood's stack
-        for (const Seed& seed : comparisons[k].seeds) {
-            if (seed.state == goal) gap = true;
-            if (gap || marked(seed.state) || !(standable_state(seed.state) || void_state(seed.state))) continue;
-            if (!room()) return stop("memory");
-            mark(seed.state, true);
-            edge_reached = edge_reached || edge_state(seed.state);
-            heap.push_back({0.0, seed.state});
-        }
-        const auto settled_flood = [&] { return gap || (edge_reached && !goal_gap); };
-        std::size_t flooded = 0;
-        while (!settled_flood() && !heap.empty()) {
-            const std::size_t state = heap.back().cell;
-            heap.pop_back();
-            if (++flooded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return stop("time");
-            if (state >= n) {
-                const std::size_t v = state - n;
-                for (auto e = net.offsets[v]; e < net.offsets[v + 1] && !settled_flood(); ++e) {
-                    const auto u = static_cast<std::size_t>(net.target[e]);
-                    if ((std::isfinite(net.out_cost[e]) || std::isnan(net.z(v)) || std::isnan(net.z(u))) &&
-                        !reach_state(n + u))
-                        return stop("memory");
-                }
-                for (auto i = net.node_conn[v]; i < net.node_conn[v + 1] && !settled_flood(); ++i) {
-                    const auto c = static_cast<std::size_t>(net.conn_of[i]);
-                    if ((std::isfinite(net.to_cell[c]) || connector_void(c)) &&
-                        !reach_state(static_cast<std::size_t>(net.conn_cell[c])))
-                        return stop("memory");
-                }
-                continue;
-            }
-            const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
-            for (int dir = 0; dir < kDirections && !settled_flood(); ++dir) {
-                const long wr = row + kDr[dir], wc = col + kDc[dir];
-                if (!grid.inside(wr, wc)) continue;
-                if (!std::isfinite(step_effort(grid, params, row, col, dir)) && !step_needs_elevation(grid, row, col, dir))
-                    continue;
-                if (!reach_state(grid.index(wr, wc))) return stop("memory");
-            }
-            if (!settled_flood() && net.has_connectors(state)) {
-                const auto [first, last] = net.cell_connectors(state);
-                for (std::size_t c = first; c < last && !settled_flood(); ++c)
-                    if ((std::isfinite(net.to_node[c]) || connector_void(c)) &&
-                        !reach_state(n + static_cast<std::size_t>(net.conn_node[c])))
-                        return stop("memory");
-            }
-        }
-        if (gap) {
-            result.status = Status::kIncompleteCoverage;
-        } else {
-            result.edge_join = goal_edge && edge_reached;
-        }
-        done[k] = 1;
-    }
+    if (const char* why = core.exhausted(comparisons, done, goal, goal_gap, goal_edge, edge_state))
+        return stop(why);
     return finish();
 }
 
@@ -557,7 +351,9 @@ SearchResult as_walk(JourneyResult&& journey) {
         out.limit = journey.limit;
         out.limit_phase = journey.limit_phase;
     } else {
-        const ComparisonResult& walk = journey.comparisons.front();
+        auto& walk = journey.comparisons.front();
+        out.trace = std::move(walk.trace);
+        out.seeds_settled = walk.seeds_settled;
         out.status = walk.status;
         out.limit = walk.limit;
         out.limit_phase = walk.limit_phase;

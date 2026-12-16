@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "least_effort/core.hpp"
 #include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
@@ -245,6 +246,54 @@ struct Road {
     }
 };
 
+// Compare individual directed relaxations, including uphill and downhill connectors.
+void test_shared_core() {
+    auto p = defaults();
+    p.surface_factors = {1., 1.05, 1.2, 1.25};
+    Grid slope(3, 9);
+    for (std::size_t i = 0; i < slope.z.size(); ++i) slope.z[i] = float(i % 9);
+    Road road;
+    for (std::size_t i = 0; i < road.z.size(); ++i) road.z[i] = double(i) + .25;
+    const auto grid = slope.view();
+    const Graph graph(grid, road.view(), p);
+    const EffortBound bound(p);
+    const Limits limits;
+    const auto n = grid.size(), size = n + graph.vertices();
+    const auto point = [&](std::size_t i) -> std::array<double, 3> {
+        if (i >= n) return {graph.x(i - n), graph.y(i - n), graph.z(i - n)};
+        return {grid.centre_x(i % grid.cols), grid.centre_y(i / grid.cols), grid.elevation[i]};
+    };
+    const auto lower = [&](std::size_t u, std::size_t v, bool flat) {
+        const auto a = point(u), b = point(v);
+        const auto d = std::hypot(a[0] - b[0], a[1] - b[1]);
+        return flat ? d * bound.flat() : bound(d, b[2] - a[2]);
+    };
+    const auto neighbours = [&]<Direction direction>(std::size_t u) {
+        JourneyResult result;
+        SearchCore core(grid, graph, p, limits, result, std::chrono::steady_clock::now());
+        check(core.initialize(0) && core.seed(u), "initialize directed expansion");
+        Entry top{};
+        check(core.pop(top) && core.expand<direction>(top, [](auto, auto) {}), "expand one state");
+        return result.dist;
+    };
+    std::vector<std::vector<double>> reverse;
+    for (std::size_t v = 0; v < size; ++v)
+        reverse.push_back(neighbours.operator()<Direction::reverse>(v));
+    for (std::size_t u = 0; u < size; ++u) {
+        const auto forward = neighbours.operator()<Direction::forward>(u);
+        for (std::size_t v = 0; v < size; ++v) {
+            check(forward[v] == reverse[v][u], "reverse expansion charges the forward cost");
+            if (!std::isfinite(forward[v])) continue;
+            for (bool flat : {true, false}) {
+                const auto step = lower(u, v, flat);
+                check(step <= forward[v] + 1e-12, "movement dominates guidance");
+                for (std::size_t w = 0; w < size; ++w)
+                    check(lower(u, w, flat) <= step + lower(v, w, flat) + 1e-12, "triangle inequality");
+            }
+        }
+    }
+}
+
 void test_network() {
     auto p = defaults();
     p.surface_factors = {1.0, 1.05, 1.2, 1.25};
@@ -473,6 +522,8 @@ void test_journey() {
     check(near(c[1].cost, 1.0 + walk_from(field.at(2, 15))) && c[1].seed == 1, "a nearer seed with access");
     check(near(c[2].cost, walk_from(field.at(2, 0))) && c[2].seed == 1, "a dear seed loses");
     check(c[3].seed == 0, "equal seeds: the lower index");
+    check(c[3].seeds_settled == 2 && c[3].trace.size() == 1, "ties count both seeds but improve once");
+    check(c[2].trace.size() == 2 && c[2].trace.back().second == c[2].cost, "trace includes the cheaper seed");
     check(near(c[4].cost, walk_from(field.at(4, 0))) && c[4].seed == 17, "more seeds than fit inline");
     for (const auto& one : c) check(one.status == Status::kOptimal && !one.elevation_gap, "each comparison proven");
     const auto path = reconstruct(field.view(), Graph{}, r.dist, r.next_dir, r.next_state, field.at(2, 15),
@@ -483,12 +534,20 @@ void test_journey() {
     const auto limited = journey(field.view(), p, field.at(2, 19), comparisons, one);
     check(limited.status == Status::kLimit, "a limit stops the journey");
     for (const auto& x : limited.comparisons) check(x.status == Status::kLimit, "a limit leaves each comparison open");
+    comparisons[0].seeds.push_back({field.at(2, 19), 100.});
+    const auto stopped = journey(field.view(), p, field.at(2, 19), comparisons, one);
+    const auto& candidate = stopped.comparisons[0];
+    check(candidate.status == Status::kLimit && candidate.seed == -1 && !std::isfinite(candidate.cost),
+          "a tentative winner remains unproven at the expansion limit");
+    check(candidate.seeds_settled == 1 && candidate.trace.size() == 1 && candidate.trace[0].second == 100.,
+          "a limit retains the incumbent only in the trace");
 }
 
 int main() {
     test_checksum();
     test_step_effort();
     test_search();
+    test_shared_core();
     test_network();
     test_coverage();
     test_drive();

@@ -59,10 +59,13 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     `elevation_gap` or `grid_edge`, UNKNOWN cells on the path, or a network source missing; an exhausted
     search too when a network source is missing or (`grid_edge`) when both its ends reach the grid's edge.
 
+    As in journey, stats.trace holds (native walking search seconds, effort minutes) at each strict
+    improvement. stats.seeds_settled counts seed entries evaluated while this comparison was open.
     fixed_area: the grid is the area the walk may use (a drawn polygon or bounds), so a walk outside it is
     not wanted: `grid_edge` is not judged (None) and no walk leaving the grid is considered.
     """
     search = search or Search()
+    search.validate()
     net = network if network is not None else Network.empty()
     out = native().walk(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
                         params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
@@ -76,6 +79,7 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in out["states"]]
     stats = {"search_status": out["status"], "limit": out["limit"] or None, "limit_phase": out["limit_phase"] or None,
              "expanded": out["expanded"], "peak_bytes": out["peak_bytes"], "runtime_s": out["runtime_s"],
+             "trace": out["trace"], "seeds_settled": out["seeds_settled"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
     legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"])
     status, coverage, warnings = _coverage(grid, network, network_info, out, stats["cells"], fixed_area)
@@ -360,10 +364,13 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
        (network and vehicle sources, elevation_gap, grid_edge, road_edge); in an auto area grid_edge also
        holds when parking on a road outside the grid and walking in might be cheaper (outside_stops).
 
+    Each comparison's trace includes access and parking in effort. Its clock starts with the native
+    walking search, after driving. An improvement in the trace does not imply a proven result.
     search: limits shared by the drives and the walking search (time_limit_s is one deadline over all of them).
     network_info, vehicle_info: the networks' info (their sources' status; None: taken as complete).
     fixed_area: as walk's."""
     search = search or Search()
+    search.validate()
     drive_settings = drive_settings or settings_module.Drive()
     dparams = DriveParams.from_drive(drive_settings)
     started = time.monotonic()
@@ -468,6 +475,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         d = drives.get(POLICY[name])
         stats = {"journey": name, "search_status": c["status"], "limit": c["limit"] or None,
                  "limit_phase": c["limit_phase"] or None, "expanded": out["expanded"], "peak_bytes": out["peak_bytes"],
+                 "trace": c["trace"], "seeds_settled": c["seeds_settled"],
                  "runtime_s": out["runtime_s"], "drive": d.stats if d is not None else None}
         if d is not None and d.status == "limit":  # stops the drive did not settle may be cheaper: not proven
             c["status"] = "limit"

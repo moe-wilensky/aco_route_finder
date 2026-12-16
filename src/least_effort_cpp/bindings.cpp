@@ -185,6 +185,8 @@ PYBIND11_MODULE(least_effort_native, m) {
             }
             py::dict out;
             out["status"] = least_effort::status_name(r.status);
+            out["trace"] = r.trace;
+            out["seeds_settled"] = r.seeds_settled;
             out["limit"] = r.limit;
             out["limit_phase"] = r.limit_phase;
             out["elevation_gap"] = r.elevation_gap;
@@ -262,6 +264,8 @@ PYBIND11_MODULE(least_effort_native, m) {
                 const auto& c = r.comparisons[k];
                 py::dict one;
                 one["status"] = least_effort::status_name(c.status);
+                one["trace"] = c.trace;
+                one["seeds_settled"] = c.seeds_settled;
                 one["limit"] = c.limit;
                 one["limit_phase"] = c.limit_phase;
                 one["cost"] = c.cost;

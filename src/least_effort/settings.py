@@ -96,8 +96,11 @@ class Search:
     memory_limit_mb: float = 0.
     # States (cells and network vertices) a search may settle; 0: no limit.
     max_expansions: int = 0
+    strategy: str = "reverse_dijkstra"
 
     def validate(self):
+        if self.strategy != "reverse_dijkstra":
+            raise ValueError("search.strategy must be reverse_dijkstra")
         if not 0 < self.time_limit_s < math.inf:
             raise ValueError("time_limit_s must be positive")
         if not 0 <= self.memory_limit_mb < math.inf:
@@ -193,6 +196,8 @@ def _parse(key, value):
         return parse_curve(value)
     if key.endswith("_kmh"):
         return parse_table(value)
+    if key == "strategy":
+        return value
     if key == "enabled":
         return parse_bool(value)
     return float(value)

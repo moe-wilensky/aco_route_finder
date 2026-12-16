@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "least_effort/effort.hpp"
@@ -45,6 +46,8 @@ struct Limits {
 };
 
 struct SearchResult {
+    std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
+    std::size_t seeds_settled = 0;  // seed entries evaluated before this comparison finished
     Status status = Status::kExhausted;
     const char* limit = "";  // "time", "expansions" or "memory" when status is kLimit
     const char* limit_phase = "";  // kLimit: "graph" (walk: building the network graph), "search", or
@@ -118,6 +121,8 @@ struct Comparison {
 inline constexpr std::size_t kInlineSeeds = 16;
 
 struct ComparisonResult {
+    std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
+    std::size_t seeds_settled = 0;  // seed entries evaluated before this comparison finished
     Status status = Status::kExhausted;
     const char* limit = "";
     const char* limit_phase = "";

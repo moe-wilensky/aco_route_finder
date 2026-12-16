@@ -62,3 +62,12 @@ def test_network_section_reads_from_ini():
     s = Settings.from_ini("least_effort.ini")
     assert s.network.grade_smoothing_m == 30 and s.effort.abandoned_road_factor == 1.25
     assert Settings.from_dict({"network": {"grade_smoothing_m": "0"}}).network.grade_smoothing_m == 0
+
+
+def test_search_strategy(tmp_path):
+    assert Settings.from_dict({"search": {}}).search.strategy == "reverse_dijkstra"
+    path = tmp_path / "strategy.ini"
+    path.write_text("[search]\nstrategy = reverse_dijkstra\n")
+    assert Settings.from_ini(path).to_dict()["search"]["strategy"] == "reverse_dijkstra"
+    with pytest.raises(ValueError, match="strategy"):
+        Settings.from_dict({"search": {"strategy": "unknown"}})
