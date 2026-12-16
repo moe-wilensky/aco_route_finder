@@ -36,6 +36,16 @@ enum class Status { kOptimal, kExhausted, kIncompleteCoverage, kLimit };
 
 const char* status_name(Status status);
 
+struct Path {
+    std::vector<std::size_t> states;   // source first, goal last: cells [0, N), vertices N + v
+    std::vector<double> dist;          // the search's effort from each state to the goal
+    std::vector<double> cumulative_m;  // 3D length from the source to each state
+    std::vector<std::int64_t> edges;   // per movement: the network edge walked, -1 for a step or connector
+    double length_m = 0.0;             // 3D
+};
+
+enum class Guidance { reverse, none, flat, elevation };
+
 struct Limits {
     double time_limit_s = std::numeric_limits<double>::infinity();
     std::size_t max_expansions = 0;      // 0: none
@@ -43,9 +53,13 @@ struct Limits {
                                          // (both buffers while it grows)
     // When the time limit and runtime_s count from (walk: before the graph is built); unset: the search's start.
     std::optional<std::chrono::steady_clock::time_point> started;
+    Guidance guidance = Guidance::reverse;
 };
 
 struct SearchResult {
+    Path path;  // J2 saves its winner before reusing the arrays for coverage.
+    const char* search = "reverse";
+    std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
     std::size_t seeds_settled = 0;  // seed entries evaluated before this comparison finished
     Status status = Status::kExhausted;
@@ -97,12 +111,12 @@ SearchResult reverse_dijkstra(const GridView& grid, const EffortParams& params, 
 
 // The walk with a network: builds `graph` from `network` within the limits (refused before building when
 // Graph::estimate_bytes passes the memory limit; a build past the time limit stops; both kLimit with
-// limit_phase "graph"), then reverse_dijkstra on it, the time limit counted from the build's start. An
+// limit_phase "graph"), then the selected search, the time limit counted from the build's start. An
 // empty network builds nothing (graph stays default-constructed).
 SearchResult walk(const GridView& grid, const EffortParams& params, std::size_t source, std::size_t goal,
                   Limits limits, const NetworkView& network, Graph& graph, bool judge_edge = true);
 
-// --- Journeys: one reverse search serving K comparisons ---
+// --- Journeys: K comparisons sharing reverse coverage ---
 
 // A walking start: a state (a cell, or N + a network vertex) and the effort spent reaching it (0 for the
 // walking origin; a drive and parking for a stop's pedestrian node).
@@ -121,6 +135,9 @@ struct Comparison {
 inline constexpr std::size_t kInlineSeeds = 16;
 
 struct ComparisonResult {
+    Path path;  // J2 saves its winner before reusing the arrays for coverage.
+    const char* search = "reverse";
+    std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
     std::size_t seeds_settled = 0;  // seed entries evaluated before this comparison finished
     Status status = Status::kExhausted;
@@ -128,6 +145,7 @@ struct ComparisonResult {
     const char* limit_phase = "";
     double cost = std::numeric_limits<double>::infinity();  // the least access + walk; finite when kOptimal
     std::int64_t seed = -1;                                  // the winning seed's index (kOptimal)
+    double coverage_cost = std::numeric_limits<double>::infinity();  // summed in reverse order for strict probes
     // As SearchResult's, with L_k(x) = min over the comparison's seeds p of (access_p + L(p, x)), L the
     // EffortBound, over the states settled with dist <= cost (none when cost is 0).
     bool elevation_gap = false;
@@ -155,13 +173,16 @@ struct JourneyResult {
     std::vector<std::int64_t> next_state;
 };
 
+// With forward guidance, each comparison first runs multi-source A* or
+// reuses a proven winner. Its path is saved before the bounded reverse
+// sweep below, which supplies coverage and probes under the same limits.
 // Reverse Dijkstra from `goal` (a cell, or N + a vertex: a destination on the network) serving every
 // comparison at once. With d* the value popped, comparison k is resolved when its best (the least access_p +
 // dist[p] over its settled seeds) is below d* + the least access over its unsettled seeds, and its coverage
 // is complete when best <= d*: every cheaper journey would pass a state already settled. The search stops
 // when every comparison is both (or the heap empties: unreached comparisons are kExhausted, or
 // kIncompleteCoverage when a flood from their seeds over movements closed only by missing elevation meets
-// g's region; edge_join as for a walk). Ties: the earlier seed of a comparison. A comparison of one seed
+// g's region; edge_join as for a walk). J1 ties: the earlier seed of a comparison. A comparison of one seed
 // evaluates its coverage flags as the search goes; others record the edge states and gap movements settled
 // and evaluate them at the end against their cost (O(records x seeds)). No comparisons: searches until the
 // heap is empty (kOptimal). Throws std::invalid_argument as reverse_dijkstra does, and for a seed or goal

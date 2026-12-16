@@ -62,11 +62,14 @@ def run(case, **kw):
 @pytest.mark.parametrize("name", JOURNEY_FIXTURES)
 def test_every_journey_equals_j0_replays_and_judges_its_coverage_as_j0(name):
     native()
-    case = JOURNEY_FIXTURES[name]()
+    check_journey(JOURNEY_FIXTURES[name]())
+
+
+def check_journey(case, **kwargs):
     p = params()
     dparams = DriveParams.from_drive(case.drive)
     ped, vehicle, goal, start = snapped(case)
-    result = run(case)
+    result = run(case, **kwargs)
     assert set(result.comparisons) == {"walk_only", "conservative"}
     goal_xy = tuple(ped.nodes[goal]) if isinstance(goal, int) else case.grid.centre(*goal)
     for journey, one in [("primary", result)] + list(result.comparisons.items()):
@@ -122,6 +125,7 @@ def test_every_journey_equals_j0_replays_and_judges_its_coverage_as_j0(name):
     if "road_edge" in case.expect:
         assert result.coverage["road_edge"] is case.expect["road_edge"]
         assert any("widen the road area" in w for w in result.warnings) is case.expect["road_edge"]
+    return result
 
 
 def test_legs_parking_and_totals_add_up():

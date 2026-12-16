@@ -123,7 +123,14 @@ double connector_effort(const GridView& grid, const EffortParams& params, long r
 }
 
 namespace {
+// Continuous-grade certificate for both A* bounds. On |i| <= .45, summing
+// absolute polynomial terms gives |C| < 32, |C'| < 140, |C''| < 600.
+// Thus f = hypot(1,i) C(i)/3.6 has |f''| < 250. Even the last partial
+// interval has chord error <= 250 step^2 / 8. The lower hull and sampled
+// minimum are both <= that chord. C > 1 throughout (see test_journey),
+// so the relative margin below exceeds the absolute error divided by min f.
 constexpr double kGradeStep = 1e-5, kMargin = 1e-6;
+static_assert(kMaxGrade <= .45 && 250 * kGradeStep * kGradeStep / 8 < kMargin / 3.6);
 
 double per_metre(double i) { return std::sqrt(1 + i * i) * (minetti(i) / kMinetti[5]); }
 

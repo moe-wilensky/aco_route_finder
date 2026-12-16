@@ -504,6 +504,15 @@ void test_journey() {
     check(bound(100, 0) > 1.9 * 100 * flat && bound(200, 0) >= bound(100, 0), "level ground costs more than flat");
     check(bound(10, 30) == bound(30 / 0.45, 30), "too steep: as over the shortest feasible length");
 
+    // The nearest sample is within .0005; |C'| < 140 between samples.
+    for (int j = -450; j <= 450; ++j)
+        check(minetti(j * .001) > 1.07, "continuous grade certificate");
+    for (int j = -45000; j < 45000; ++j) {
+        const double i = (j + .5) * 1e-5;
+        const double cost = straight_effort(p, 1, i, p.surface);
+        check(bound(1, i) <= cost && flat <= cost, "interpolated guidance is admissible");
+    }
+
     Grid field(5, 20);
     const auto walk_from = [&](std::size_t cell) {
         return reverse_dijkstra(field.view(), p, cell, field.at(2, 19), {}).cost;
@@ -529,6 +538,19 @@ void test_journey() {
     const auto path = reconstruct(field.view(), Graph{}, r.dist, r.next_dir, r.next_state, field.at(2, 15),
                                   field.at(2, 19));
     check(path.states.size() == 5 && near(path.dist.front(), c[1].cost - 1.0), "a seed's walk");
+    for (auto guidance : {Guidance::none, Guidance::flat, Guidance::elevation}) {
+        Limits limits;
+        limits.guidance = guidance;
+        const auto f = journey(field.view(), p, field.at(2, 19), comparisons, limits);
+        for (std::size_t k = 0; k < comparisons.size(); ++k) {
+            const auto& x = f.comparisons[k];
+            check(x.status == Status::kOptimal && near(x.cost, c[k].cost) && x.seed == c[k].seed,
+                  "forward winner and cost");
+            check(x.path.states.front() == comparisons[k].seeds[x.seed].state &&
+                  x.path.states.back() == field.at(2, 19) && x.path.dist.back() == 0,
+                  "forward reconstruction ends");
+        }
+    }
     Limits one;
     one.max_expansions = 1;
     const auto limited = journey(field.view(), p, field.at(2, 19), comparisons, one);

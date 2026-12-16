@@ -43,6 +43,9 @@ class SearchCore {
     const std::size_t n, vertices;
     std::size_t base = 0;
     std::vector<Entry> heap;
+    std::function<double(std::size_t)> heuristic;
+    std::vector<bool> closed;
+    ComparisonResult* current = nullptr;
 
     double elapsed() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -65,6 +68,13 @@ class SearchCore {
         if (!room()) return false;
         out.dist[u] = cost;
         record();
+        if (current) {
+            if (closed[u]) {
+                closed[u] = false;
+                ++current->reopened;
+            }
+            cost += heuristic(u);
+        }
         heap.push_back({cost, u});
         std::push_heap(heap.begin(), heap.end(), std::greater<Entry>{});
         return true;
@@ -124,6 +134,31 @@ public:
             top = heap.back();
             heap.pop_back();
             if (top.cost <= out.dist[top.cell]) return true;
+        }
+        return false;
+    }
+
+    void reset(ComparisonResult* result = nullptr, std::function<double(std::size_t)> h = {}) {
+        current = result;
+        heuristic = std::move(h);
+        heap.clear();
+        std::fill(out.dist.begin(), out.dist.end(), kInf);
+        std::fill(out.next_dir.begin(), out.next_dir.end(), -1);
+        std::fill(out.next_state.begin(), out.next_state.end(), -1);
+        if (current) closed.assign(n + vertices, false);
+    }
+
+    bool pop_forward(Entry& top, double best) {
+        while (!heap.empty()) {
+            if (best < heap.front().cost) return false;
+            std::pop_heap(heap.begin(), heap.end(), std::greater<Entry>{});
+            top = heap.back();
+            heap.pop_back();
+            const auto u = top.cell;
+            if (closed[u] || top.cost > out.dist[u] + heuristic(u)) continue;
+            closed[u] = true;
+            top.cost = out.dist[u];
+            return true;
         }
         return false;
     }

@@ -1,5 +1,6 @@
 #include "least_effort/routing.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "least_effort/effort.hpp"
@@ -8,17 +9,20 @@ namespace least_effort {
 
 Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<double>& dist,
                  const std::vector<std::int8_t>& next_dir, const std::vector<std::int64_t>& next_state,
-                 std::size_t source, std::size_t goal) {
+                 std::size_t source, std::size_t goal, bool forward) {
     const std::size_t n = grid.size(), states = n + graph.vertices();
     if (next_dir.size() != n || next_state.size() != graph.vertices() || dist.size() != states || source >= states ||
-        goal >= states)
+        (!forward && goal >= states))
         throw std::logic_error("reconstruct: arrays or states do not match the grid and graph");
     Path path;
     std::size_t state = source;
     path.states.push_back(state);
     path.dist.push_back(dist[state]);
     path.cumulative_m.push_back(0.0);
+    const auto& costs = forward ? graph.in_cost : graph.out_cost;
     while (state != goal) {
+        // A forward predecessor chain ends at the cheapest surviving seed.
+        if (forward && (state < n ? next_dir[state] < 0 : next_state[state - n] < 0)) break;
         if (path.states.size() > states) throw std::logic_error("reconstruct: the moves have a cycle");
         std::size_t next;
         double length;
@@ -53,7 +57,7 @@ Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<dou
             } else {  // the cheapest edge to that vertex
                 for (auto k = graph.offsets[v]; k < graph.offsets[v + 1]; ++k)
                     if (static_cast<std::size_t>(graph.target[k]) == next - n &&
-                        (found < 0 || graph.out_cost[k] < graph.out_cost[found]))
+                        (found < 0 || costs[k] < costs[found]))
                         found = k;
                 if (found < 0) throw std::logic_error("reconstruct: next_state names a vertex without an edge");
                 length = graph.length_m[found];
@@ -66,6 +70,15 @@ Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<dou
         path.dist.push_back(dist[state]);
         path.cumulative_m.push_back(path.length_m);
         path.edges.push_back(edge);
+    }
+    if (forward) {
+        const double total = dist[source];
+        std::reverse(path.states.begin(), path.states.end());
+        std::reverse(path.edges.begin(), path.edges.end());
+        std::reverse(path.dist.begin(), path.dist.end());
+        std::reverse(path.cumulative_m.begin(), path.cumulative_m.end());
+        for (double& d : path.dist) d = total - d;
+        for (double& m : path.cumulative_m) m = path.length_m - m;
     }
     return path;
 }

@@ -1,4 +1,5 @@
 #include "least_effort/core.hpp"
+#include "least_effort/routing.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -109,6 +110,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.limit_phase = phase;
         for (std::size_t k = 0; k < count; ++k) {
             if (done[k]) continue;
+            out.comparisons[k].path = {};
             out.comparisons[k].seed = -1;
             out.comparisons[k].status = Status::kLimit;
             out.comparisons[k].limit = why;
@@ -116,6 +118,9 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         }
         return finish();
     };
+    std::vector<double> forward_cost;
+    const bool forward = limits.guidance != Guidance::reverse && judging;
+    if (forward) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t);
     if (!core.initialize(seed_bytes + (bound ? bound->bytes() : 0))) return stop("memory");
 
     const auto spot = [&](std::size_t s) {
@@ -202,7 +207,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         done[k] = 1;
         auto& result = out.comparisons[k];
         result.status = Status::kOptimal;
-        result.cost = best[k];
+        result.coverage_cost = best[k];
+        result.cost = forward ? forward_cost[k] : best[k];
         if (!(best[k] > 0)) return;
         if (comparisons[k].seeds.size() == 1) {
             result.elevation_gap = gap_least[k] < best[k];
@@ -234,6 +240,95 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.records_s += elapsed() - began;
     };
 
+    if (forward) {
+        const Spot target = spot(goal);
+        const auto guidance = [&](std::size_t s) {
+            if (limits.guidance == Guidance::none) return 0.0;
+            Spot from = spot(s);
+            if (limits.guidance == Guidance::flat) from.z = std::numeric_limits<double>::quiet_NaN();
+            return reach(from, target);
+        };
+        // Look up by state, retaining the cheapest duplicate and the first index on ties.
+        const auto lookup = [&](std::size_t k, std::size_t state) {
+            auto it = std::lower_bound(refs.begin(), refs.end(), state,
+                                       [](const SeedRef& ref, std::size_t s) { return ref.state < s; });
+            const auto& seeds = comparisons[k].seeds;
+            auto j = seeds.size();
+            for (; it != refs.end() && it->state == state; ++it)
+                if (it->comparison == k && (j == seeds.size() || seeds[it->index].access < seeds[j].access))
+                    j = it->index;
+            return j;
+        };
+        for (std::size_t k = 0; k < count; ++k) {
+            auto& result = out.comparisons[k];
+            const auto& seeds = comparisons[k].seeds;
+            result.search = "ran";
+            bool reused = false;
+            for (std::size_t a = 0; a < k; ++a) {
+                const auto& other = comparisons[a].seeds;
+                const auto& solved = out.comparisons[a];
+                const bool same = seeds.size() == other.size() &&
+                    std::equal(seeds.begin(), seeds.end(), other.begin(), [](Seed x, Seed y) {
+                        return x.state == y.state && x.access == y.access;
+                    });
+                auto winner = solved.seed;
+                if (!same) {
+                    if (winner < 0) continue;
+                    const Seed win = other[winner];
+                    const auto j = lookup(k, win.state);
+                    if (j == seeds.size() || seeds[j].access != win.access) continue;
+                    if (!std::all_of(seeds.begin(), seeds.end(), [&](Seed b) {
+                        const auto i = lookup(a, b.state);
+                        return i < other.size() && other[i].access <= b.access;
+                    })) continue;
+                    winner = static_cast<std::int64_t>(j);
+                }
+                reused = true;
+                result.search = same ? "copied" : "covered";
+                result.seed = winner;
+                result.path = solved.path;
+                best[k] = best[a];
+                if (winner >= 0) result.trace.emplace_back(elapsed(), best[k]);
+                break;
+            }
+            if (reused || !core.standable_state(goal)) continue;
+            core.reset(&result, guidance);
+            const auto improve = [&] {
+                if (out.dist[goal] < best[k]) {
+                    best[k] = out.dist[goal];
+                    result.trace.emplace_back(elapsed(), best[k]);
+                }
+            };
+            for (const Seed& seed : seeds) {
+                if (core.standable_state(seed.state) && !core.seed(seed.state, seed.access)) return stop("memory");
+                if (seed.state == goal) improve();
+            }
+            Entry entry;
+            while (core.pop_forward(entry, best[k])) {
+                if (const char* why = core.limit()) return stop(why);
+                ++out.expanded;
+                if (entry.cell < n ? out.next_dir[entry.cell] < 0 : out.next_state[entry.cell - n] < 0)
+                    ++result.seeds_settled;
+                if (entry.cell == goal) continue;
+                if (!core.expand<Direction::forward>(entry, [](std::size_t, double) {})) return stop("memory");
+                improve();
+            }
+            if (std::isfinite(best[k])) {
+                result.path = reconstruct(grid, net, out.dist, out.next_dir, out.next_state, goal, kNoCell, true);
+                const auto winner = lookup(k, result.path.states.front());
+                if (winner == seeds.size()) throw std::logic_error("forward path has no seed");
+                result.seed = static_cast<std::int64_t>(winner);
+            }
+        }
+        // One bounded reverse sweep gives exact probe distances and J1's independent
+        // coverage flags. An unreachable comparison needs the entire goal region.
+        // Sum in J1 order for strict coverage comparisons: even a one-ulp
+        // difference can exclude an edge state at exactly the journey cost.
+        forward_cost = best;
+        std::fill(best.begin(), best.end(), kInf);
+        core.reset();
+        phase = "coverage";
+    }
     if (core.standable_state(goal)) {
         bool open = count == 0;
         for (const SeedRef& ref : refs) open = open || core.standable_state(ref.state) || core.void_state(ref.state);
@@ -253,8 +348,12 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 settled[it->comparison][it->index] = 1;
                 if (done[it->comparison]) continue;
                 auto& result = out.comparisons[it->comparison];
-                ++result.seeds_settled;
+                if (!forward) ++result.seeds_settled;
                 const double total = comparisons[it->comparison].seeds[it->index].access + d;
+                if (forward) {
+                    best[it->comparison] = std::min(total, best[it->comparison]);
+                    continue;
+                }
                 if (total < best[it->comparison] ||
                     (total == best[it->comparison] && static_cast<std::int64_t>(it->index) < result.seed)) {
                     if (total < best[it->comparison]) result.trace.emplace_back(elapsed(), total);
@@ -352,6 +451,9 @@ SearchResult as_walk(JourneyResult&& journey) {
         out.limit_phase = journey.limit_phase;
     } else {
         auto& walk = journey.comparisons.front();
+        out.path = std::move(walk.path);
+        out.search = walk.search;
+        out.reopened = walk.reopened;
         out.trace = std::move(walk.trace);
         out.seeds_settled = walk.seeds_settled;
         out.status = walk.status;

@@ -45,7 +45,7 @@ def checksum(grid: TerrainGrid):
 
 
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
-         network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False):
+         network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, _guidance="elevation"):
     """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the 8-neighbour grid and, when
     given, a pedestrian `network` built on this grid (`network_info`: geodata.prepare_network's info, whose
     `sources` and `complete` say whether every source was loaded; without it the network counts as complete).
@@ -74,10 +74,11 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
                         int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                         params.surface_factors if network is not None else np.zeros(0),  # none: terrain's bound
                         net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                        not fixed_area)  # a fixed area: the native search judges no edge, nor floods for it
+                        not fixed_area, search.strategy, _guidance)
     n, cols = grid.elevation.size, grid.shape[1]
     states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in out["states"]]
-    stats = {"search_status": out["status"], "limit": out["limit"] or None, "limit_phase": out["limit_phase"] or None,
+    stats = {"reopened": out["reopened"], "searches": [out["search"]],
+             "search_status": out["status"], "limit": out["limit"] or None, "limit_phase": out["limit_phase"] or None,
              "expanded": out["expanded"], "peak_bytes": out["peak_bytes"], "runtime_s": out["runtime_s"],
              "trace": out["trace"], "seeds_settled": out["seeds_settled"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
@@ -345,7 +346,8 @@ def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m
 
 def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, vehicle: VehicleNetwork | None, origin,
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
-            vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None):
+            vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
+            *, _guidance="elevation"):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -357,7 +359,8 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
        origin is the origin's cell.
     2. One native drive per policy (caps from drive_settings) gives each stop's access: its drive's effort plus
        parking_min. A drive that hits a limit leaves its comparison at "limit".
-    3. One native reverse search from the goal serves the three comparisons, each a set of walking starts: the
+    3. J1 shares a reverse search. J2 searches forward per comparison unless a prior winner proves it,
+       then checks coverage in one bounded reverse search. Each comparison starts from the
        origin's cell (access 0) and, when it drives, its policy's stops (conservative: confirmed parking only).
     4. Results: the primary journey's Result with `comparisons` {"walk_only", "conservative"}; each has legs
        (the drive, then the walk legs), `parking`, `totals`, `endpoints` and its own status and coverage
@@ -463,7 +466,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            search.max_expansions, int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                            params.surface_factors if network is not None else np.zeros(0),
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                           not fixed_area, probes)
+                           not fixed_area, probes, search.strategy, _guidance)
 
     # 4. Results.
     vehicle_sources, vehicle_missing = _sources(vehicle, vehicle_info)
@@ -473,7 +476,8 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     for k, name in enumerate(COMPARISONS):
         c = dict(out["comparisons"][k])
         d = drives.get(POLICY[name])
-        stats = {"journey": name, "search_status": c["status"], "limit": c["limit"] or None,
+        stats = {"reopened": c["reopened"], "searches": [x["search"] for x in out["comparisons"]],
+                 "journey": name, "search_status": c["status"], "limit": c["limit"] or None,
                  "limit_phase": c["limit_phase"] or None, "expanded": out["expanded"], "peak_bytes": out["peak_bytes"],
                  "trace": c["trace"], "seeds_settled": c["seeds_settled"],
                  "runtime_s": out["runtime_s"], "drive": d.stats if d is not None else None}
@@ -505,10 +509,10 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             outside = {}
             at = time.monotonic()
             found = not fixed_area and outside_stops(grid, vehicle, d, dparams, POLICY[name], walk_per_m, probe_points,
-                                                     out["probe_dist"], probe_slack, c["cost"], outside)
+                                                     out["probe_dist"], probe_slack, c["coverage_cost"], outside)
             check["outside_stops"] = outside | {"s": time.monotonic() - at} if not fixed_area else None
             driving = {"sources": vehicle_sources, "missing": vehicle_missing,
-                       "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["cost"]), "outside": found}
+                       "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["coverage_cost"]), "outside": found}
         stats["coverage_check"] = check
         status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
         if road_refused:

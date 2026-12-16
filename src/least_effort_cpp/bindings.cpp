@@ -108,6 +108,16 @@ std::size_t index(const GridView& grid, const Cell& cell) {
 
 }  // namespace
 
+static least_effort::Guidance mode(const std::string& strategy, const std::string& guidance) {
+    using least_effort::Guidance;
+    if (strategy == "reverse_dijkstra") return Guidance::reverse;
+    if (strategy != "forward_astar") throw std::invalid_argument("unknown search strategy");
+    if (guidance == "none") return Guidance::none;
+    if (guidance == "flat") return Guidance::flat;
+    if (guidance == "elevation") return Guidance::elevation;
+    throw std::invalid_argument("unknown guidance");
+}
+
 PYBIND11_MODULE(least_effort_native, m) {
     m.doc() = "Least-effort journey engine (native core)";
     m.def(
@@ -163,7 +173,8 @@ PYBIND11_MODULE(least_effort_native, m) {
            std::size_t max_expansions, std::size_t memory_limit_bytes, double origin_x, double origin_y,
            const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
-           const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge) {
+           const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
+           const std::string& strategy, const std::string& guidance) {
             GridView grid = view(elevation, mask, cell_m);
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
@@ -175,17 +186,21 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.time_limit_s = time_limit_s;
             limits.max_expansions = max_expansions;
             limits.memory_limit_bytes = memory_limit_bytes;
+            limits.guidance = mode(strategy, guidance);
             least_effort::SearchResult r;
             least_effort::Path path;
             {
                 py::gil_scoped_release release;  // the arrays stay referenced by the caller's objects
                 least_effort::Graph graph;
                 r = least_effort::walk(grid, params, s, g, limits, net, graph, judge_edge);
-                if (r.status == least_effort::Status::kOptimal) path = least_effort::reconstruct(grid, graph, r, s, g);
+                if (r.status == least_effort::Status::kOptimal) path = strategy == "forward_astar"
+                    ? std::move(r.path) : least_effort::reconstruct(grid, graph, r, s, g);
             }
             py::dict out;
             out["status"] = least_effort::status_name(r.status);
             out["trace"] = r.trace;
+            out["reopened"] = r.reopened;
+            out["search"] = r.search;
             out["seeds_settled"] = r.seeds_settled;
             out["limit"] = r.limit;
             out["limit_phase"] = r.limit_phase;
@@ -207,7 +222,8 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("nodes").noconvert() = empty<double>(2), py::arg("node_z").noconvert() = empty<double>(),
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
-        py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true);
+        py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
+        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation");
 
     m.def(
         "journey",
@@ -219,7 +235,7 @@ PYBIND11_MODULE(least_effort_native, m) {
            double origin_y, const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
-           const Array<std::int64_t>& probe_states) {
+           const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance) {
             GridView grid = view(elevation, mask, cell_m);
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
@@ -246,6 +262,7 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.time_limit_s = time_limit_s;
             limits.max_expansions = max_expansions;
             limits.memory_limit_bytes = memory_limit_bytes;
+            limits.guidance = mode(strategy, guidance);
             least_effort::JourneyResult r;
             std::vector<least_effort::Path> paths(comparisons);
             {
@@ -254,6 +271,10 @@ PYBIND11_MODULE(least_effort_native, m) {
                 r = least_effort::journey(grid, params, goal, list, limits, net, graph, judge_edge);
                 for (std::size_t k = 0; k < comparisons; ++k)
                     if (r.comparisons[k].status == least_effort::Status::kOptimal) {
+                        if (strategy == "forward_astar") {
+                            paths[k] = std::move(r.comparisons[k].path);
+                            continue;
+                        }
                         const auto& seed = list[k].seeds[static_cast<std::size_t>(r.comparisons[k].seed)];
                         paths[k] = least_effort::reconstruct(grid, graph, r.dist, r.next_dir, r.next_state, seed.state,
                                                              goal);
@@ -265,10 +286,13 @@ PYBIND11_MODULE(least_effort_native, m) {
                 py::dict one;
                 one["status"] = least_effort::status_name(c.status);
                 one["trace"] = c.trace;
+                one["reopened"] = c.reopened;
+                one["search"] = c.search;
                 one["seeds_settled"] = c.seeds_settled;
                 one["limit"] = c.limit;
                 one["limit_phase"] = c.limit_phase;
                 one["cost"] = c.cost;
+                one["coverage_cost"] = c.coverage_cost;
                 one["seed"] = c.seed;
                 one["elevation_gap"] = c.elevation_gap;
                 one["grid_edge"] = c.grid_edge;
@@ -308,7 +332,8 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
-        py::arg("probe_states").noconvert() = empty<std::int64_t>());
+        py::arg("probe_states").noconvert() = empty<std::int64_t>(),
+        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation");
 
     m.def(
         "drive",
