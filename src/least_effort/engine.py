@@ -441,12 +441,14 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         endpoints["vehicle_note"] = f"{reason}: every journey walks from it."
 
     # 2. Drives.
+    drive_start = time.monotonic()
     drives = {}
     if start is not None:
         for policy in POLICIES:
             drives[policy] = drive(vehicle, dparams, start, policy, remaining())
 
     # 3. Seeds and the one walking search.
+    seed_start = time.monotonic()
     origin_state = cells["origin"][0] * cols + cells["origin"][1]
     plans = {}
     for name in COMPARISONS:
@@ -469,17 +471,23 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         # Metadata outside the native views, including the unsnapped endpoint.
         context = repr((grid.crs, destination, network is None, network_info, vehicle_info,
                         net.source_ids, hashlib.sha256(net.edge_sources).hexdigest()))
-    out = native().journey(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
+    module = native()
+    states = np.array([r[0] for r in seed_rows], np.int64)
+    costs = np.array([r[1] for r in seed_rows], np.float64)
+    groups = np.array([r[2] for r in seed_rows], np.int32)
+    walk_start = time.monotonic()
+    out = module.journey(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
                            params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
                            params.cross_slopes, params.cross_slope_factors, int(goal_state),
-                           np.array([r[0] for r in seed_rows], np.int64), np.array([r[1] for r in seed_rows], np.float64),
-                           np.array([r[2] for r in seed_rows], np.int32), len(COMPARISONS), remaining().time_limit_s,
+                           states, costs, groups, len(COMPARISONS), remaining().time_limit_s,
                            search.max_expansions, int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                            params.surface_factors if network is not None else np.zeros(0),
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
                            not fixed_area, probes, search.strategy, _guidance, kept, context)
 
     # 4. Results.
+    result_start = time.monotonic()
+    coverage_s = 0.
     vehicle_sources, vehicle_missing = _sources(vehicle, vehicle_info)
     from .effort import min_effort_per_m
     walk_per_m = min_effort_per_m(params, network is not None)
@@ -491,6 +499,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                  "journey": name, "search_status": c["status"], "limit": c["limit"] or None,
                  "limit_phase": c["limit_phase"] or None, "expanded": out["expanded"], "peak_bytes": out["peak_bytes"],
                  "trace": c["trace"], "seeds_settled": c["seeds_settled"],
+                 "stops_seeded": len(plans[name]) - 1, "stops_expanded": c["stops_expanded"],
                  "runtime_s": out["runtime_s"], "drive": d.stats if d is not None else None}
         if d is not None and d.status == "limit":  # stops the drive did not settle may be cheaper: not proven
             c["status"] = "limit"
@@ -511,6 +520,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain", "stop": row,
                            "vertex": v, "node": node}
             legs += _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
+        coverage_start = time.monotonic()
         driving = {"sources": "off", "missing": [], "road_edge": None}
         # The coverage checks' size and time: the native search's records (judged per comparison of several
         # seeds against each seed: records x seeds) and outside_stops (candidate edges x edge states).
@@ -526,6 +536,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                        "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["coverage_cost"]), "outside": found}
         stats["coverage_check"] = check
         status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
+        coverage_s += time.monotonic() - coverage_start
         if road_refused:
             warnings.append(endpoints["vehicle_note"])
         totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
@@ -540,4 +551,10 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))
     primary = results["primary"]
     primary.comparisons = {name: results[name] for name in COMPARISONS[1:]}
+    primary.stats["timing"] = {"drive_s": seed_start - drive_start, "seeds_s": walk_start - seed_start,
+                               "walk_start_s": walk_start - started, "python_coverage_s": coverage_s,
+                               "reconstruction_s": time.monotonic() - result_start - coverage_s}
+    primary.stats["native"] = {k: out[k] for k in (
+        "cells_expanded", "vertices_expanded", "cells_reopened", "vertices_reopened", "index_s",
+        "heuristic_s", "coverage_s", "reconstruction_s", "seeds_s", "proof_s", "total_s")}
     return primary

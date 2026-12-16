@@ -121,7 +121,7 @@ def _outside(settings, crs, cell_m, origin, shape, rings):
     return outside
 
 
-def prepare_grid(settings, resolution_m, layer_settings=None):
+def prepare_grid(settings, resolution_m, layer_settings=None, *, rebuild=False, tiles=None):
     """(TerrainGrid, info) for an `aco_router` Settings (endpoints, buffer or bounds) at resolution_m.
 
     Water layers are looked up in the cache for layer_settings' area (default: settings'). The cache is
@@ -142,6 +142,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
 
     settings = replace(settings, resolution_m=float(resolution_m))
     dem, metadata, endpoints, source = geodata.prepare_dem(settings)
+    if tiles is not None:
+        tiles["dem"] = [Path(s["path"]).name for s in metadata["sources"]]
     layers = geodata.load_layers(layer_settings or settings, fetch=False)
     water, known = _water(layers)
     transform, shape = Affine(*metadata["transform"]), np.shape(dem)
@@ -150,7 +152,7 @@ def prepare_grid(settings, resolution_m, layer_settings=None):
     key = geodata.cache_key([metadata["cache_key"], float(resolution_m), [_layer_key(layers.get(n, {})) for n in WATER],
                              settings.search_polygon, TERRAIN_VERSION] + ([rings] if rings else []))
     root = Path(settings.work_dir) / "least-effort" / "terrain" / key
-    hit = (root / "grid.npz").exists() and (root / "info.json").exists()
+    hit = not rebuild and (root / "grid.npz").exists() and (root / "info.json").exists()
     if hit:
         grid = TerrainGrid.load(root / "grid.npz")
         info = json.loads((root / "info.json").read_text())
@@ -424,7 +426,7 @@ def _osm_data(records, crs):
 
 
 def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_settings, area, fetch=True, session=None,
-                            rebuild=False):
+                            rebuild=False, *, tiles=None):
     """(VehicleNetwork, ped, info) over the road `area` ((xmin, ymin, xmax, ymax) in the grid's CRS) for a grid
     from prepare_grid and its pedestrian network from prepare_network (ped_info: its info): Digital Road Atlas
     tiles (road_tiles) and the OpenStreetMap vehicle index (osm_vehicle.load; built first when fetch and online),
@@ -444,6 +446,9 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
     roads = road_tiles(settings, grid.crs, area, fetch, session)
     bounds = transform_bounds(grid.crs, 4326, *area, densify_pts=21)
     records = osm_vehicle.load(settings, bounds, session, fetch=fetch)
+    if tiles is not None:
+        tiles["dra_vehicle"] = {k: roads[k] for k in ("tiles", "tiles_missing", "tiles_key")}
+        tiles["osm_vehicle"] = _indexed_tiles(osm_vehicle.index_dir(settings), osm_vehicle.tiles(*bounds))
     sources = {"dra": {"status": roads["status"], "reason": roads["reason"], "tiles": roads["tiles"],
                        "tiles_missing": roads["tiles_missing"], "retrieved_at": roads["retrieved_at"],
                        "features": len(roads["features"])},
@@ -493,8 +498,13 @@ def _fill_elevation(settings, session, progress):
         progress(f"national 30 m DEM download failed ({exc}): cells without elevation stay unknown")
 
 
+def _indexed_tiles(root, keys):
+    return [f"{x}_{y}" for x, y in keys if (root / f"{x}_{y}.json").is_file()]
+
+
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
-            session=None, origin_road_id=None, progress=lambda text: None):
+            session=None, origin_road_id=None, progress=lambda text: None, *, rebuild=False,
+            _guidance="elevation", observe=None):
     """The least-effort journey from settings' start to its end (aco_router Settings: the endpoints, the area
     (buffer, bounds or search_polygon), work_dir) with least-effort `effort` Settings, on a grid at resolution_m
     (no_lidar_resolution_m when the first grid holds no LiDAR; every round keeps the first round's spacing),
@@ -505,6 +515,9 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     - the road area (road_area: the grid's box plus [drive] road_margin_m, within max_drive_km of the origin)
       while any journey's coverage has road_edge, its margin doubles (from at least ROAD_TILE_M), up to [drive]
       max_road_margin_m.
+
+    For benchmarks, rebuild bypasses the derived terrain and network caches. observe(round, result,
+    context, began) runs outside the search budget even for a round discarded after a limit.
 
     Each round rebuilds the grid (when fetch: the national 30 m DEM where local data leave gaps, and the water
     layers for its area; layer_settings' water for the first round when given), the pedestrian network (Digital
@@ -571,23 +584,28 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                 stopped = f"the water layers for a {buffer or 0:g} m buffer could not be loaded: the round before is kept"
                 break
         progress(f"preparing the grid (buffer {buffer or 0:g} m)")
-        grid, info = prepare_grid(current, spacing or resolution_m, water)
+        tiles = {} if observe is not None else None
+        grid, info = prepare_grid(current, spacing or resolution_m, water, rebuild=rebuild, tiles=tiles)
         if spacing is None and info["lidar_share"] == 0 and no_lidar_resolution_m not in (None, resolution_m):
-            grid, info = prepare_grid(current, no_lidar_resolution_m, water)
+            grid, info = prepare_grid(current, no_lidar_resolution_m, water, rebuild=rebuild, tiles=tiles)
         spacing = grid.cell_m
         origin, destination = to_grid_xy(grid, lonlat)
         progress("preparing the pedestrian network")
         roads = road_tiles(current, grid.crs, grid_box(grid), fetch, session)
-        ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads)
+        if tiles is not None:
+            from aco_router import osm
+            tiles["dra_walk"] = {k: roads[k] for k in ("tiles", "tiles_missing", "tiles_key")}
+            tiles["osm_walk"] = _indexed_tiles(osm.index_dir(water), osm._tiles(*aco.search_bounds(water)[2]))
+        ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads, rebuild=rebuild)
         area = road_area(grid, margin, origin, reach)
         progress(f"preparing the vehicle network (road margin {margin:g} m)")
         vehicle, ped, vehicle_info = prepare_vehicle_network(current, grid, info, ped, ped_info, effort.drive, area,
-                                                             fetch, session)
+                                                             fetch, session, rebuild=rebuild, tiles=tiles)
         progress(f"searching {grid.shape[0]} x {grid.shape[1]} cells")
         searched = time.monotonic()
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
-                                ped_info, vehicle_info, info["fixed_area"], origin_road_id)
+                                ped_info, vehicle_info, info["fixed_area"], origin_road_id, _guidance=_guidance)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
@@ -600,6 +618,10 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                                      "vehicle": vehicle_info["cache_hit"]},
                        "prepare_s": searched - began, "journey_s": time.monotonic() - searched,
                        "time_s": time.monotonic() - began, "used": False})
+        if observe is not None:
+            observe(rounds[-1], result, {"tiles": tiles, "grid": grid, "grid_info": info, "network": ped,
+                    "network_info": ped_info, "vehicle": vehicle, "vehicle_info": vehicle_info,
+                    "origin": origin, "destination": destination, "origin_road_id": origin_road_id}, began)
         if kept and proven(kept["result"]) and not proven(result):
             stopped = (f"the grown round's primary journey ended {result.stats['search_status']}: "
                        "the round before is kept")

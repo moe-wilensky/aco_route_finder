@@ -569,6 +569,9 @@ void test_journey() {
     check(near(c[2].cost, walk_from(field.at(2, 0))) && c[2].seed == 1, "a dear seed loses");
     check(c[3].seed == 0, "equal seeds: the lower index");
     check(c[3].seeds_settled == 2 && c[3].trace.size() == 1, "ties count both seeds but improve once");
+    check(c[3].stops_expanded == 1 && !c[0].stops_expanded, "stop counts exclude the origin");
+    check(r.cells_expanded == r.expanded && !r.vertices_expanded, "terrain-only expansions");
+    check(r.proof_s >= c[0].trace.back().first && r.proof_s <= r.runtime_s, "primary proof follows discovery");
     check(c[2].trace.size() == 2 && c[2].trace.back().second == c[2].cost, "trace includes the cheaper seed");
     check(near(c[4].cost, walk_from(field.at(4, 0))) && c[4].seed == 17, "more seeds than fit inline");
     for (const auto& one : c) check(one.status == Status::kOptimal && !one.elevation_gap, "each comparison proven");

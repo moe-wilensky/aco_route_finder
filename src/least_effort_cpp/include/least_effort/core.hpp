@@ -96,8 +96,9 @@ class SearchCore {
             if (closed[u]) {
                 closed[u] = false;
                 ++current->reopened;
+                ++(u < n ? out.cells_reopened : out.vertices_reopened);
             }
-            cost += heuristic(u);
+            cost += estimate(u);
         }
         heap.push_back({cost, u});
         std::push_heap(heap.begin(), heap.end(), std::greater<Entry>{});
@@ -111,7 +112,21 @@ class SearchCore {
                (std::isnan(grid.elevation[c]) || std::isnan(net.z(static_cast<std::size_t>(net.conn_node[k]))));
     }
 
+    // Sample one lookup in 256 to avoid two clock reads at every relaxation.
+    std::size_t lookups = 0;
+    double estimate(std::size_t state) {
+        if (lookups++ % 256) return heuristic(state);
+        const auto began = std::chrono::steady_clock::now();
+        const double value = heuristic(state);
+        out.heuristic_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        return value;
+    }
+
 public:
+    double lookup_seconds() const {
+        return lookups ? out.heuristic_s * lookups / ((lookups + 255) / 256) : 0;
+    }
+
     std::vector<Record> gap_records, edge_records;
 
     SearchCore(const GridView& g, const Graph& graph, const EffortParams& p, const Limits& l,
@@ -197,7 +212,7 @@ public:
         std::size_t i = 0;
         for (auto& e : heap) {
             if (i++ % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return false;
-            e.cost = out.dist[e.cell] + heuristic(e.cell);
+            e.cost = out.dist[e.cell] + estimate(e.cell);
         }
         std::make_heap(heap.begin(), heap.end(), std::greater<Entry>{});
         return elapsed() <= limits.time_limit_s;
@@ -210,7 +225,7 @@ public:
             top = heap.back();
             heap.pop_back();
             const auto u = top.cell;
-            if (closed[u] || top.cost > out.dist[u] + heuristic(u)) continue;
+            if (closed[u] || top.cost > out.dist[u] + estimate(u)) continue;
             closed[u] = true;
             top.cost = out.dist[u];
             return true;

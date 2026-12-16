@@ -335,8 +335,11 @@ PYBIND11_MODULE(least_effort_native, m) {
                             continue;
                         }
                         const auto& seed = list[k].seeds[static_cast<std::size_t>(r.comparisons[k].seed)];
+                        const auto began = std::chrono::steady_clock::now();
                         paths[k] = least_effort::reconstruct(grid, graph, r.dist, r.next_dir, r.next_state, seed.state,
                                                              goal);
+                        r.reconstruction_s += std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - began).count();
                     }
             }
             py::list results;
@@ -347,6 +350,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 one["trace"] = c.trace;
                 one["reopened"] = c.reopened;
                 one["search"] = c.search;
+                one["stops_expanded"] = c.stops_expanded;
                 one["seeds_settled"] = c.seeds_settled;
                 one["limit"] = c.limit;
                 one["limit_phase"] = c.limit_phase;
@@ -376,6 +380,17 @@ PYBIND11_MODULE(least_effort_native, m) {
                 guard.saved = true;
             }
             out["probe_dist"] = probe_dist;
+            out["proof_s"] = r.proof_s < 0 ? py::none() : py::cast(r.proof_s);
+            out["total_s"] = r.runtime_s + (strategy == "reverse_dijkstra" ? r.reconstruction_s : 0.);
+            out["cells_expanded"] = r.cells_expanded;
+            out["vertices_expanded"] = r.vertices_expanded;
+            out["cells_reopened"] = r.cells_reopened;
+            out["vertices_reopened"] = r.vertices_reopened;
+            out["seeds_s"] = r.seeds_s;
+            out["index_s"] = r.index_s;
+            out["coverage_s"] = r.coverage_s;
+            out["heuristic_s"] = r.heuristic_s;
+            out["reconstruction_s"] = r.reconstruction_s;
             out["expanded"] = r.expanded;
             out["peak_bytes"] = r.peak_bytes;
             out["runtime_s"] = r.runtime_s;

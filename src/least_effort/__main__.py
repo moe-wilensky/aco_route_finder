@@ -122,6 +122,9 @@ def main(argv=None):
     commands.add_parser("info", help="settings and native engine status")
     bench = commands.add_parser("benchmark", help="run the permanent benchmark journeys through an engine")
     bench.add_argument("--engine", choices=benchmark.ENGINES, required=True)
+    bench.add_argument("--strategy", help="journey comparison: comma-separated search strategies")
+    bench.add_argument("--guidance", help="comma-separated A* guidance modes (default elevation)")
+    bench.add_argument("--repeat", type=int, help="warm trials per strategy (default 5)")
     bench.add_argument("--existing-config", default="config.ini", help="aco_router config for --engine existing")
     bench.add_argument("--cases-file", default=benchmark.CASES)
     bench.add_argument("--cases", help="comma-separated case names (default: every ready case)")
@@ -173,10 +176,15 @@ def main(argv=None):
                                                 baselines=baselines, resolution_m=args.resolution,
                                                 no_lidar_resolution_m=args.no_lidar_resolution,
                                                 networks=[m.strip() for m in args.network.split(",")],
-                                                fetch=not args.offline)
+                                                fetch=not args.offline, strategies=args.strategy,
+                                                guidance=args.guidance, repeat=args.repeat)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         for record in records:
+            if args.strategy:
+                print(json.dumps({"case": record["case"]["name"], "status": record["status"],
+                                  "warm_median_s": record["warm_median_s"], "errors": record["errors"]}))
+                continue
             print(json.dumps({"case": record["case"]["name"], "status": record["status"], "wall_s": record["wall_s"],
                               "peak_rss_mb": record["peak_rss_mb"]}
                              | ({"walks": {mode: ({"status": walk["status"],  # its traceback is in summary.json
@@ -190,7 +198,7 @@ def main(argv=None):
                                  "checks": record["checks"], "rounds": len(record["growth"])}
                                 if args.engine == "journey" else {})))
         print(root.resolve())
-        return 0
+        return int(bool(args.strategy) and any(r["status"] != "done" for r in records))
     if args.command == "info":
         settings = Settings.from_ini(args.config)
         info = {"settings": settings.to_dict(), "native": engine.available()}

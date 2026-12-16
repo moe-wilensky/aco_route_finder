@@ -141,6 +141,13 @@ class PeakRSS:
     def _sample(self):
         self.peak_mb = max(self.peak_mb, self.process.memory_info().rss / MB)
 
+    def reset(self):
+        self.peak_mb = self.process.memory_info().rss / MB
+
+    def peak(self):
+        self._sample()
+        return self.peak_mb
+
     def _run(self):
         while not self._stop.wait(self.interval_s):
             self._sample()
@@ -472,7 +479,12 @@ def measure_journey(payload, name):
             "error": None}
 
 
-MEASURE = {"existing": measure_case, "walk": measure_walk, "journey": measure_journey}
+def measure_strategy(payload, name):
+    from .strategies import measure
+    return measure(payload, name)
+
+
+MEASURE = {"existing": measure_case, "walk": measure_walk, "journey": measure_journey, "strategy": measure_strategy}
 
 
 def _measure(engine, payload, name):
@@ -698,12 +710,18 @@ def _walk_record(case, payload, outcome, root):
 
 def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, seconds=None, output=None,
               isolate=True, *, effort_config=None, baselines=(), resolution_m=10., no_lidar_resolution_m=25.,
-              networks=("off",), fetch=True):
+              networks=("off",), fetch=True, strategies=None, guidance=None, repeat=None):
     """Run the cases and write <output>/run.json, summary.json and per case: `existing`: <name>-result.json
     (and <name>-routes.geojson when a route validated); `walk`: <name>-walk.json and <name>-walk.geojson
     (a walk per network mode in `networks` and the baseline route). isolate=False (tests) runs in-process."""
     if engine not in ENGINES:
         raise ValueError(f"Unknown engine {engine!r}; choose from {', '.join(ENGINES)}")
+    comparison = {}
+    if strategies is not None or guidance is not None or repeat is not None:
+        from .strategies import options
+        if engine != "journey" or not strategies:
+            raise ValueError("strategy comparisons require --engine journey --strategy")
+        comparison = options(strategies, guidance, repeat)
     networks = list(dict.fromkeys(networks))
     if not networks or set(networks) - set(NETWORK_MODES):
         raise ValueError(f"Network modes must be among {', '.join(NETWORK_MODES)}, not {', '.join(networks) or 'none'}")
@@ -734,10 +752,13 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
     else:
         plans = [(case, existing_settings(base, case, seconds)) for case in selected]
     kind = {"existing": "baseline", "journey": "journey"}.get(engine) or ("network" if "on" in networks else "walk")
+    if comparison:
+        kind = "strategies"
     root = Path(output or Path(OUTPUT_ROOT) / f"{kind}-{datetime.date.today():%Y%m%d}")
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "run.json", {
-        "engine": engine, "config": str(config), "cases_file": str(cases), "cases": [case["name"] for case in selected],
+        **comparison, "engine": engine, "config": str(config), "cases_file": str(cases),
+        "cases": [case["name"] for case in selected],
         "seconds": seconds, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "git": _git(), "hardware": hardware(root), "rss_interval_s": RSS_INTERVAL_S}
         | ({"least_effort_config": str(effort_config or DEFAULT_CONFIG), "baselines": [str(b) for b in baselines],
@@ -745,6 +766,9 @@ def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, s
            | ({"networks": networks} if engine == "walk" else {"fetch": fetch})
            if engine in ("walk", "journey") else {}))
     records = []
+    if comparison:
+        from .strategies import compare
+        return compare(plans, root, isolate, **comparison)
     if engine == "journey":
         for case, payload in plans:
             outcome = (_isolated(payload, case["name"], "journey") if isolate

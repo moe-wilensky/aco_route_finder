@@ -498,6 +498,50 @@ def test_journey_benchmark_replays_every_journey_and_rescores_the_baseline(tmp_p
     assert set(printed["journeys"]) == {"primary", "walk_only", "conservative"}
 
 
+def test_strategy_options_and_limits():
+    from least_effort import strategies
+    assert strategies.options("reverse_dijkstra,forward_astar", "flat,elevation", None) == {
+        "variants": [("reverse_dijkstra", "none"), ("forward_astar", "flat"), ("forward_astar", "elevation")],
+        "repeat": 5}
+    for args in [("unknown", None, 1), ("reverse_astar", "bad", 1), ("forward_astar", None, 0)]:
+        with pytest.raises(ValueError):
+            strategies.options(*args)
+    assert not strategies.matches({"primary": {"search_status": "limit"}}, {"primary": {}})
+    assert strategies.checkpoints([(1., 4.), (5.01, 3.)]) == {"1": 4., "5": 4., "10": 3., "30": 3.}
+
+
+def test_strategy_trials_and_repeated_queries(tmp_path):
+    pytest.importorskip("least_effort_native")
+    area, config, cases, saved, ini = journey_setup(tmp_path)
+    data = json.loads(cases.read_text())
+    case = next(c for c in data["cases"] if c["name"] == "area")
+    case["repeat_origins"] = [[area.settings.start_lat, area.settings.start_lon + i * .0001] for i in range(1, 6)]
+    cases.write_text(json.dumps(data))
+    root, records = benchmark.benchmark("journey", config, cases, ["area", "drive"], output=tmp_path / "out",
+                                        isolate=False, baselines=[saved], no_lidar_resolution_m=10,
+                                        effort_config=ini, fetch=False, repeat=1,
+                                        strategies="reverse_dijkstra,forward_astar,reverse_astar")
+    for i, record in enumerate(records):
+        assert record["status"] == "done", record["errors"]
+        runs = json.loads((root / record["file"]).read_text())["runs"]
+        assert list(runs)[1] == ("reverse_dijkstra-none", "forward_astar-elevation")[i]
+        assert not any(runs["cold"]["first"]["rounds"][0]["growth"]["cache_hit"].values())
+        for key, run in list(runs.items())[1:]:
+            if not i:
+                assert len(run["repeated"]["queries"]) == 6
+                assert run["repeated"]["changed_preference"]["fresh_equal"]
+            warm, = run["warm"]
+            assert warm["accepted_round"] == 1
+            assert record["warm_median_s"][key] == sum(r["growth"]["journey_s"] for r in warm["rounds"])
+            for row in warm["rounds"]:
+                assert all(row["growth"]["cache_hit"].values())
+                assert all(j["replay"]["matches"] for j in row["journeys"].values())
+                m = row["metrics"]
+                assert 0 <= m["first_s"] <= m["primary_proof_s"] <= m["time_s"]
+                assert m["peak_bytes"] > 0 and m["peak_rss_mb"] > 0
+                assert m["cells_expanded"] + m["vertices_expanded"] > 0
+
+
 def test_journey_cli_writes_the_journey_and_its_comparisons(tmp_path, capsys):
     pytest.importorskip("least_effort_native")
     area, config, _, _, effort_ini = journey_setup(tmp_path)
