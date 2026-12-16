@@ -27,6 +27,20 @@ struct Spot {
     long row, col;  // -1 for a vertex
 };
 
+// Distance to a superset of virtual starts, in metres. Empty boxes give infinity.
+struct Box {
+    double left = kInf, right = -kInf, bottom = kInf, top = -kInf;
+    void include(Spot p) {
+        left = std::min(left, p.x);
+        right = std::max(right, p.x);
+        bottom = std::min(bottom, p.y);
+        top = std::max(top, p.y);
+    }
+    double distance(Spot p) const {
+        return std::max({0., left - p.x, p.x - right, bottom - p.y, p.y - top});
+    }
+};
+
 }  // namespace
 
 const char* status_name(Status status) {
@@ -120,7 +134,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     };
     std::vector<double> astar_cost;
     const bool astar = limits.guidance != Guidance::reverse && judging;
-    if (astar) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t);
+    if (astar) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t) + count * sizeof(Box);
     if (!core.initialize(seed_bytes + (bound ? bound->bytes() : 0))) return stop("memory");
 
     const auto spot = [&](std::size_t s) {
@@ -240,6 +254,15 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.records_s += elapsed() - began;
     };
 
+    Box gaps, extra_probes;
+    double gap_span = grid.cell_m;  // maximum displacement along either axis
+    const auto gap_link = [&](std::size_t missing, std::size_t adjacent) {
+        const Spot w = spot(missing), x = spot(adjacent);
+        gaps.include(x);
+        gap_span = std::max({gap_span, std::abs(x.x - w.x), std::abs(x.y - w.y)});
+    };
+    std::vector<Box> origins;
+    bool bounded = false;
     if (astar) {
         const Spot target = spot(goal);
         const auto guidance = [&](std::size_t s) {
@@ -358,15 +381,64 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 result.seed = static_cast<std::int64_t>(winner);
             }
         }
-        // One bounded reverse sweep gives exact probe distances and J1's independent
-        // coverage flags. An unreachable comparison needs the entire goal region.
-        // Sum in J1 order for strict coverage comparisons: even a one-ulp
-        // difference can exclude an edge state at exactly the journey cost.
         astar_cost = best;
-        std::fill(best.begin(), best.end(), kInf);
+        // J3 already sums in J1 order. J2 needs the reverse sum even for a one-ulp
+        // difference at the inclusive boundary cutoff. Exhaustion needs the entire region.
+        if (!limits.reverse_astar) std::fill(best.begin(), best.end(), kInf);
         core.reset();
         phase = "coverage";
+        bounded = std::all_of(astar_cost.begin(), astar_cost.end(), [](double c) { return std::isfinite(c); });
+        if (bounded) {
+            origins.resize(count);
+            for (std::size_t k = 0; k < count; ++k)
+                for (const Spot p : seed_spots[k]) origins[k].include(p);
+            // A missing cell can close a step from any adjacent cell. Network
+            // movements can be longer, so include their actual known endpoint.
+            for (std::size_t s = 0; s < n; ++s) {
+                if (!(s % 65536) && elapsed() > limits.time_limit_s) return stop("time");
+                if (std::isnan(grid.elevation[s]) && grid.mask[s] != kBarrier) gaps.include(spot(s));
+            }
+            for (std::size_t v = 0; v < vertices; ++v)
+                if (core.void_state(n + v))
+                    for (auto i = net.offsets[v]; i < net.offsets[v + 1]; ++i)
+                        gap_link(n + v, n + net.target[i]);
+            for (std::size_t i = 0; i < net.conn_cell.size(); ++i) {
+                const std::size_t s = net.conn_cell[i], v = n + net.conn_node[i];
+                if (core.void_state(s)) gap_link(s, v);
+                if (core.void_state(v)) gap_link(v, s);
+            }
+            for (std::size_t i = 0; i < limits.probe_count; ++i)
+                if (!edge_state(limits.probes[i])) extra_probes.include(spot(limits.probes[i]));
+        }
     }
+    // Fuse the virtual-start queries into one bounded reverse Dijkstra. On
+    // popping x, every continuation through x costs at least d plus the flat
+    // rate to its objective. Drop a branch only if ALL objectives fail.
+    // Unlike a flag inferred from a tentative label, this preserves J1's
+    // settlement order for every witness, including d == C with cell slack.
+    const auto needed = [&](Entry entry) {
+        const Spot x = spot(entry.cell);
+        const double side = std::min({x.x - west, east - x.x, north - x.y, x.y - south});
+        const double edge = std::max(0., side - grid.cell_m * .5 - kBoundaryM);
+        const double gap = std::max(0., gaps.distance(x) - grid.cell_m);
+        for (std::size_t k = 0; k < count; ++k) {
+            if (done[k]) continue;
+            // Positive sums in either order have at most states additions.
+            // Inflate only the pruning bound, never the actual verdict.
+            const double eps = states * std::numeric_limits<double>::epsilon();
+            const double cap = std::min(best[k], eps < .25 ? astar_cost[k] * (1 + 4 * eps) : kInf);
+            const double remaining = (cap - entry.cost) / flat + kBoundaryM;
+            if (limits.probe_count && std::min(edge, extra_probes.distance(x)) <= remaining) return true;
+            const double origin = origins[k].distance(x);
+            if (!limits.reverse_astar && origin <= remaining) return true;
+            // Gap access pays to reach w, but skips the closed movement w -> neighbour.
+            if (gap <= remaining && origin <= remaining + gap_span) return true;
+            // To witness grid_edge the path via the boundary also has to
+            // cover the distance from a seed to x, less one cell of slack.
+            if (judge_edge && edge <= remaining && origin <= remaining + grid.cell_m) return true;
+        }
+        return false;
+    };
     if (core.standable_state(goal)) {
         bool open = count == 0;
         for (const SeedRef& ref : refs) open = open || core.standable_state(ref.state) || core.void_state(ref.state);
@@ -377,6 +449,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     Entry top;
     while (core.pop(top)) {
         if (const char* why = core.limit()) return stop(why);
+        if (bounded && !needed(top)) continue;
         ++out.expanded;
         const double d = top.cost;
         if (count && is_seed(top.cell)) {

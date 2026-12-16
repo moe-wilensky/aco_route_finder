@@ -93,6 +93,43 @@ void test_step_effort() {
 void test_search() {
     const auto p = defaults();
     Grid flat(5, 5);
+    {
+        const auto grid = flat.view();
+        const auto source = flat.at(2, 1), goal = flat.at(2, 3);
+        const std::vector<Comparison> duplicates = {{{{source, 3.}, {source, 0.}, {source, 0.}}}};
+        const auto baseline = journey(grid, p, goal, duplicates, {}).comparisons.front();
+        Limits limits;
+        limits.guidance = Guidance::elevation;
+        for (bool reverse : {false, true}) {
+            limits.reverse_astar = reverse;
+            const auto guided = journey(grid, p, goal, duplicates, limits).comparisons.front();
+            check(guided.seed == 1 && near(guided.cost, baseline.cost) &&
+                  guided.grid_edge == baseline.grid_edge && guided.elevation_gap == baseline.elevation_gap,
+                  "duplicate arrivals keep the first cheapest seed and independent coverage");
+
+            // The west cell's allowance makes it competitive even one ulp
+            // past C. Only equality qualifies, regardless of the slack.
+            const auto edge = flat.at(2, 0), middle = flat.at(2, 2);
+            const double d = reverse_dijkstra(grid, p, edge, middle, {}).cost;
+            for (double cap : {std::nextafter(d, 0.), d}) {
+                const std::vector<Comparison> seeds = {{{{edge, 0.}, {middle, cap}}}};
+                const auto j1 = journey(grid, p, middle, seeds, {}).comparisons.front();
+                const auto test = journey(grid, p, middle, seeds, limits).comparisons.front();
+                check(j1.grid_edge == (d == cap) && test.grid_edge == j1.grid_edge,
+                      "boundary slack cannot extend the exact remaining-distance cutoff");
+            }
+        }
+        Graph graph;
+        JourneyResult result;
+        ComparisonResult run;
+        SearchCore core(grid, graph, p, limits, result, std::chrono::steady_clock::now());
+        check(core.initialize(0), "initialize reopening fixture");
+        core.reset(&run, [](auto) { return 0.; });
+        Entry entry{};
+        check(core.seed(source, 3.) && core.pop_astar(entry, kInf) && core.seed(source, 1.) &&
+              core.pop_astar(entry, kInf) && entry.cost == 1. && run.reopened == 1,
+              "an improved closed label reopens");
+    }
     auto r = reverse_dijkstra(flat.view(), p, flat.at(2, 0), flat.at(2, 4), {});
     check(r.status == Status::kOptimal, "flat search is optimal");
     check(near(r.cost, 4 * 10.0 / 80 * 1.5), "flat search cost");

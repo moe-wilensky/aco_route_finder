@@ -266,6 +266,8 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.guidance = mode(strategy, guidance);
             limits.reverse_astar = strategy == "reverse_astar";
             least_effort::JourneyResult r;
+            limits.probes = probe_states.data();
+            limits.probe_count = probes;
             std::vector<least_effort::Path> paths(comparisons);
             {
                 py::gil_scoped_release release;

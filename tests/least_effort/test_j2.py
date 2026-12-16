@@ -32,6 +32,31 @@ def edge_rounding():
     return f.Case(f.grid(np.random.default_rng(1).uniform(-.5, .5, (41, 41))), (20, 0), (20, 12), True)
 
 
+def test_interior_coverage_prunes_and_keeps_directional_cost(astar):
+    g = f.grid(np.tile(np.arange(151) * .6, (151, 1)))
+    costs = []
+    for a, b in ((60, 90), (90, 60)):
+        args = g, params(), (75, a), (75, b)
+        baseline = engine.walk(*args)
+        guided = engine.walk(*args, astar())
+        assert guided.coverage == baseline.coverage
+        assert guided.effort_min == pytest.approx(baseline.effort_min, abs=1e-9, rel=1e-9)
+        assert guided.stats["expanded"] < baseline.stats["expanded"]
+        costs.append(guided.effort_min)
+    assert costs[0] > costs[1]
+
+
+def test_gap_beside_goal_after_proof(astar):
+    z = np.zeros((51, 51))
+    z[24, 35] = np.nan
+    case = f.Case(f.grid(z), (25, 15), (25, 35), True)
+    args = case.grid, params(), case.source, case.goal
+    guided = engine.walk(*args, astar())
+    _check_coverage(case, params(), guided)
+    assert guided.coverage == engine.walk(*args).coverage
+    assert guided.coverage["elevation_gap"]
+
+
 @pytest.mark.parametrize("make", [*WALKS.values(), away_first, edge_rounding], ids=[*WALKS, "away_first", "edge_rounding"])
 def test_walk(make, astar):
     search = astar()

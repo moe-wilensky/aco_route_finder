@@ -55,6 +55,9 @@ struct Limits {
     std::optional<std::chrono::steady_clock::time_point> started;
     Guidance guidance = Guidance::reverse;
     bool reverse_astar = false;
+    // Borrowed for this call. Outside parking needs exact distances through the largest cost.
+    const std::int64_t* probes = nullptr;
+    std::size_t probe_count = 0;
 };
 
 struct SearchResult {

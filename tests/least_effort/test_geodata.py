@@ -359,6 +359,17 @@ def test_a_journey_grows_the_grid_and_the_road_area_up_to_their_caps(tmp_path):
     assert [(r["water_known"], r["used"]) for r in rounds] == [(True, False), (True, True)]
     assert rounds[-1]["stopped"] is None and context["stopped"] is None
     assert not any("stopped early" in w for w in result.warnings)
+    for strategy in ("forward_astar", "reverse_astar"):
+        guided = _growing()
+        guided.search.strategy = strategy
+        _, replay = geodata.journey(area.settings, guided, 10, fetch=False)
+        assert len(replay["rounds"]) == len(rounds)
+        for actual, expected in zip(replay["rounds"], rounds):
+            assert actual.get("stopped") == expected.get("stopped")
+            for key in ("buffer_m", "road_margin_m", "shape", "water_known", "used", "road_area", "resolution_m"):
+                assert actual[key] == expected[key]
+            for name, flags in expected["flags"].items():
+                assert actual["flags"][name] == pytest.approx(flags, rel=1e-9, abs=1e-9)
     # Nothing grows past its cap: the same journey with both capped at round 0's.
     effort.area.max_buffer_m, effort.drive.max_road_margin_m = 200., 1000.
     _, capped = geodata.journey(area.settings, effort, 10, fetch=False)
