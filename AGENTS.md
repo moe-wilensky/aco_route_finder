@@ -34,6 +34,53 @@ Local trail-alignment planner for 5–30 km informal hiking trails in British Co
 
 - Least-effort strategy comparison (4f): `.venv/bin/python -m least_effort benchmark --engine journey --strategy reverse_dijkstra,forward_astar,reverse_astar --guidance flat,elevation --repeat 5 --cases slocan-drive,5km-slocan-valley --offline --seconds 600` (same optional `--baseline` directories as the journey gate). Rebuild least-effort caches once per case with J1, then rotate fresh processes by case. Defaults are five warm repeats and elevation guidance. Check `summary.json` for errors and median journey seconds, and `<case>-strategies.json` for each growth round, acceptance, memory, checkpoints and replays. A limit, input change, failed replay or disagreement returns nonzero. Keep sources fixed throughout the run.
 
+### Phase 4g decision (2026-12-16)
+
+Keep J1 (`reverse_dijkstra`) everywhere, including kept searches. No configuration change.
+Measured clean 7f77acb on the i7-10700, serial check 1,267,781 calls/s. Use the 4f command
+without the case filter, with `--baseline .trail-planner/least-effort/benchmarks/baseline-20261213/rerun-layers,.trail-planner/least-effort/benchmarks/baseline-20261213`.
+Raw results in `.trail-planner/least-effort/benchmarks/strategies-20261215/4g/`. For dense logging roads substitute
+`retry/` throughout. The project DEMs missed this area. Run that case separately with
+`--cases dense-logging-roads --existing-config .trail-planner/least-effort/benchmarks/strategies-20261215/4g/dense-tiles.ini` from the repository root (only `data_dir` changed to
+`../fwa_map_project/data/dem/rasters/82f`, local CDED GeoTIFFs). WSL restarted during
+the first dense run. All variants in the retry ran from scratch with identical sources.
+
+Seconds from each case file's `runs[variant].warm_median.journey_s` across all rounds
+and comparisons (five trials). F and E mean flat and elevation. Last column includes
+preparation (`time_s`). L marks a 600 s search limit in all six process trials.
+Only the first seven rows enter the geometric mean.
+
+| Case | J1 | J2 F | J2 E | J3 F | J3 E | J1 total |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 km | 0.385 | 0.238 | 0.232 | 0.263 | 0.184 | 1.547 |
+| 15 km | 6.981 | 8.630 | 7.959 | 11.017 | 10.628 | 14.391 |
+| 30 km | 2.700 | 4.090 | 3.740 | 5.072 | 4.268 | 4.038 |
+| Slocan Park | 16.619 | 53.287 | 31.054 | L | L | 70.398 |
+| Dense logging | 4.977 | 6.369 | 5.410 | 135.836 | 357.222 | 19.271 |
+| Remote wilderness | 2.146 | 5.437 | 4.833 | 2.654 | 2.859 | 5.619 |
+| Remote drive-walk | 9.969 | 31.171 | 20.614 | L | L | 27.427 |
+| Hillside | 1.309 | 1.250 | 1.354 | 1.871 | 5.549 | 12.796 |
+| Slocan drive | 0.036 | 0.038 | 0.036 | 0.036 | 0.035 | 0.592 |
+| Slocan drive-walk | 0.105 | 0.104 | 0.125 | 0.103 | 0.115 | 1.474 |
+
+- Geometric means from unrounded seconds were 3.864 for J1, 6.485 and 5.287 for J2.
+  Elevation won J2 guidance and matched J1 on all cases, but its ratio was 1.368
+  (required ≤0.80). It exceeded both 20% and 0.5 s slowdown on 30 km, Slocan Park
+  and both remote cases. Both J3 modes failed the limit gate and the 30 km slowdown
+  gate. Neither has a valid seven-case completion mean. The 5% tie rule never applies.
+- Peak native MiB across first and warm trials in column order were 483, 483, 483,
+  396, 396. Every same-case ratio was below 1.02 (ceiling 2). Process peak RSS
+  was 1814, 1686, 1683, 876, 864 MiB (ceiling 16 GiB). Limited trials ended early.
+- Six-query totals (`repeated.total_s`, excluding changed parking) on Slocan Park
+  were 30.48, 128.81, 82.92 s and two invalid J3 series. Dense totals were 18.12,
+  19.03, 18.50, 132.32, 310.18 s. Neither case saw the required 20% saving.
+- 15 km missed 5 s. Profile preparation first (7.410 s), then search including
+  interleaved coverage (6.544 s). J1 first found a candidate at 4.502 s, proving
+  the accepted primary at 14.314 s. J2 elevation proved it at 11.79 s, a Phase 7
+  opportunity despite slower completion. Preserve coverage and growth.
+- J1 verification in `gate/` and `gate-dense/` passed all ten cases including
+  warm equality, ordering and replay (maximum relative error 3.90e-15).
+
 ## Layout
 - `src/least_effort/strategies.py` observes `geodata.journey` growth. Each trial clock starts at journey preparation and excludes replay. Selection time sums round `journey_s` without preparation. Native heuristic lookup time samples one call in 256. J1 coverage interleaved with expansion is included in search. Slocan Park and dense logging roads have five `repeat_origins` as [lat, lon] on the accepted grid. A changed parking penalty is checked separately.
 - Repeated destinations (4e, tests and benchmarks only) pass the same `kept=engine.native().KeptSearch()` to `engine.journey` for different origins or drive settings. J1 retains settled labels, frontier and coverage records. J3 re-keys its frontier and runs fresh coverage, falling back to a fresh search on grids with UNKNOWN cells to preserve tied-path coverage. J2 always searches afresh. Use a new object for a different walking grid, network, destination, coverage, effort model, strategy or guidance. A native walking limit discards partial work. Run `.venv/bin/python -m pytest tests/least_effort/test_journey.py -k "kept or repeated"`.
