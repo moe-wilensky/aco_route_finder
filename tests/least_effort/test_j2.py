@@ -1,4 +1,4 @@
-"""J2 against independent forward J0 and J1's strict coverage thresholds."""
+"""J2 and J3 against independent forward J0 and J1's strict coverage thresholds."""
 import math
 
 import numpy as np
@@ -16,9 +16,10 @@ from test_journey import check_journey, params
 GUIDANCE = ("none", "flat", "elevation")
 
 
-def forward(**kwargs):
+@pytest.fixture(params=("forward_astar", "reverse_astar"))
+def astar(request):
     pytest.importorskip("least_effort_native")
-    return Search(strategy="forward_astar", **kwargs)
+    return lambda **kwargs: Search(strategy=request.param, **kwargs)
 
 
 def away_first():
@@ -32,8 +33,8 @@ def edge_rounding():
 
 
 @pytest.mark.parametrize("make", [*WALKS.values(), away_first, edge_rounding], ids=[*WALKS, "away_first", "edge_rounding"])
-def test_walk(make):
-    search = forward()
+def test_walk(make, astar):
+    search = astar()
     case, p = make(), params()
     cost, _ = reference.walk(case.grid, p, case.source, case.goal, case.network)
     for guidance in GUIDANCE:
@@ -101,8 +102,8 @@ CASES.update(f.JOURNEY_FIXTURES)
 
 @pytest.mark.parametrize("name", CASES)
 @pytest.mark.parametrize("guidance", GUIDANCE)
-def test_journey(name, guidance):
-    search = forward()
+def test_journey(name, guidance, astar):
+    search = astar()
     result = check_journey(CASES[name](), search=search, _guidance=guidance)
     if name in ("merge_at_pass", "near_tie_swapped", "merge_on_road", "conservative_own"):
         assert result.stats["stop"] == 0
@@ -116,10 +117,22 @@ def test_journey(name, guidance):
         assert result.stats["searches"][2] == ("covered" if name.endswith("same") else "ran")
 
 
-def test_limits():
+def test_limits(astar):
     case = f.flat()
-    for search, reason in [(forward(memory_limit_mb=.001), "memory"), (forward(max_expansions=1), "expansions")]:
+    for search, reason in [(astar(memory_limit_mb=.001), "memory"), (astar(max_expansions=1), "expansions")]:
         r = engine.walk(case.grid, params(), case.source, case.goal, search)
         assert r.status == "limit" and r.stats["limit"] == reason and not r.legs
-    r = engine.walk(case.grid, params(), case.source, case.source, forward(max_expansions=1))
+    r = engine.walk(case.grid, params(), case.source, case.source, astar(max_expansions=1))
     assert r.status == "limit" and r.stats["limit_phase"] == "coverage" and not r.stats["states"]
+
+
+def test_reverse_astar_continues_past_an_expensive_first_stop():
+    pytest.importorskip("least_effort_native")
+    case = stops(1, road=True)
+    search = Search(strategy="reverse_astar")
+    guided = check_journey(case, search=search)
+    plain = check_journey(case, search=search, _guidance="none")
+    first, winner = (cost for _, cost in guided.stats["trace"])
+    assert first > winner == guided.effort_min
+    assert guided.stats["stop"] == 0
+    assert guided.stats["expanded"] < plain.stats["expanded"]

@@ -99,8 +99,8 @@ class Search:
     strategy: str = "reverse_dijkstra"
 
     def validate(self):
-        if self.strategy not in ("reverse_dijkstra", "forward_astar"):
-            raise ValueError("search.strategy must be reverse_dijkstra or forward_astar")
+        if self.strategy not in ("reverse_dijkstra", "forward_astar", "reverse_astar"):
+            raise ValueError("search.strategy must be reverse_dijkstra, forward_astar or reverse_astar")
         if not 0 < self.time_limit_s < math.inf:
             raise ValueError("time_limit_s must be positive")
         if not 0 <= self.memory_limit_mb < math.inf:

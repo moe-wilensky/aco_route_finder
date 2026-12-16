@@ -54,10 +54,11 @@ struct Limits {
     // When the time limit and runtime_s count from (walk: before the graph is built); unset: the search's start.
     std::optional<std::chrono::steady_clock::time_point> started;
     Guidance guidance = Guidance::reverse;
+    bool reverse_astar = false;
 };
 
 struct SearchResult {
-    Path path;  // J2 saves its winner before reusing the arrays for coverage.
+    Path path;  // J2 or J3 saves its winner before reusing the arrays for coverage.
     const char* search = "reverse";
     std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
@@ -135,7 +136,7 @@ struct Comparison {
 inline constexpr std::size_t kInlineSeeds = 16;
 
 struct ComparisonResult {
-    Path path;  // J2 saves its winner before reusing the arrays for coverage.
+    Path path;  // J2 or J3 saves its winner before reusing the arrays for coverage.
     const char* search = "reverse";
     std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
@@ -173,7 +174,7 @@ struct JourneyResult {
     std::vector<std::int64_t> next_state;
 };
 
-// With forward guidance, each comparison first runs multi-source A* or
+// Each A* comparison runs forward multi-source or reverse multi-goal search or
 // reuses a proven winner. Its path is saved before the bounded reverse
 // sweep below, which supplies coverage and probes under the same limits.
 // Reverse Dijkstra from `goal` (a cell, or N + a vertex: a destination on the network) serving every

@@ -111,7 +111,7 @@ std::size_t index(const GridView& grid, const Cell& cell) {
 static least_effort::Guidance mode(const std::string& strategy, const std::string& guidance) {
     using least_effort::Guidance;
     if (strategy == "reverse_dijkstra") return Guidance::reverse;
-    if (strategy != "forward_astar") throw std::invalid_argument("unknown search strategy");
+    if (strategy != "forward_astar" && strategy != "reverse_astar") throw std::invalid_argument("unknown search strategy");
     if (guidance == "none") return Guidance::none;
     if (guidance == "flat") return Guidance::flat;
     if (guidance == "elevation") return Guidance::elevation;
@@ -187,13 +187,14 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.max_expansions = max_expansions;
             limits.memory_limit_bytes = memory_limit_bytes;
             limits.guidance = mode(strategy, guidance);
+            limits.reverse_astar = strategy == "reverse_astar";
             least_effort::SearchResult r;
             least_effort::Path path;
             {
                 py::gil_scoped_release release;  // the arrays stay referenced by the caller's objects
                 least_effort::Graph graph;
                 r = least_effort::walk(grid, params, s, g, limits, net, graph, judge_edge);
-                if (r.status == least_effort::Status::kOptimal) path = strategy == "forward_astar"
+                if (r.status == least_effort::Status::kOptimal) path = strategy != "reverse_dijkstra"
                     ? std::move(r.path) : least_effort::reconstruct(grid, graph, r, s, g);
             }
             py::dict out;
@@ -263,6 +264,7 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.max_expansions = max_expansions;
             limits.memory_limit_bytes = memory_limit_bytes;
             limits.guidance = mode(strategy, guidance);
+            limits.reverse_astar = strategy == "reverse_astar";
             least_effort::JourneyResult r;
             std::vector<least_effort::Path> paths(comparisons);
             {
@@ -271,7 +273,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 r = least_effort::journey(grid, params, goal, list, limits, net, graph, judge_edge);
                 for (std::size_t k = 0; k < comparisons; ++k)
                     if (r.comparisons[k].status == least_effort::Status::kOptimal) {
-                        if (strategy == "forward_astar") {
+                        if (strategy != "reverse_dijkstra") {
                             paths[k] = std::move(r.comparisons[k].path);
                             continue;
                         }

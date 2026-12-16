@@ -148,7 +148,7 @@ public:
         if (current) closed.assign(n + vertices, false);
     }
 
-    bool pop_forward(Entry& top, double best) {
+    bool pop_astar(Entry& top, double best) {
         while (!heap.empty()) {
             if (best < heap.front().cost) return false;
             std::pop_heap(heap.begin(), heap.end(), std::greater<Entry>{});

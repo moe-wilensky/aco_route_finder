@@ -359,9 +359,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
        origin is the origin's cell.
     2. One native drive per policy (caps from drive_settings) gives each stop's access: its drive's effort plus
        parking_min. A drive that hits a limit leaves its comparison at "limit".
-    3. J1 shares a reverse search. J2 searches forward per comparison unless a prior winner proves it,
-       then checks coverage in one bounded reverse search. Each comparison starts from the
-       origin's cell (access 0) and, when it drives, its policy's stops (conservative: confirmed parking only).
+    3. J1 shares a reverse search. J2 searches forward and J3 backward per comparison unless a prior
+       winner proves it. Both check coverage in one bounded reverse search. Eligible starts are the
+       origin cell (access 0) and the policy stops (conservative: confirmed parking only) when driving.
     4. Results: the primary journey's Result with `comparisons` {"walk_only", "conservative"}; each has legs
        (the drive, then the walk legs), `parking`, `totals`, `endpoints` and its own status and coverage
        (network and vehicle sources, elevation_gap, grid_edge, road_edge); in an auto area grid_edge also
