@@ -31,6 +31,30 @@ constexpr std::size_t kTimeCheckEvery = 1024;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 
+// No borrowed views survive a query. J1 keeps coverage events for future
+// seeds. J3 keeps its A* frontier, never its query-specific coverage.
+struct ReverseField {
+    std::vector<double> dist;
+    std::vector<std::int8_t> next_dir;
+    std::vector<std::int64_t> next_state;
+    std::vector<Entry> heap;
+    std::vector<bool> closed;
+    std::vector<Record> gaps, edges;
+    double radius = -1;
+
+    void swap_labels(JourneyResult& r) {
+        dist.swap(r.dist);
+        next_dir.swap(r.next_dir);
+        next_state.swap(r.next_state);
+    }
+
+    std::size_t bytes() const {
+        return dist.capacity() * sizeof(double) + next_dir.capacity() + next_state.capacity() * sizeof(std::int64_t)
+               + heap.capacity() * sizeof(Entry) + closed.capacity() / 8
+               + (gaps.capacity() + edges.capacity()) * sizeof(Record);
+    }
+};
+
 // The result owns distances and links so reconstruction needs no copy. Heap entries
 // retain J1's cost/state ordering. The exhaustion flood reuses the same storage.
 class SearchCore {
@@ -95,15 +119,33 @@ public:
         : grid(g), net(graph), params(p), limits(l), out(result), start(began), n(g.size()),
           vertices(graph.vertices()) {}
 
-    bool initialize(std::size_t extra_bytes) {
+    void swap_frontier(ReverseField& field) {
+        heap.swap(field.heap);
+        closed.swap(field.closed);
+        gap_records.swap(field.gaps);
+        edge_records.swap(field.edges);
+    }
+
+    bool settled(std::size_t s) const { return closed[s]; }
+    void settle(std::size_t s) { closed[s] = true; }
+
+    bool initialize(std::size_t extra_bytes, ReverseField* field = nullptr) {
         base = net.bytes() + (n + vertices) * sizeof(double) + n * sizeof(std::int8_t) +
                vertices * sizeof(std::int64_t) + extra_bytes;
         if (!fits(base + kMinHeap * sizeof(Entry))) return false;
+        if (field && !field->dist.empty()) {
+            field->swap_labels(out);
+            swap_frontier(*field);
+            if (!fits(held())) return false;
+            out.peak_bytes = std::max(out.peak_bytes, held());
+            return true;
+        }
+        if (field) closed.assign(n + vertices, false);
         out.dist.assign(n + vertices, kInf);
         out.next_dir.assign(n, -1);
         out.next_state.assign(vertices, -1);
         heap.reserve(kMinHeap);
-        out.peak_bytes = held();
+        out.peak_bytes = std::max(out.peak_bytes, held());
         return true;
     }
 
@@ -146,6 +188,19 @@ public:
         std::fill(out.next_dir.begin(), out.next_dir.end(), -1);
         std::fill(out.next_state.begin(), out.next_state.end(), -1);
         if (current) closed.assign(n + vertices, false);
+    }
+
+    // Stale duplicates are skipped on pop. Improvements still reopen.
+    bool retarget(ComparisonResult& result, std::function<double(std::size_t)> h) {
+        current = &result;
+        heuristic = std::move(h);
+        std::size_t i = 0;
+        for (auto& e : heap) {
+            if (i++ % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return false;
+            e.cost = out.dist[e.cell] + heuristic(e.cell);
+        }
+        std::make_heap(heap.begin(), heap.end(), std::greater<Entry>{});
+        return elapsed() <= limits.time_limit_s;
     }
 
     bool pop_astar(Entry& top, double best) {
@@ -240,7 +295,7 @@ public:
                 out.next_state[s - n] = on ? kFromSourceState : -1;
             }
         };
-        bool flooded_before = false;
+        bool flooded_before = limits.field != nullptr;
         for (std::size_t k = 0; k < count; ++k) {
             if (done[k]) continue;
             auto& result = out.comparisons[k];
@@ -320,6 +375,7 @@ public:
                 result.edge_join = goal_edge && edge_reached;
             }
             done[k] = 1;
+            heap.clear();
         }
         return nullptr;
     }

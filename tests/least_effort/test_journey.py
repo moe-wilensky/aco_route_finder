@@ -1,17 +1,18 @@
 """engine.journey: one native search from the goal serving the primary, walk-only and conservative journeys,
 checked against J0 (reference.journey, a forward search over driving and walking states), replayed by
 validation.replay_journey, and its coverage flags against reference.seeded_coverage and reference.road_edge."""
+from dataclasses import replace
 import math
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
 import reference
-from fixtures import COVERAGE_FIXTURES, FIXTURES, JOURNEY_FIXTURES, journey_drive
+from fixtures import COVERAGE_FIXTURES, FIXTURES, JOURNEY_FIXTURES, grid, journey_drive
 
 from least_effort import effort, engine, validation
 from least_effort import vehicle as vehicles
-from least_effort.contract import PARKING_CONFIRMED, PARKING_UNCERTAIN, DriveParams, EffortParams
+from least_effort.contract import PARKING_CONFIRMED, PARKING_UNCERTAIN, UNKNOWN, DriveParams, EffortParams
 from least_effort.results import to_geojson, to_gpx, to_json
 from least_effort.settings import Search, Settings
 
@@ -293,3 +294,80 @@ def test_journey_exports_name_each_journey_and_mark_the_parking():
     assert names[:2] == ["primary 1 drive", "primary 2 walk on terrain"]
     assert "walk_only 1 walk on terrain" in names
     assert [w.find("g:name", ns).text for w in root.findall("g:wpt", ns)] == ["primary parking", "conservative parking"]
+
+
+@pytest.mark.parametrize("strategy", ["reverse_dijkstra", "forward_astar", "reverse_astar"])
+@pytest.mark.parametrize("name", ["competing", "drive_only", "gap_by_stop", "park_outside",
+                                  "void_origin", "ringed_goal", "void_ringed_goal"])
+def test_repeated_destination(name, strategy):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    search = Search(strategy=strategy)
+    queries = [case, replace(case, origin=case.destination),
+               replace(case, origin=case.grid.centre(0, 0)),
+               replace(case, drive=replace(case.drive, parking_min=100.)),
+               replace(case, drive=replace(case.drive, enabled=False))]
+    for sequence in (queries, reversed(queries)):
+        kept = engine.native().KeptSearch()
+        for query in sequence:
+            fresh = run(query, search=search)
+            actual = run(query, search=search, kept=kept)
+            for a, b in zip([actual, *actual.comparisons.values()], [fresh, *fresh.comparisons.values()]):
+                assert a.status == b.status != "limit"
+                assert a.coverage == b.coverage
+                assert a.effort_min == pytest.approx(b.effort_min, abs=1e-9, rel=1e-9)
+        check_journey(case, search=search, kept=kept)
+
+
+@pytest.mark.parametrize("strategy", ["reverse_dijkstra", "forward_astar", "reverse_astar"])
+def test_kept_work_and_limit_recovery(strategy):
+    native()
+    case = JOURNEY_FIXTURES["walk_wins"]()
+    kept = engine.native().KeptSearch()
+    search = Search(strategy=strategy)
+    assert run(case, search=replace(search, max_expansions=1), kept=kept).status == "limit"
+    first = run(case, search=search, kept=kept)
+    second = run(case, search=search, kept=kept)
+    assert first.effort_min == second.effort_min == run(case, search=search).effort_min
+    if strategy == "forward_astar":
+        assert second.stats["expanded"] == first.stats["expanded"]
+    elif strategy == "reverse_dijkstra":
+        assert second.stats["expanded"] == 0
+    else:
+        assert second.stats["expanded"] < first.stats["expanded"]
+
+
+@pytest.mark.parametrize("strategy", ["reverse_dijkstra", "reverse_astar"])
+def test_kept_search_refuses_changed_problem(strategy):
+    native()
+    case = JOURNEY_FIXTURES["drive_only"]()
+    kw = dict(kept=engine.native().KeptSearch(), search=Search(strategy=strategy))
+    run(case, **kw)
+    with pytest.raises(ValueError, match="kept search"):
+        run(replace(case, destination=case.origin), **kw)
+    with pytest.raises(ValueError, match="kept search"):
+        run(case, fixed_area=True, **kw)
+    with pytest.raises(ValueError, match="kept search"):
+        engine.journey(case.grid, replace(params(), off_network_factor=3.1), case.ped, case.vehicle,
+                       case.origin, case.destination, drive_settings=case.drive, **kw)
+    case.grid.elevation[0, 0] += 1
+    with pytest.raises(ValueError, match="kept search"):
+        run(case, **kw)
+    case.grid.elevation[0, 0] -= 1
+    case.ped.node_z[0] += 1
+    with pytest.raises(ValueError, match="kept search"):
+        run(case, **kw)
+
+
+@pytest.mark.parametrize("strategy", ["reverse_dijkstra", "reverse_astar"])
+def test_kept_equal_cost_paths_preserve_unknown_coverage(strategy):
+    native()
+    terrain = grid(np.zeros((12, 12)))
+    terrain.mask[1, 1] = UNKNOWN
+    kept = engine.native().KeptSearch()
+    for col in (0, 1):
+        args = (terrain, params(), None, None, terrain.centre(0, col), terrain.centre(5, 5), Search(strategy=strategy))
+        fresh = engine.journey(*args, fixed_area=True)
+        actual = engine.journey(*args, fixed_area=True, kept=kept)
+        assert actual.coverage == fresh.coverage
+        assert actual.status == fresh.status

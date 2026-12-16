@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "least_effort/core.hpp"
 #include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
@@ -19,6 +20,12 @@ namespace py = pybind11;
 using least_effort::GridView;
 
 namespace {
+
+struct KeptSearch {
+    std::string key;
+    least_effort::ReverseField field;
+    bool busy = false;
+};
 
 using Elevation = py::array_t<float, py::array::c_style>;
 using MaskArray = py::array_t<std::uint8_t, py::array::c_style>;
@@ -119,6 +126,7 @@ static least_effort::Guidance mode(const std::string& strategy, const std::strin
 }
 
 PYBIND11_MODULE(least_effort_native, m) {
+    py::class_<KeptSearch>(m, "KeptSearch").def(py::init<>());
     m.doc() = "Least-effort journey engine (native core)";
     m.def(
         "checksum",
@@ -236,7 +244,8 @@ PYBIND11_MODULE(least_effort_native, m) {
            double origin_y, const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
-           const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance) {
+           const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance,
+           KeptSearch* kept, const std::string& context) {
             GridView grid = view(elevation, mask, cell_m);
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
@@ -269,6 +278,52 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.probes = probe_states.data();
             limits.probe_count = probes;
             std::vector<least_effort::Path> paths(comparisons);
+            // Validate array contents too: views can change in place and
+            // snapping a destination can allocate a new equivalent graph.
+            if (kept && strategy != "forward_astar") {
+                limits.started = std::chrono::steady_clock::now();
+                auto hash = py::module_::import("hashlib").attr("sha256")();
+                hash.attr("update")(py::bytes(py::repr(py::make_tuple(
+                    context, strategy, guidance, goal, judge_edge, origin_x, origin_y, cell_m,
+                    pace_m_per_min, max_uphill_grade, max_downhill_grade, surface))));
+                const auto add = [&](const py::array& array) {
+                    hash.attr("update")(py::bytes(py::repr(array.attr("shape"))));
+                    hash.attr("update")(array);
+                };
+                add(elevation);
+                add(mask);
+                add(cross_slopes);
+                add(cross_slope_factors);
+                add(surface_factors);
+                add(nodes);
+                add(node_z);
+                add(edges);
+                add(edge_surface);
+                add(edge_flags);
+                add(connectors);
+                const auto key = hash.attr("hexdigest")().cast<std::string>();
+                if (kept->busy) throw std::invalid_argument("kept search already in use");
+                if (!kept->key.empty() && kept->key != key)
+                    throw std::invalid_argument("kept search requires the same grid, network, goal, coverage and model");
+                kept->key = key;
+                // Equal-cost J3 links depend on the previous heuristic. On a
+                // grid with UNKNOWN cells a tie can change path coverage, so
+                // preserve the fresh search's tie order there.
+                if (!limits.reverse_astar ||
+                    std::find(grid.mask, grid.mask + grid.size(), least_effort::kUnknown) == grid.mask + grid.size()) {
+                    kept->busy = true;
+                    limits.field = &kept->field;
+                }
+            }
+            struct Guard {
+                KeptSearch* search;
+                bool saved = false;
+                ~Guard() {
+                    if (!search) return;
+                    if (!saved) search->field = {};
+                    search->busy = false;
+                }
+            } guard{limits.field ? kept : nullptr};
             {
                 py::gil_scoped_release release;
                 least_effort::Graph graph;
@@ -316,6 +371,10 @@ PYBIND11_MODULE(least_effort_native, m) {
             out["limit"] = r.limit;
             out["limit_phase"] = r.limit_phase;
             out["comparisons"] = results;
+            if (limits.field && r.status == least_effort::Status::kOptimal) {
+                if (!limits.reverse_astar) limits.field->swap_labels(r);
+                guard.saved = true;
+            }
             out["probe_dist"] = probe_dist;
             out["expanded"] = r.expanded;
             out["peak_bytes"] = r.peak_bytes;
@@ -337,7 +396,8 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
         py::arg("probe_states").noconvert() = empty<std::int64_t>(),
-        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation");
+        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation",
+        py::arg("kept") = nullptr, py::arg("context") = "");
 
     m.def(
         "drive",

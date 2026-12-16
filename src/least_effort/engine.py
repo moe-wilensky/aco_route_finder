@@ -1,5 +1,6 @@
 """Calls into the optional native engine (`least_effort_native`)."""
 import dataclasses
+import hashlib
 import importlib
 import math
 import time
@@ -347,7 +348,7 @@ def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m
 def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, vehicle: VehicleNetwork | None, origin,
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
             vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
-            *, _guidance="elevation"):
+            *, _guidance="elevation", kept=None):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -366,6 +367,11 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
        (the drive, then the walk legs), `parking`, `totals`, `endpoints` and its own status and coverage
        (network and vehicle sources, elevation_gap, grid_edge, road_edge); in an auto area grid_edge also
        holds when parking on a road outside the grid and walking in might be cheaper (outside_stops).
+
+    For repeated queries pass the same native().KeptSearch() as kept. J1 and J3
+    retain their reverse search for this walking problem. J2 always starts fresh.
+    Origins and drive preferences may change. Use a new object for a different
+    destination, walking graph, coverage, strategy or effort model.
 
     Each comparison's trace includes access and parking in effort. Its clock starts with the native
     walking search, after driving. An improvement in the trace does not imply a proven result.
@@ -458,6 +464,11 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     if fixed_area or not drives:  # outside_stops needs the edge states' dist only for driving in an auto area
         probes, probe_points, probe_slack = probes[:0], probe_points[:0], probe_slack[:0]
     seed_rows = [(state, access_, k) for k, name in enumerate(COMPARISONS) for state, access_, _ in plans[name]]
+    context = ""
+    if kept is not None:
+        # Metadata outside the native views, including the unsnapped endpoint.
+        context = repr((grid.crs, destination, network is None, network_info, vehicle_info,
+                        net.source_ids, hashlib.sha256(net.edge_sources).hexdigest()))
     out = native().journey(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
                            params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
                            params.cross_slopes, params.cross_slope_factors, int(goal_state),
@@ -466,7 +477,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            search.max_expansions, int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                            params.surface_factors if network is not None else np.zeros(0),
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                           not fixed_area, probes, search.strategy, _guidance)
+                           not fixed_area, probes, search.strategy, _guidance, kept, context)
 
     # 4. Results.
     vehicle_sources, vehicle_missing = _sources(vehicle, vehicle_info)

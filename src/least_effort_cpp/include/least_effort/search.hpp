@@ -58,6 +58,7 @@ struct Limits {
     // Borrowed for this call. Outside parking needs exact distances through the largest cost.
     const std::int64_t* probes = nullptr;
     std::size_t probe_count = 0;
+    struct ReverseField* field = nullptr;  // exclusive to one fixed walking problem
 };
 
 struct SearchResult {

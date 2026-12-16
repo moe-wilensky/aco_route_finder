@@ -134,8 +134,13 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     };
     std::vector<double> astar_cost;
     const bool astar = limits.guidance != Guidance::reverse && judging;
-    if (astar) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t) + count * sizeof(Box);
-    if (!core.initialize(seed_bytes + (bound ? bound->bytes() : 0))) return stop("memory");
+    auto* field = limits.field;
+    auto* dijkstra = astar ? nullptr : field;
+    if (astar || field) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t);
+    if (astar) seed_bytes += count * sizeof(Box);
+    const auto extra = seed_bytes + (bound ? bound->bytes() : 0);
+    if (!core.initialize(extra, field)) return stop("memory");
+    if (field && elapsed() > limits.time_limit_s) return stop("time");
 
     const auto spot = [&](std::size_t s) {
         if (s < n) {
@@ -179,6 +184,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     // Whether the states that can reach g border a movement closed only by missing elevation (or g lacks it),
     // and include an edge state.
     bool goal_gap = core.void_state(goal), goal_edge = false;
+    goal_gap = goal_gap || !gap_records.empty();
+    goal_edge = !edge_records.empty();
     bool recording_failed = false;
     const auto any_lazy_open = [&] {
         for (std::size_t k = 0; k < count; ++k)
@@ -193,7 +200,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         for (std::size_t k = 0; k < count; ++k)
             if (!done[k] && comparisons[k].seeds.size() == 1)
                 gap_least[k] = std::min(gap_least[k], dist + (comparisons[k].seeds[0].access + reach(seed_spots[k][0], at)));
-        if (lazy && any_lazy_open()) {
+        if (dijkstra || (lazy && any_lazy_open())) {
             if (!core.grow(gap_records, kMinRecords)) {
                 recording_failed = true;
                 return;
@@ -224,7 +231,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         result.coverage_cost = best[k];
         result.cost = astar ? astar_cost[k] : best[k];
         if (!(best[k] > 0)) return;
-        if (comparisons[k].seeds.size() == 1) {
+        if (!dijkstra && comparisons[k].seeds.size() == 1) {
             result.elevation_gap = gap_least[k] < best[k];
             result.grid_edge = edge_least[k] < best[k];
             return;
@@ -318,7 +325,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             if (limits.reverse_astar) {
                 // Keep settled seeds in h too: improved labels can reopen. Access order
                 // allows an exact cutoff because every remaining L is nonnegative.
-                core.reset(&result, [&, k](std::size_t state) {
+                const auto reverse_bound = [&, k](std::size_t state) {
                     if (limits.guidance == Guidance::none) return 0.0;
                     Spot at = spot(state);
                     if (limits.guidance == Guidance::flat) at.z = std::numeric_limits<double>::quiet_NaN();
@@ -328,7 +335,24 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                         h = std::min(h, seeds[j].access + reach(seed_spots[k][j], at));
                     }
                     return h;
-                });
+                };
+                if (field) {
+                    if (!core.retarget(result, reverse_bound)) return stop("time");
+                    // Even an open label supplies an upper bound. Only the
+                    // re-keyed queue can certify it for this set of seeds.
+                    for (std::size_t j = 0; j < seeds.size(); ++j) {
+                        const auto state = seeds[j].state;
+                        const double total = out.dist[state] + seeds[j].access;
+                        if (core.settled(state)) ++result.seeds_settled;
+                        if (total < best[k]) {
+                            best[k] = total;
+                            result.seed = static_cast<std::int64_t>(j);
+                            result.trace.emplace_back(elapsed(), total);
+                        }
+                    }
+                } else {
+                    core.reset(&result, reverse_bound);
+                }
                 if (!core.seed(goal)) return stop("memory");
                 Entry entry;
                 while (core.pop_astar(entry, best[k])) {
@@ -385,6 +409,11 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         // J3 already sums in J1 order. J2 needs the reverse sum even for a one-ulp
         // difference at the inclusive boundary cutoff. Exhaustion needs the entire region.
         if (!limits.reverse_astar) std::fill(best.begin(), best.end(), kInf);
+        if (field) {
+            field->swap_labels(out);
+            core.swap_frontier(*field);
+            if (!core.initialize(extra + field->bytes() - field->closed.capacity() / 8)) return stop("memory");
+        }
         core.reset();
         phase = "coverage";
         bounded = std::all_of(astar_cost.begin(), astar_cost.end(), [](double c) { return std::isfinite(c); });
@@ -446,8 +475,51 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             if (!core.seed(goal)) return stop("memory");
         }
     }
+    const auto consider = [&](const SeedRef& ref, double d) {
+        settled[ref.comparison][ref.index] = 1;
+        if (done[ref.comparison]) return;
+        auto& result = out.comparisons[ref.comparison];
+        if (!astar) ++result.seeds_settled;
+        const double total = comparisons[ref.comparison].seeds[ref.index].access + d;
+        if (astar) {
+            best[ref.comparison] = std::min(total, best[ref.comparison]);
+            return;
+        }
+        if (total < best[ref.comparison] ||
+            (total == best[ref.comparison] && static_cast<std::int64_t>(ref.index) < result.seed)) {
+            if (total < best[ref.comparison]) result.trace.emplace_back(elapsed(), total);
+            best[ref.comparison] = total;
+            result.seed = ref.index;
+        }
+    };
+    const auto ready = [&](double d) {
+        bool all_done = count > 0;
+        for (std::size_t k = 0; k < count; ++k) {
+            now[k] = !done[k] && best[k] < d + least_unsettled(k) && best[k] <= d;
+            all_done = all_done && (done[k] || now[k]);
+        }
+        return all_done;
+    };
+    const auto close_ready = [&] {
+        for (std::size_t k = 0; k < count; ++k) {
+            if (!now[k]) continue;
+            decide(k);
+            if (field && elapsed() > limits.time_limit_s) {
+                done[k] = 0;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (dijkstra && dijkstra->radius >= 0) {
+        for (const auto& ref : refs)
+            if (core.settled(ref.state)) consider(ref, out.dist[ref.state]);
+        ready(dijkstra->radius);
+        if (!close_ready()) return stop("time");
+    }
     Entry top;
-    while (core.pop(top)) {
+    const bool complete = count && std::all_of(done.begin(), done.end(), [](auto x) { return x; });
+    while (!complete && core.pop(top)) {
         if (const char* why = core.limit()) return stop(why);
         if (bounded && !needed(top)) continue;
         ++out.expanded;
@@ -455,29 +527,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         if (count && is_seed(top.cell)) {
             const auto first = std::lower_bound(refs.begin(), refs.end(), top.cell,
                                                 [](const SeedRef& ref, std::size_t s) { return ref.state < s; });
-            for (auto it = first; it != refs.end() && it->state == top.cell; ++it) {
-                settled[it->comparison][it->index] = 1;
-                if (done[it->comparison]) continue;
-                auto& result = out.comparisons[it->comparison];
-                if (!astar) ++result.seeds_settled;
-                const double total = comparisons[it->comparison].seeds[it->index].access + d;
-                if (astar) {
-                    best[it->comparison] = std::min(total, best[it->comparison]);
-                    continue;
-                }
-                if (total < best[it->comparison] ||
-                    (total == best[it->comparison] && static_cast<std::int64_t>(it->index) < result.seed)) {
-                    if (total < best[it->comparison]) result.trace.emplace_back(elapsed(), total);
-                    best[it->comparison] = total;
-                    result.seed = it->index;
-                }
-            }
+            for (auto it = first; it != refs.end() && it->state == top.cell; ++it)
+                consider(*it, d);
         }
-        bool all_done = count > 0;
-        for (std::size_t k = 0; k < count; ++k) {
-            now[k] = !done[k] && best[k] < d + least_unsettled(k) && best[k] <= d;
-            all_done = all_done && (done[k] || now[k]);
-        }
+        const bool all_done = ready(d);
         if (judging && judge_edge && edge_state(top.cell)) {
             goal_edge = true;
             const Spot at = spot(top.cell);
@@ -486,7 +539,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 if (!done[k] && (!now[k] || d <= best[k]) && comparisons[k].seeds.size() == 1)
                     edge_least[k] = std::min(edge_least[k],
                                              d + ((comparisons[k].seeds[0].access + reach(seed_spots[k][0], at)) - slack));
-            if (lazy && any_lazy_open()) {
+            if (dijkstra || (lazy && any_lazy_open())) {
                 if (core.grow(edge_records, kMinRecords)) {
                     edge_records.push_back({top.cell, d});
                 } else {
@@ -495,22 +548,29 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             }
         }
         if (recording_failed) return stop("memory");
-        for (std::size_t k = 0; k < count; ++k)
-            if (now[k]) decide(k);
-        if (all_done) break;
+        if (!close_ready()) return stop("time");
+        if (all_done && !dijkstra) break;
+        // A later query may need paths through this final settled state.
+        if (dijkstra) {
+            core.settle(top.cell);
+            dijkstra->radius = d;
+        }
         if (!core.expand<Direction::reverse>(top, border)) return stop("memory");
         if (recording_failed) return stop("memory");
+        if (all_done) break;
     }
     // The heap is empty (or every comparison decided): every state that can reach g within a comparison's
     // cost is settled.
     for (std::size_t k = 0; k < count; ++k)
-        if (!done[k] && std::isfinite(best[k])) decide(k);
+        now[k] = !done[k] && std::isfinite(best[k]);
+    if (!close_ready()) return stop("time");
     out.runtime_s = elapsed();
     if (count == 0) return finish();
 
     phase = "coverage";
     if (const char* why = core.exhausted(comparisons, done, goal, goal_gap, goal_edge, edge_state))
         return stop(why);
+    if (dijkstra) core.swap_frontier(*dijkstra);
     return finish();
 }
 
@@ -522,7 +582,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     const auto elapsed = [&] {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - *limits.started).count();
     };
-    const std::size_t build_bytes = Graph::estimate_bytes(grid, network);
+    const auto retained = limits.field ? limits.field->bytes() : 0;
+    const std::size_t build_bytes = Graph::estimate_bytes(grid, network) + retained;
     const auto stop = [&](const char* why) {
         JourneyResult out;
         out.status = Status::kLimit;
@@ -539,8 +600,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         return out;
     };
     graph = Graph();
-    if (build_bytes) {  // no network: the search alone, as Phase 1
-        if (limits.memory_limit_bytes && build_bytes > limits.memory_limit_bytes) return stop("memory");
+    if (limits.memory_limit_bytes && build_bytes > limits.memory_limit_bytes) return stop("memory");
+    if (build_bytes > retained) {
         graph = Graph(grid, network, params);
         if (elapsed() > limits.time_limit_s) return stop("time");
     }
