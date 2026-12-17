@@ -7,13 +7,13 @@ namespace least_effort {
 bool GridView::standable(long row, long col) const {
     if (!inside(row, col)) return false;
     const std::size_t i = index(row, col);
-    return mask[i] != kBarrier && !std::isnan(elevation[i]);
+    return !closed(i) && !std::isnan(elevation[i]);
 }
 
 bool GridView::lacks_elevation(long row, long col) const {
     if (!inside(row, col)) return false;
     const std::size_t i = index(row, col);
-    return mask[i] != kBarrier && std::isnan(elevation[i]);
+    return !closed(i) && std::isnan(elevation[i]);
 }
 
 namespace {
@@ -33,7 +33,7 @@ bool step_open(const GridView& grid, long row, long col, int dir) {
     if (dir < 8) return !corner_barrier(grid, row, col, dir);
     for (int i : {0, 1}) {
         const auto j = grid.interior(row, col, dir, i);
-        if (grid.mask[j] == kBarrier || std::isnan(grid.elevation[j])) return false;
+        if (grid.closed(j) || std::isnan(grid.elevation[j])) return false;
     }
     return true;
 }
@@ -44,7 +44,7 @@ bool step_needs_elevation(const GridView& grid, long row, long col, int dir) {
     if (!usable(row, col) || !usable(r, c)) return false;
     if (dir >= 8) {
         for (int i : {0, 1})
-            if (grid.mask[grid.interior(row, col, dir, i)] == kBarrier) return false;
+            if (grid.closed(grid.interior(row, col, dir, i))) return false;
         return !step_open(grid, row, col, dir);
     }
     if (grid.standable(row, col) && grid.standable(r, c)) return false;

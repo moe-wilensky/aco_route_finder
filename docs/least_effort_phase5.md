@@ -8,7 +8,40 @@ The uniform 16-direction graph adds the eight signed permutations of (2,1). Each
 
 The reduced graphs use a dense fine raster as backing storage. Summary blocks are 10 m across on a 2.5 m raster. The quadtrees use 20/10/5/2.5 m and 16/8/4/2 m subdivisions. Both quadtree variants use eight directions. A region can merge when relief is at most 4 m, maximum axial grade is at most 20%, and RMS residual from a plane is at most 0.15 m. These are experimental thresholds. Barriers, missing heights, protected endpoints, connectors and optional land-cover boundaries force refinement. Neighbouring leaves in a quadtree differ by at most 2:1 across a shared edge.
 
-Every leaf keeps its fine perimeter. The largest leaves also retain internal diagonals and a cross. Search follows the retained fine steps, so coarse cells cannot create new connections across barriers. This representation can force detours through a leaf, still allocates dense search arrays and can interpolate outside LiDAR. The observed effort penalties rule out adopting this reduction as implemented. A future experiment should compare exact internal portal-to-portal transfers before expanding the performance matrix.
+Every leaf keeps its fine perimeter. The largest leaves also retain internal diagonals and a cross. Search follows the retained fine steps, so coarse cells cannot create new connections across barriers. This representation can force detours through a leaf, still allocates dense search arrays and can interpolate outside LiDAR. The effort penalties first measured came mostly from a defect (see the correction below). Its cost in time and memory still counts against it. A future experiment should compare exact internal portal-to-portal transfers before expanding the performance matrix.
+
+## Correction, December 17
+
+Four defects affected the results recorded below. All are fixed. The matrix
+has not been rerun.
+
+- The cells a reduction leaves out were marked as barriers, which also closed
+  every diagonal beside them. Leaf diagonals could not be walked. They are now
+  inactive: no path stands on them, but they do not close a diagonal. The
+  native extension must be rebuilt.
+- Quadtree balancing stopped after three passes and could leave 4:1 neighbours.
+- A journey lost its earlier result when a grown reduced grid passed the 16 GiB
+  budget. It now keeps the round before, as the other growth limits do.
+- The common replay scored route parts outside its grid on clamped edge heights.
+  It now counts them (outside_pieces, outside_m) and the leg is not feasible.
+
+The window comparison was repeated with the corrected reduction
+(terrain-windows-20261217). Excess is over the full graph with the same
+directions. The uniform results are unchanged.
+
+| Window | Reduction | Before | After |
+|---|---|---:|---:|
+| Slocan 200-200 | Tree 16 | 17.3% | 1.6% |
+| Slocan 450-300 | Tree 16 | 17.8% | 1.2% |
+| Slocan 540-120 | Tree 16 | 18.0% | 2.1% |
+| Synthetic valley, 2.5 m | Tree 20 | 9.4% | 0.5% |
+| Synthetic valley, 2.5 m | Summary 8 | 11.5% | 0.0% |
+| Synthetic valley, 2.5 m | Summary 16 | 9.3% | 1.1% |
+
+Every summary and tree result in the sections below predates these fixes:
+effort, times, replay failures and the Slocan Park refusals. Zero failures on
+the common replay did not rule out parts that its grid does not cover, on any
+graph.
 
 ## Reproduction
 
@@ -33,7 +66,7 @@ The terrain benchmark writes a summary, per-variant strategy records with growth
 ## Evidence from 2026-12-16
 
 - Nine flat bearings at 10 m gave worst distance excess of 8.18% for eight directions and 2.74% for sixteen. The synthetic gully, blocked gully with valley alternative, disconnected ridge and switchbacks produced no false crossings or missed connections in the tested variants.
-- In three 100 x 100 Slocan LiDAR windows at 2 m, the quadtree increased effort by 17-18% over full eight-direction search. All 12 GRASS paths from both methods and travel directions replayed feasibly. The slope fixture gave r.walk costs 232 uphill and 152.002 downhill, while r.cost gave 10 both ways.
+- In three 100 x 100 Slocan LiDAR windows at 2 m, the quadtree increased effort by 17-18% over full eight-direction search (1.2-2.1% once corrected). All 12 GRASS paths from both methods and travel directions replayed feasibly. The slope fixture gave r.walk costs 232 uphill and 152.002 downhill, while r.cost gave 10 both ways.
 - Slocan drive had equal primary effort of 5.191659 minutes across all six variants. The five warm median journey times in command order were 0.036, 0.049, 0.113, 0.215, 0.123 and 0.160 seconds. These runs overlapped other tests. Use the timings as exploratory data.
 - The 5 km case used one warm repeat per variant. Primary effort in the same order was 74.999, 74.583, 74.994, 74.929, 74.986 and 74.970 minutes. Journey times were 0.352, 0.772, 5.983, 14.464, 6.728 and 12.184 seconds. No primary terrain leg failed the common 2 m line check.
 - On the 15 km case, uniform8 and uniform16 returned 334.457 and 324.980 minutes. The 10 m line replay with half-cell sampling found 14.14 m and 9.43 m of infeasible pieces respectively. Maximum descent grades of 48.69% and 51.42% exceeded the configured 45%. The graph paths replayed exactly. The stricter line checks illustrate how averaging elevation across an edge can hide a steep section. Neither result establishes a feasible continuous route.
@@ -142,6 +175,6 @@ Pass the printed directory to the terrain benchmark with `--vegetation`. The fet
 
 Run `benchmark --engine calibration --offline --references MANIFEST.json` through the least-effort CLI. Use small reference windows. The local JSON list has one record per track with `group` (geographic overlap group), `source`, `attribution`, `licence`, `reuse_verified` set to true after review, and relative paths `grid`, `layers`, `gpx`. A nested `sha256` object maps these three file keys to their SHA-256 hex digests. Keep identifying tracks outside Git.
 
-The grid uses TerrainGrid.save at eight directions. The aligned NPZ layers are surface (integer classes in calibration.FACTORS order, 0-9), roughness (nonnegative), streams and bridges (binary). Supply a single continuous outbound GPX segment with private endpoints removed. Match by rasterization, inspect alignment manually and group overlapping journeys together before fitting. The calibration graph is a small explicit terrain graph. It charges one surface class per sample, roughness off mapped surfaces, and a penalty when entering a stream run without a bridge. This experiment does not fit native network or vehicle costs. Holdout groups never enter training. Agreement with a reference optimum is separate from preference ranking against distinct alternatives. The ranking gives half credit to ties, averages within geographic groups and uses a deterministic group bootstrap when at least two groups have alternatives.
+The grid uses TerrainGrid.save at eight directions. The aligned NPZ layers are surface (integer classes in calibration.FACTORS order, 0-9), roughness (nonnegative), streams and bridges (binary). Supply a single continuous outbound GPX segment with private endpoints removed. Match by rasterization, inspect alignment manually and group overlapping journeys together before fitting. The calibration graph is a small explicit terrain graph. It charges one surface class per sample, roughness off mapped surfaces, and a penalty when entering a stream run without a bridge. This experiment does not fit native network or vehicle costs. Holdout groups never enter training. Agreement with a reference optimum is separate from preference ranking against distinct alternatives. The ranking gives half credit to ties, averages within geographic groups and uses a deterministic group bootstrap when at least two groups have alternatives. The solver can stop early where the best route changes. Its weights are kept when they lower the training loss (`fitted`, `loss`, `prior_loss`), and `converged` and `solver` report how it ended. The command fails only without a fit. Malformed records are listed under `rejected`.
 
 No licensed set of independent local recorded journeys was established. Mapped trails are unsuitable as observed choices. Treat fitted weights as exploratory until the reference set, matching quality and held-out performance have been reviewed. The current target is at least 30 independent journeys. Dense vegetation and preference validation remain open.

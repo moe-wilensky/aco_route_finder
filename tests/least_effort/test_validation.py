@@ -198,6 +198,17 @@ def test_line_counts_violations_and_goes_on():
     assert line.infeasible_pieces == 2  # the two pieces ending at the missing height
 
 
+def test_line_outside_the_grid_is_counted_not_scored():
+    g = grid(np.zeros((3, 12)))
+    line = validation.replay_line(g, [g.centre(1, 9), g.centre(1, 14)], params())
+    assert not line.feasible and line.pieces == 5 and line.infeasible_pieces == 0
+    assert line.outside_pieces == 3 and line.outside_m == pytest.approx(3 * CELL)
+    assert line.horizontal_m == pytest.approx(2 * CELL)  # only the covered pieces are scored
+    assert line.effort_min == pytest.approx(2 * CELL / 80 * 1.5, rel=1e-9)
+    edge = validation.replay_line(g, [g.centre(1, 10), (12 * CELL, g.centre(1, 10)[1])], params())
+    assert edge.feasible and edge.outside_pieces == 0  # the boundary itself is covered
+
+
 def test_bilinear_gradient_points_uphill_in_x_and_y():
     rows, cols = np.indices((6, 6))
     x, y = cols * CELL, -rows * CELL  # rows run south

@@ -75,7 +75,8 @@ def compare(config, cases, names, seconds, output, isolate, effort_config, basel
 
 
 def replay_routes(directory, grid, params):
-    """Resample terrain legs only. Network bridges and driving keep their own costs."""
+    """Resample terrain legs only. Network bridges and driving keep their own costs. The parts of a leg outside
+    the grid are not scored: outside_pieces and outside_m count them, and the leg is not feasible."""
     from dataclasses import asdict
     from pyproj import Transformer
     from .validation import replay_line
@@ -98,7 +99,7 @@ def assess(root, record, sources, effort):
 
     if not sources:
         return
-    # Cover the most ground among tied resolutions. Report any uncovered legs.
+    # Cover the most ground among tied resolutions. A leg may still leave this grid (outside_pieces).
     key = min(sources, key=lambda k: (sources[k][0], -sources[k][1]))
     resolution, _, path = sources[key]
     grid = TerrainGrid.load(path)

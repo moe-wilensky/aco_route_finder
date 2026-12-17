@@ -1,3 +1,4 @@
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -387,6 +388,23 @@ def test_a_journey_grows_the_grid_and_the_road_area_up_to_their_caps(tmp_path):
     _, capped = geodata.journey(area.settings, effort, 10, fetch=False)
     assert [(r["buffer_m"], r["road_margin_m"]) for r in capped["rounds"]] == [(200., 1000.)]
     assert capped["rounds"][0]["cache_hit"] == {"grid": True, "network": True, "vehicle": True}
+
+
+def test_a_reduced_journey_keeps_its_result_when_the_grown_grid_exceeds_the_budget(tmp_path, monkeypatch):
+    pytest.importorskip("least_effort_native")
+    area = _journey_area(tmp_path)
+    area.settings = replace(area.settings, buffer_m=100.)  # at 2.5 m walk_only might be cheaper outside: it grows
+    _grown_water(area, 100.)
+    _grown_water(area, 200.)
+    monkeypatch.setattr(geodata, "REDUCED_BUDGET_BYTES", 64 * 30_000)  # 81 x 236 cells fit, the grown 161 x 316 not
+    result, context = geodata.journey(area.settings, _growing(), 2.5, fetch=False, terrain="summary8")
+    only, = context["rounds"]
+    assert only["used"] and only["buffer_m"] == 100. and math.isfinite(result.effort_min)
+    assert "planning budget" in only["stopped"] and only["stopped"] == context["stopped"]
+    assert any("stopped early" in w for w in result.warnings)
+    monkeypatch.setattr(geodata, "REDUCED_BUDGET_BYTES", 64 * 10_000)  # nothing to keep on the first round
+    with pytest.raises(ValueError, match="planning budget"):
+        geodata.journey(area.settings, _growing(), 2.5, fetch=False, terrain="summary8")
 
 
 class Recorder:

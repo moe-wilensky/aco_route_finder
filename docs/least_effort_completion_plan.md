@@ -82,7 +82,7 @@ Keep reverse Dijkstra (J1), eight directions and 10 m. One step per session: fai
   - First separate the causes on 15 km (166 m failing), Slocan Park and remote wilderness: diagonal sampling, 1–2 m micro-relief, or real steep ground. Measure grade over a walking-scale window, as `aco_router.validation.fine_check` does.
   - Then test a per-step "passable on LiDAR" flag: is there a fine path between neighbouring cells within the grade limit? Built per LiDAR tile in C++ and cached.
   - Adopt it if failures on LiDAR fall to zero or are explained, narrow-pass fixtures survive, and warm time grows by at most 10%.
-  - Then re-decide 8 or 16 directions with equal sampling. Close the quadtree as not adopted (17–18% more effort, up to 15 GB).
+  - Then re-decide 8 or 16 directions with equal sampling. Close the quadtree as not adopted (up to 40 times slower than uniform8 on 15 km, up to 15 GB; the 17–18% effort penalty was mostly a defect, 1–2% once fixed, see [Phase 5](least_effort_phase5.md)).
 - **D2 Missing cases.** Add flat throughput, mixed LiDAR, dense vegetation and GPX reference, with pinned sources.
 - **D3 Surfaces.** A per-cell surface class from VRI and fire history, a roughness class from LiDAR, and a stream-crossing cost by magnitude. Factors apply at search time, so calibrating does not rebuild caches.
 - **D4 Calibration.**

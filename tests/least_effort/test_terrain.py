@@ -146,6 +146,24 @@ def test_calibration_streams_and_holdout():
     assert result["held_out_optimal_fraction"] == 1
 
 
+def test_calibration_keeps_an_improved_fit_the_solver_gave_up_on():
+    from least_effort.calibration import PRIOR, Window, fit
+
+    stopped = 0
+    for seed in (2, 26, 44):  # the fit sits where two routes tie: L-BFGS-B's line search ends abnormally there
+        samples = []
+        for group in range(4):
+            grid = TerrainGrid(np.zeros((8, 8)), np.zeros((8, 8)), 10, 0, 80, "EPSG:3005")
+            surface = np.random.default_rng([seed, group]).integers(4, 10, grid.shape)
+            zero = np.zeros(grid.shape)
+            samples.append((str(group), Window(grid, surface, zero, zero, zero, [(i, i) for i in range(8)], PARAMS)))
+        result = fit(samples)
+        assert result["fitted"] and result["loss"] < result["prior_loss"]
+        assert not np.allclose(list(result["weights"].values()), PRIOR)
+        stopped += not result["converged"]
+    assert stopped  # else these seeds no longer reproduce the early stop
+
+
 def test_vegetation_licence_budget_and_resume(tmp_path):
     import json
     from least_effort.vegetation import CATALOGUE, LAYER, acquire
@@ -265,6 +283,79 @@ def test_profile_reversed_all_bearings():
             assert result.effort_min == pytest.approx(checked.effort_min, rel=1e-9)
 
 
+def test_balance_holds_after_a_late_split():
+    from least_effort.adaptive import partition
+    grid = TerrainGrid(np.zeros((16, 16)), np.zeros((16, 16)), 2, 0, 32, "EPSG:3005")
+    grid.mask[8, 7] = BARRIER  # its fine cells split a 4-cell leaf beside the top-right 8-cell leaf last
+    sizes = partition(grid, "quadtree16")
+    for m in (sizes, sizes.T):
+        assert np.all(m[1:] <= 2*m[:-1]) and np.all(m[:-1] <= 2*m[1:])
+
+
+def test_leaf_diagonals_can_be_walked():
+    from least_effort.adaptive import reduce_grid
+    grid = TerrainGrid(np.zeros((8, 8)), np.zeros((8, 8)), 2, 0, 16, "EPSG:3005")
+    reduced, stats = reduce_grid(grid, "quadtree16", [])
+    assert stats["leaves"]["16.0"] == 1 and stats["inactive"] > 0
+    for cells in ([(i, i) for i in range(8)], [(i, 7-i) for i in range(8)]):
+        assert validation.replay(reduced, cells, PARAMS).feasible
+        if engine.available():
+            result = engine.walk(reduced, PARAMS, cells[0], cells[-1], fixed_area=True)
+            assert result.stats["cells"] == cells
+            assert result.effort_min == pytest.approx(reference.walk(reduced, PARAMS, cells[0], cells[-1])[0], rel=1e-9)
+    # A cell the reduction leaves out cannot be stood on, and a real barrier still closes its corner.
+    assert not validation.replay(reduced, [(1, 1), (1, 2)], PARAMS).feasible
+    reduced.movement_mask[1, 2] = BARRIER
+    assert not validation.replay(reduced, [(1, 1), (2, 2)], PARAMS).feasible
+    if engine.available():
+        assert engine.walk(reduced, PARAMS, (0, 0), (7, 7), fixed_area=True).stats["cells"] != [(i, i) for i in range(8)]
+
+
+def test_diagnostics_skip_the_parking_point(tmp_path):
+    import json
+    from benchmarks.least_effort.terrain_diagnostics import diagnose
+    from pyproj import Transformer
+
+    grid = TerrainGrid(np.zeros((6, 7)), np.zeros((6, 7)), 10, 1200000, 500000, "EPSG:3005")
+    directory = tmp_path / "least-effort" / "terrain" / "key"
+    directory.mkdir(parents=True)
+    grid.save(directory / "grid.npz")
+    ll = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+    xy = [list(ll.transform(*grid.centre(2, col))) for col in range(1, 5)]
+    tag = {"journey": "primary"}
+    features = [{"properties": tag | {"order": 0, "kind": "drive", "on": "road"},
+                 "geometry": {"type": "LineString", "coordinates": xy[:2]}},
+                {"properties": tag | {"order": 1, "kind": "walk", "on": "terrain"},
+                 "geometry": {"type": "LineString", "coordinates": xy[1:]}},
+                {"properties": tag | {"kind": "parking"}, "geometry": {"type": "Point", "coordinates": xy[1]}}]
+    (tmp_path / "routes.geojson").write_text(json.dumps({"features": features}))
+    first = {"accepted": {"primary": {}}, "rounds": [{"growth": {"used": True, "buffer_m": 1},
+                                                     "fingerprints": {"grid": "key"}}]}
+    path = tmp_path / "case-strategies.json"
+    path.write_text(json.dumps({"runs": {"cold": {"first": first}}, "inputs": {
+        "settings": {"work_dir": str(tmp_path)}, "directions": 8, "least_effort": Settings().to_dict()}}))
+    found = diagnose(path)
+    assert found["revised_terrain_pass"] is True and found["failures"] == []
+    assert found["walk_margin_m"] == pytest.approx(25, abs=1e-3)
+
+
+def test_common_replay_reports_what_its_grid_does_not_cover(tmp_path):
+    import json
+    from least_effort.terrain_benchmark import replay_routes
+    from pyproj import Transformer
+
+    grid = TerrainGrid(np.zeros((6, 7)), np.zeros((6, 7)), 10, 1200000, 500000, "EPSG:3005")
+    ll = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+    def leg(order, *cols):
+        return {"properties": {"journey": "primary", "order": order, "on": "terrain"}, "geometry": {
+            "type": "LineString", "coordinates": [ll.transform(*grid.centre(2, col)) for col in cols]}}
+    (tmp_path / "routes.geojson").write_text(json.dumps({"features": [leg(0, 1, 5), leg(1, 5, 11)]}))
+    inside, leaving = replay_routes(tmp_path, grid, PARAMS)["primary"]
+    assert inside["feasible"] and inside["outside_pieces"] == 0 and inside["outside_m"] == 0
+    assert not leaving["feasible"] and leaving["infeasible_pieces"] == 0
+    assert leaving["outside_pieces"] == 9 and leaving["outside_m"] == pytest.approx(45, abs=1e-3)
+
+
 def test_conservation_of_reduced_topology(tmp_path):
     from least_effort.adaptive import reduce_grid
     grid = grid16()
@@ -308,6 +399,33 @@ def test_calibration_cli_and_provenance(tmp_path):
     result = json.loads((tmp_path / "summary.json").read_text())
     assert result["converged"] and result["training_count"] == result["held_out_count"] == 1
     assert result["held_out_preference"] is None  # identical alternatives provide no evidence
+    assert result["fitted"] and result["rejected"] == []
+    # Malformed records are listed, and the valid ones still fitted.
+    def broken(name, key, data):
+        (tmp_path / name).write_bytes(data)
+        record = meta[0] | {key: name, "group": name}
+        if key != "gpx":  # a track may appear only once
+            record["gpx"] = f"{name}.gpx"
+            (tmp_path / record["gpx"]).write_text((tmp_path / "0.gpx").read_text() + f"<!-- {name} -->")
+        return record | {"sha256": {k: hashlib.sha256((tmp_path / record[k]).read_bytes()).hexdigest()
+                                    for k in ("gpx", "grid", "layers")}}
+    np.savez(tmp_path / "short.npz", surface=zero, roughness=zero, streams=zero)
+    np.save(tmp_path / "plain.npy", zero)
+    TerrainGrid(zero, zero, 10, 1200000, 500000, "EPSG:999999").save(tmp_path / "unknown-crs.npz")
+    whole = (tmp_path / "0-layers.npz").read_bytes()
+    bad = [broken("no-bridges.npz", "layers", (tmp_path / "short.npz").read_bytes()),
+           broken("cut-layers.npz", "layers", whole[:len(whole)//2]),
+           broken("empty-grid.npz", "grid", b""),
+           broken("no-crs.npz", "grid", (tmp_path / "unknown-crs.npz").read_bytes()),
+           broken("array.npz", "layers", (tmp_path / "plain.npy").read_bytes()),
+           broken("no-lat.gpx", "gpx", b'<gpx><trk><trkseg><trkpt lon="1"/></trkseg></trk></gpx>')]
+    path.write_text(json.dumps([*bad, *meta]))
+    assert main(argv) == 0
+    result = json.loads((tmp_path / "summary.json").read_text())
+    assert [r["index"] for r in result["rejected"]] == [0, 1, 2, 3, 4, 5]
+    assert "bridges" in result["rejected"][0]["reason"] and "lat" in result["rejected"][5]["reason"]
+    assert all(r["reason"] for r in result["rejected"])
+    assert result["training_count"] == result["held_out_count"] == 1
     (tmp_path / "1.gpx").write_text("changed")
     with pytest.raises(SystemExit):
         main(argv)

@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass, field
 
 from . import effort
-from .contract import BARRIER, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
+from .contract import BARRIER, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
 
 NEIGHBOURS = {(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)} - {(0, 0)}
 
@@ -103,6 +103,8 @@ def cross_slope(grid, a, b):
 def _blocked(grid, cell):
     if grid.movement[cell] == BARRIER:
         return "barrier"
+    if grid.movement[cell] == INACTIVE:
+        return "left out of the reduced grid"
     if _height(grid, cell) is None:
         return "no elevation"
     return None
@@ -460,7 +462,8 @@ class LineReplay:
     """A polyline re-scored piece by piece (see replay_line). effort_min sums the feasible pieces only;
     pieces whose grade breaks a limit or that lack elevation are counted in infeasible_pieces and
     infeasible_m; the lengths, ascent and descent cover every piece with elevation. Samples (each piece
-    end, and the first point) on BARRIER and UNKNOWN cells are counted."""
+    end, and the first point) on BARRIER and UNKNOWN cells are counted. A piece with an end outside the grid is
+    not scored, only counted in outside_pieces and outside_m, and leaves the line infeasible: it was not checked."""
     feasible: bool
     pieces: int = 0
     effort_min: float = 0.
@@ -475,6 +478,16 @@ class LineReplay:
     infeasible_m: float = 0.
     barrier_samples: int = 0
     unknown_samples: int = 0
+    outside_pieces: int = 0
+    outside_m: float = 0.
+
+
+def _covered(grid, x, y):
+    """Whether a projected point lies on the grid, its boundary included."""
+    rows, cols = grid.shape
+    u, v = x - grid.origin_x, grid.origin_y - y
+    return (-CLOSED_CELL_M <= u <= cols * grid.cell_m + CLOSED_CELL_M
+            and -CLOSED_CELL_M <= v <= rows * grid.cell_m + CLOSED_CELL_M)
 
 
 def _bilinear(grid, x, y):
@@ -527,6 +540,10 @@ def replay_line(grid, points, params, spacing_m=None):
         if _inside(grid, cell):
             out.barrier_samples += int(grid.mask[cell] == BARRIER)
             out.unknown_samples += int(grid.mask[cell] == UNKNOWN)
+        if not (_covered(grid, x0, y0) and _covered(grid, x1, y1)):  # _bilinear would clamp to the edge's heights
+            out.outside_pieces += 1
+            out.outside_m += horizontal
+            continue
         z0, _, _ = _bilinear(grid, x0, y0)
         z1, _, _ = _bilinear(grid, x1, y1)
         _, gx, gy = _bilinear(grid, (x0 + x1) / 2, (y0 + y1) / 2)
@@ -554,7 +571,7 @@ def replay_line(grid, points, params, spacing_m=None):
     if _inside(grid, first):
         out.barrier_samples += int(grid.mask[first] == BARRIER)
         out.unknown_samples += int(grid.mask[first] == UNKNOWN)
-    out.feasible = not (out.infeasible_pieces or out.barrier_samples)
+    out.feasible = not (out.infeasible_pieces or out.barrier_samples or out.outside_pieces)
     return out
 
 

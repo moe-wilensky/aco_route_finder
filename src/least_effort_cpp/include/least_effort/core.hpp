@@ -108,10 +108,10 @@ class SearchCore {
         return true;
     }
 
-    // Connector k is closed only by missing elevation: its cell is no barrier, and it or the node lacks a height.
+    // Connector k is closed only by missing elevation: its cell is not closed, and it or the node lacks a height.
     bool connector_void(std::size_t k) const {
         const auto c = static_cast<std::size_t>(net.conn_cell[k]);
-        return grid.mask[c] != kBarrier &&
+        return !grid.closed(c) &&
                (std::isnan(grid.elevation[c]) || std::isnan(net.z(static_cast<std::size_t>(net.conn_node[k]))));
     }
 

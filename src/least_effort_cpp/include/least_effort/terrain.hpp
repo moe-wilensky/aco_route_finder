@@ -1,6 +1,6 @@
 // Terrain grid view over caller-owned arrays (no copies, no Python).
 // Conventions match least_effort/contract.py: row-major, elevation float32 with NaN for missing
-// data, mask uint8 (0 open, 1 confirmed barrier, 2 unknown), cell size in metres.
+// data, mask uint8 (0 open, 1 confirmed barrier, 2 unknown, 3 inactive), cell size in metres.
 #pragma once
 
 #include <array>
@@ -9,7 +9,8 @@
 
 namespace least_effort {
 
-enum Mask : std::uint8_t { kOpen = 0, kBarrier = 1, kUnknown = 2 };
+// Inactive: left out of a reduced grid. No path stands on it, but it is no obstacle to a diagonal beside it.
+enum Mask : std::uint8_t { kOpen = 0, kBarrier = 1, kUnknown = 2, kInactive = 3 };
 
 // First eight ordinary, then eight extended neighbour directions as (row, col) offsets; a direction is its index.
 inline constexpr int kDirections = 8;
@@ -41,9 +42,11 @@ struct GridView {
     // Cell centre in the grid's CRS, computed as least_effort.contract.TerrainGrid.centre does.
     double centre_x(long col) const { return origin_x + (col + 0.5) * cell_m; }
     double centre_y(long row) const { return origin_y - (row + 0.5) * cell_m; }
-    // A cell a path may stand on: inside, not a confirmed barrier, with elevation. UNKNOWN is passable.
+    // A cell no path may use whatever its elevation: a confirmed barrier or an inactive cell.
+    bool closed(std::size_t i) const { return mask[i] == kBarrier || mask[i] == kInactive; }
+    // A cell a path may stand on: inside, not closed, with elevation. UNKNOWN is passable.
     bool standable(long row, long col) const;
-    // A cell a path could stand on if it had elevation: inside, not a barrier, elevation missing.
+    // A cell a path could stand on if it had elevation: inside, not closed, elevation missing.
     bool lacks_elevation(long row, long col) const;
 };
 
@@ -51,7 +54,7 @@ struct GridView {
 // both cells standable and, on a diagonal, neither orthogonal corner cell a barrier.
 bool step_open(const GridView& grid, long row, long col, int dir);
 
-// Whether that step is closed only by missing elevation: neither end a barrier, no barrier corner on a
+// Whether that step is closed only by missing elevation: neither end closed, no barrier corner on a
 // diagonal, and at least one end inside the grid without elevation. Data that were not loaded, not terrain.
 bool step_needs_elevation(const GridView& grid, long row, long col, int dir);
 

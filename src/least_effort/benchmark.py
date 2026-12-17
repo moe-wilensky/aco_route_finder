@@ -401,7 +401,7 @@ def rescore_journey(grid, params, dparams, baseline):
     feasible = (walk is None or walk["feasible"]) and not drive["unrated_m"]
     return {"drive": drive if drove else None, "parking_min": parking,
             "walk": {k: walk[k] for k in ("feasible", "effort_min", "horizontal_m", "infeasible_pieces",
-                                          "barrier_samples")} if walk else None,
+                                          "outside_pieces", "barrier_samples")} if walk else None,
             "effort_min": drive["effort_min"] + parking + walk_effort, "feasible": feasible}
 
 

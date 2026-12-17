@@ -120,7 +120,11 @@ def fit(samples):
 
     solution = minimize(objective, PRIOR, jac=True, method="L-BFGS-B",
                         bounds=[(1, 1)] + [(1, 6)]*9 + [(0, 5), (0, 30)])
-    weights = solution.x if solution.success else PRIOR
+    # The loss has kinks where the best route changes, and L-BFGS-B can stop at one without converging. Its point
+    # still counts when it lowers the loss; `converged` and `solver` report how the solver ended.
+    prior_loss, loss = float(objective(PRIOR)[0]), float(objective(solution.x)[0])
+    fitted = bool(solution.success) or loss < prior_loss
+    weights = solution.x if fitted else PRIOR
     rows = []
     # The alternatives depend only on frozen prior/training parameters. A
     # reference tied with itself supplies no evidence of a preference.
@@ -164,6 +168,7 @@ def fit(samples):
         interval = np.quantile(resampled, [.025, .975]).tolist()
     return {"held_out_preference": float(np.mean(means)) if means else None,
             "preference_interval_95": interval, "preference_groups": len(means),
+            "fitted": fitted, "loss": loss if fitted else prior_loss, "prior_loss": prior_loss,
             "converged": bool(solution.success), "solver": str(solution.message),
             "weights": dict(zip(FACTORS, weights.tolist())), "journeys": rows,
             "held_out_optimal_fraction": sum(r["agreement"] for r in held)/len(held),
@@ -201,22 +206,22 @@ def benchmark(manifest, output, config):
                     raise ValueError("duplicate reference")
                 seen.add(digest)
             files[key] = file
-        grid = TerrainGrid.load(files["grid"])
         try:
+            grid = TerrainGrid.load(files["grid"])
             cells = track(files["gpx"], grid)
             with np.load(files["layers"], allow_pickle=False) as data:
                 window = Window(grid, data["surface"], data["roughness"], data["streams"], data["bridges"],
                                 cells, params)
             samples.append((item["group"], window))
-        except (ValueError, ElementTree.ParseError) as exc:
-            rejected.append({"index": i, "reason": str(exc)})
+        except Exception as exc:  # malformed data can fail anywhere in numpy, zipfile, pyproj or the parser
+            rejected.append({"index": i, "reason": f"{type(exc).__name__}: {exc}"})
     if len({group for group, _ in samples}) >= 2:
         result = fit(samples)
     else:
-        result = {"converged": False, "reason": "need at least two independent geographic groups"}
+        result = {"fitted": False, "converged": False, "reason": "need at least two independent geographic groups"}
     result.update(rejected=rejected, manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     root = Path(output or Path(OUTPUT_ROOT) / "calibration")
     root.mkdir(parents=True, exist_ok=True)
     _atomic_json(root / "summary.json", result)
     print(root.resolve())
-    return int(not result["converged"])
+    return int(not result["fitted"])

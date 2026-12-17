@@ -36,6 +36,7 @@ import numpy as np
 
 from .contract import BARRIER, OPEN, UNKNOWN, TerrainGrid
 
+REDUCED_BUDGET_BYTES = 16 * 2**30  # planning budget of a reduced journey's fine backing grid, at 64 B a cell
 TERRAIN_VERSION = 1
 # Bump when network.build or the classification changes, so cached networks are rebuilt.
 NETWORK_VERSION = 2
@@ -564,7 +565,8 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     Road Atlas from road_tiles over the grid) and the vehicle network, from their caches when they hold them, and
     runs engine.journey. The rounds share [search] time_limit_s: each searches on the time earlier rounds' searches
     left (data preparation is not counted). Growth stops, keeping the round before, when the grown area's water
-    layers cannot be loaded where that round's were, or when the grown round's primary journey is not proven
+    layers cannot be loaded where that round's were, when a reduced (`terrain`) grown grid would pass
+    REDUCED_BUDGET_BYTES (on the first round: ValueError), or when the grown round's primary journey is not proven
     where that round's was; and it stops when the time is used up. Every journey's coverage["growth"] lists the
     rounds (buffer_m, road_margin_m, shape, road_area, the flags per journey, cache hits, time_s, `used`: the
     round reported; the last round's `stopped`: why growth stopped early, else None); an early stop also adds a
@@ -628,8 +630,13 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         if terrain:
             _, (x0, y0, x1, y1), _ = aco.search_bounds(current)
             count = math.ceil((x1-x0)/resolution_m) * math.ceil((y1-y0)/resolution_m)
-            if count * 64 > 16 * 2**30:
-                raise ValueError(f"fine backing grid of {count} cells exceeds 16 GiB planning budget at 64 B/cell")
+            if count * 64 > REDUCED_BUDGET_BYTES:
+                reason = (f"fine backing grid of {count} cells exceeds {REDUCED_BUDGET_BYTES / 2**30:g} GiB "
+                          "planning budget at 64 B/cell")
+                if not kept:
+                    raise ValueError(reason)
+                stopped = f"{reason}: the round before is kept"
+                break
         # Only the vehicle extent changed. Online fetches can refresh shared road tiles,
         # and adaptive grids depend on the parking connectors added below.
         reuse_walk = not (new_area or fetch or terrain)

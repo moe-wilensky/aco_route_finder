@@ -80,8 +80,19 @@ void test_step_effort() {
     check(std::isinf(step_effort(corner.view(), p, 1, 1, kSouthEast)), "diagonal past a barrier corner");
     corner.mask[corner.at(1, 2)] = kUnknown;
     check(std::isfinite(step_effort(corner.view(), p, 1, 1, kSouthEast)), "unknown corner is passable");
+    corner.mask[corner.at(1, 2)] = kInactive;
+    check(std::isfinite(step_effort(corner.view(), p, 1, 1, kSouthEast)), "inactive corner is no barrier");
+    check(std::isinf(step_effort(corner.view(), p, 1, 1, kEast)), "inactive cell cannot be stood on");
+    corner.z[corner.at(1, 2)] = std::numeric_limits<float>::quiet_NaN();
+    check(!step_needs_elevation(corner.view(), 1, 1, kEast), "an inactive cell is not missing elevation");
+    corner.mask[corner.at(1, 2)] = kUnknown;
     corner.z[corner.at(2, 2)] = std::numeric_limits<float>::quiet_NaN();
     check(std::isinf(step_effort(corner.view(), p, 1, 1, kSouthEast)), "no elevation at the end");
+
+    Grid skip(3, 3);  // a 2:1 step (1,0) -> (2,2) crosses (1,1) and (2,1)
+    check(step_open(skip.view(), 1, 0, 13), "open long step");
+    skip.mask[skip.at(1, 1)] = kInactive;
+    check(!step_open(skip.view(), 1, 0, 13), "a long step does not cross an inactive cell");
 
     Grid tilt(3, 3);  // rises 1 m per row southwards
     for (std::size_t r = 0; r < 3; ++r)

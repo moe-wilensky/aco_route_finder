@@ -460,7 +460,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             // movements can be longer, so include their actual known endpoint.
             for (std::size_t s = 0; s < n; ++s) {
                 if (!(s % 65536) && elapsed() > limits.time_limit_s) return stop("time");
-                if (std::isnan(grid.elevation[s]) && grid.mask[s] != kBarrier) gaps.include(spot(s));
+                if (std::isnan(grid.elevation[s]) && !grid.closed(s)) gaps.include(spot(s));
             }
             for (std::size_t v = 0; v < vertices; ++v)
                 if (core.void_state(n + v))

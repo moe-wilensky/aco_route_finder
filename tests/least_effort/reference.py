@@ -13,7 +13,9 @@ import math
 from collections import defaultdict
 
 from least_effort import effort, validation
-from least_effort.contract import BARRIER
+from least_effort.contract import BARRIER, INACTIVE
+
+CLOSED = (BARRIER, INACTIVE)  # cells no path stands on; only a BARRIER closes a diagonal beside it
 
 
 def _moves(network):
@@ -73,11 +75,11 @@ def walk(grid, params, source, goal, network=None):
 def _needs_elevation(grid, a, b):
     """The step a -> b is closed only by missing elevation: no barrier end or diagonal barrier corner, and
     an end inside the grid without elevation."""
-    if not (validation._inside(grid, a) and validation._inside(grid, b)) or BARRIER in (grid.movement[a], grid.movement[b]):
+    if not (validation._inside(grid, a) and validation._inside(grid, b)) or any(grid.movement[c] in CLOSED for c in (a, b)):
         return False
     if grid.directions == 16 and grid.interior(a, b):
         cells = (a, b, *grid.interior(a, b))
-        return all(grid.movement[c] != BARRIER for c in cells) and any(validation._height(grid, c) is None for c in cells)
+        return all(grid.movement[c] not in CLOSED for c in cells) and any(validation._height(grid, c) is None for c in cells)
     if a[0] != b[0] and a[1] != b[1] and BARRIER in (grid.movement[a[0], b[1]], grid.movement[b[0], a[1]]):
         return False
     return validation._height(grid, a) is None or validation._height(grid, b) is None
@@ -90,7 +92,7 @@ def _void_move(grid, network, a, b):
     cells = [s for s in (a, b) if isinstance(s, tuple)]
     if len(cells) == 2:
         return _needs_elevation(grid, a, b)
-    if any(grid.movement[cell] == BARRIER for cell in cells):
+    if any(grid.movement[cell] in CLOSED for cell in cells):
         return False
     return (any(math.isnan(network.node_z[s]) for s in (a, b) if isinstance(s, int))
             or any(validation._height(grid, cell) is None for cell in cells))
@@ -238,7 +240,7 @@ def _flood(grid, params, source, network, sources=None):
     """The states the source (or each of `sources`) reaches over open movements and those closed only by missing
     elevation."""
     starts = [s if isinstance(s, int) else tuple(s) for s in (sources if sources is not None else [source])]
-    starts = [s for s in starts if isinstance(s, int) or grid.movement[s] != BARRIER]
+    starts = [s for s in starts if isinstance(s, int) or grid.movement[s] not in CLOSED]
     by_node, by_cell = _moves(network)
     seen, todo = set(starts), list(starts)
     while todo:

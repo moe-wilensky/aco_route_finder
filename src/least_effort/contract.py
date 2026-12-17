@@ -4,7 +4,9 @@ Units and conventions:
 - Coordinates are metres in the grid's projected CRS (`crs`, e.g. "EPSG:3005").
 - Cell (0, 0) is the top-left cell; `origin_x`, `origin_y` is its top-left corner; rows run south.
 - `elevation` is float32 metres, NaN where data are missing.
-- `mask` is uint8: OPEN, BARRIER (confirmed obstacle) or UNKNOWN (no data on obstacles).
+- `mask` is uint8: OPEN, BARRIER (confirmed obstacle) or UNKNOWN (no data on obstacles). A `movement_mask` may
+  also hold INACTIVE: a cell a reduced grid leaves out, which no path stands on but which, unlike a BARRIER,
+  does not close a diagonal beside it.
 - Effort is float64 equivalent minutes of level walking at the reference pace.
 - Source IDs stay strings on the Python side; the native side sees int32 indices into `source_ids`.
 """
@@ -15,7 +17,7 @@ import numpy as np
 
 from .settings import MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SURFACE_FACTORS, Effort, Settings
 
-OPEN, BARRIER, UNKNOWN = 0, 1, 2
+OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
 # optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
 # infeasible: every permitted option exhausted with adequate coverage; incomplete_coverage: the answer
 # depends on data not loaded (a walk found is kept; Result.coverage says which gap applies).
@@ -77,7 +79,7 @@ class TerrainGrid:
         self.mask = _array(self.mask, np.uint8, 2, "mask")
         if self.movement_mask is not None:
             movement = np.ascontiguousarray(self.movement_mask, dtype=np.uint8)
-            if movement.shape != self.mask.shape or not np.all((movement == self.mask) | (movement == BARRIER)):
+            if movement.shape != self.mask.shape or not np.all((movement == self.mask) | np.isin(movement, (BARRIER, INACTIVE))):
                 raise ValueError("movement_mask may only exclude additional cells")
             self.movement_mask = movement
         if self.mask.shape != self.elevation.shape:

@@ -80,7 +80,7 @@ def diagnose(path, common=None):
     rows, cols = grid.shape
     for feature in json.loads(path.with_name("routes.geojson").read_text())["features"]:
         props = feature["properties"]
-        if props["journey"] != "primary":
+        if props["journey"] != "primary" or feature["geometry"]["type"] != "LineString":  # parking is a Point
             continue
         points = [project.transform(*xy[:2]) for xy in feature["geometry"]["coordinates"]]
         if props["kind"] == "walk":

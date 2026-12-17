@@ -34,7 +34,7 @@ def rows(roots, cases):
                        peak_rss_mb=max((r["peak_rss_mb"] for r in runs.values()
                                         if r.get("peak_rss_mb") is not None), default=None),
                        common_m=common.get("resolution_m"), terrain_legs=None,
-                       failed_pieces=None, failed_m=None, barrier_samples=None, unknown_samples=None,
+                       failed_pieces=None, failed_m=None, outside_m=None, barrier_samples=None, unknown_samples=None,
                        error=" | ".join(errors), trial=str(path))
             if errors and all("exceeds 16 GiB planning budget" in e for e in errors):
                 row["status"] = "memory_budget"
@@ -51,6 +51,8 @@ def rows(roots, cases):
                            stop=cold["rounds"][-1]["growth"].get("stopped"),
                            terrain_legs=len(legs), failed_pieces=sum(l["infeasible_pieces"] for l in legs),
                            failed_m=sum(l["infeasible_m"] for l in legs),
+                           # None: recorded before uncovered parts were counted.
+                           outside_m=sum(l["outside_m"] for l in legs) if all("outside_m" in l for l in legs) else None,
                            barrier_samples=sum(l["barrier_samples"] for l in legs),
                            unknown_samples=sum(l["unknown_samples"] for l in legs))
             yield row

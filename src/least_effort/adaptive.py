@@ -1,17 +1,18 @@
 """Experimental terrain reduction on a fine backing grid.
 
 Leaves retain fine perimeter cells as portals and a cross and diagonals for
-internal travel. Every movement remains a real fine-grid movement. A leaf
+internal travel. The cells left out are INACTIVE, not barriers: a diagonal between
+kept cells may pass their corners. Every movement remains a real fine-grid movement. A leaf
 which could hide a disconnected component stays at fine resolution.
 """
 from dataclasses import replace
 
 import numpy as np
 
-from .contract import BARRIER
+from .contract import BARRIER, INACTIVE
 
 SPACING = {"quadtree20": 2.5, "quadtree16": 2., "summary8": 2.5, "summary16": 2.5}
-VERSION = 1
+VERSION = 2
 
 
 def blocks(array, n):
@@ -34,8 +35,10 @@ def summaries(z, spacing):
 
 
 def _balance(size):
-    # Split the coarser side of every >2:1 interface as a whole aligned leaf.
-    for n in (4, 8, 4):
+    # Split the coarser side of every >2:1 interface as a whole aligned leaf, until no leaf splits:
+    # a split can leave a new 4:1 interface with a leaf checked before.
+    n, settled = 4, 0
+    while settled < 2:
         smaller = size < n//2
         near = np.zeros_like(smaller)
         near[1:] |= smaller[:-1]
@@ -45,6 +48,8 @@ def _balance(size):
         tiles = blocks(size, n)
         split = (tiles[..., 0, 0] == n) & blocks(near, n).any(axis=(-1, -2))
         tiles[split] = n//2
+        settled = 0 if split.any() else settled + 1
+        n = 12 - n  # alternate 4 and 8
 
 
 def partition(grid, variant, protected=(), vegetation=None):
@@ -89,7 +94,7 @@ def reduce_grid(grid, variant, protected, vegetation=None):
         blocks(inactive, n)[selected] = ~keep
     # A separate movement mask keeps the water and source masks intact.
     movement = grid.mask.copy()
-    movement[inactive] = BARRIER
+    movement[inactive] = INACTIVE
     stats = {"version": VERSION, "variant": variant, "inactive": int(inactive.sum()),
              "leaves": {str(grid.cell_m*n): int((sizes == n).sum())//(n*n) for n in (1, 2, 4, 8)}}
     return replace(grid, movement_mask=movement), stats
