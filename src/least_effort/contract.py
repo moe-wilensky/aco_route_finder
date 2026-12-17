@@ -61,12 +61,25 @@ class TerrainGrid:
     origin_x: float
     origin_y: float
     crs: str
+    directions: int = 8
+    movement_mask: np.ndarray | None = None
+
+    @property
+    def movement(self):
+        return self.mask if self.movement_mask is None else self.movement_mask
 
     def __post_init__(self):
+        if self.directions not in (8, 16):
+            raise ValueError("directions must be 8 or 16")
         self.elevation = _array(self.elevation, np.float32, 2, "elevation")
         if not np.isin(np.asarray(self.mask), (OPEN, BARRIER, UNKNOWN)).all():  # before the uint8 cast wraps
             raise ValueError("mask values must be OPEN, BARRIER or UNKNOWN")
         self.mask = _array(self.mask, np.uint8, 2, "mask")
+        if self.movement_mask is not None:
+            movement = np.ascontiguousarray(self.movement_mask, dtype=np.uint8)
+            if movement.shape != self.mask.shape or not np.all((movement == self.mask) | (movement == BARRIER)):
+                raise ValueError("movement_mask may only exclude additional cells")
+            self.movement_mask = movement
         if self.mask.shape != self.elevation.shape:
             raise ValueError(f"mask shape {self.mask.shape} differs from elevation {self.elevation.shape}")
         if not (np.isfinite(self.cell_m) and self.cell_m > 0):
@@ -83,19 +96,29 @@ class TerrainGrid:
         """Cell (row, col) containing a projected point."""
         return int(np.floor((self.origin_y - y) / self.cell_m)), int(np.floor((x - self.origin_x) / self.cell_m))
 
+    def interior(self, a, b):
+        """Cells crossed between endpoints of a 2:1 move."""
+        dr, dc = b[0] - a[0], b[1] - a[1]
+        if abs(dr) == 2:
+            return ((a[0] + dr//2, a[1]), (a[0] + dr//2, b[1]))
+        if abs(dc) == 2:
+            return ((a[0], a[1] + dc//2), (b[0], a[1] + dc//2))
+        return ()
+
     def centre(self, row, col):
         return self.origin_x + (col + .5) * self.cell_m, self.origin_y - (row + .5) * self.cell_m
 
     def save(self, path):
         """A prepared grid as .npz (the arrays plus cell_m, origin_x, origin_y and crs)."""
         np.savez_compressed(path, elevation=self.elevation, mask=self.mask, cell_m=self.cell_m,
-                            origin_x=self.origin_x, origin_y=self.origin_y, crs=self.crs)
+                            **({"movement_mask": self.movement_mask} if self.movement_mask is not None else {}),
+                            origin_x=self.origin_x, origin_y=self.origin_y, crs=self.crs, directions=self.directions)
 
     @classmethod
     def load(cls, path):
         with np.load(path, allow_pickle=False) as data:
             return cls(data["elevation"], data["mask"], float(data["cell_m"]), float(data["origin_x"]),
-                       float(data["origin_y"]), str(data["crs"]))
+                       float(data["origin_y"]), str(data["crs"]), int(data.get("directions", 8)), data.get("movement_mask"))
 
 
 @dataclass

@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 
 from . import benchmark, engine, geodata, validation
-from .contract import DriveParams, EffortParams
+from .contract import DriveParams, EffortParams, UNKNOWN
 from .settings import Settings
 
 J1 = "reverse_dijkstra"
@@ -48,7 +48,9 @@ def outcomes(result, context, effort):
             r = validation.replay_journey(context["grid"], ped, vehicle, params, drive, engine.POLICY[name],
                                           stats["states"], edges, start if edges is not None else None,
                                           stats.get("stop"), origin=origin, goal=goal)
-            replay = {"feasible": r.feasible, "reason": r.reason, "effort_min": r.effort_min if r.feasible else None,
+            grid = context["grid"]
+            unknown = sum(int(grid.mask[s] == UNKNOWN) for s in engine._crossed(grid, stats["states"]))
+            replay = {"unknown_cells_on_path": unknown, "feasible": r.feasible, "reason": r.reason, "effort_min": r.effort_min if r.feasible else None,
                       "matches": r.feasible and close(r.effort_min, one.effort_min)}
         records[name] = {"status": one.status, "search_status": stats["search_status"], "limit": stats["limit"],
                          "effort_min": one.effort_min if proven else None, "replay": replay,
@@ -59,11 +61,33 @@ def outcomes(result, context, effort):
 
 
 def matches(actual, reference):
+    if actual.keys() != reference.keys():
+        return False
     for name, one in actual.items():
         other = reference[name]
-        if (one["search_status"] == "limit" or (one["replay"] and not one["replay"]["matches"])
-                or not close(one["effort_min"], other["effort_min"])
-                or any(one[k] != other[k] for k in ("status", "search_status", "coverage"))):
+        if one["search_status"] == "limit" or one["search_status"] != other["search_status"]:
+            return False
+        if not close(one["effort_min"], other["effort_min"]):
+            return False
+        a, b = dict(one["coverage"]), dict(other["coverage"])
+        if one["search_status"] == "optimal":
+            # Tied winners may traverse different UNKNOWN cells. Check each against its own replay.
+            for result, coverage in ((one, a), (other, b)):
+                unknown = coverage.pop("unknown_cells_on_path")
+                replay = result["replay"]
+                if not replay or not replay["matches"] or replay["unknown_cells_on_path"] != unknown:
+                    return False
+                if unknown and result["status"] != "incomplete_coverage":
+                    return False
+            if one["status"] != other["status"]:
+                clear = one if one["status"] == "optimal" else other
+                flagged = other if clear is one else one
+                if (clear["status"] != "optimal" or not flagged["coverage"]["unknown_cells_on_path"]
+                        or any(a.get(k) for k in ("grid_edge", "road_edge", "elevation_gap"))):
+                    return False
+        elif one["status"] != other["status"]:
+            return False
+        if a != b:
             return False
     return True
 
@@ -78,11 +102,12 @@ def metrics(result, duration, prepare, rss):
     comparisons = [stats] + [j.stats for j in result.comparisons.values()]
     # J1 does some coverage work during search. Lookup time is sampled in the native core.
     split = {"prepare_s": prepare, "drive_s": py["drive_s"], "seeds_s": py["seeds_s"] + native["seeds_s"],
-             "index_s": native["index_s"], "heuristic_s": native["heuristic_s"],
+             "index_s": native["index_s"], "heuristic_estimate_s": native["heuristic_s"],
              "coverage_s": py["python_coverage_s"] + native["coverage_s"],
              "reconstruction_s": py["reconstruction_s"] + native["reconstruction_s"]}
-    split["search_s"] = max(0., native["total_s"] - sum(native[k] for k in (
-        "seeds_s", "index_s", "heuristic_s", "coverage_s", "reconstruction_s")))
+    # Search is a measured interval including lookups and interleaved work. Components overlap.
+    split["search_s"] = native["search_s"]
+    split["heuristic_estimate_exceeds_search"] = native["heuristic_s"] > native["search_s"]
     split["journey_s"] = duration
     split["time_s"] = prepare + duration
     counts = {k: native[k] for k in ("cells_expanded", "vertices_expanded", "cells_reopened", "vertices_reopened")}
@@ -90,16 +115,19 @@ def metrics(result, duration, prepare, rss):
     peak = max([stats["peak_bytes"]] + [c["drive"]["peak_bytes"] for c in comparisons if c["drive"]])
     offset = prepare + py["walk_start_s"]
     trace = [(offset + at, cost) for at, cost in stats["trace"]]
-    proof = native["proof_s"] if stats["search_status"] == "optimal" else None
+    proof = native["proof_s"] if stats["limit_phase"] != "drive" else None
+    assessed = stats["search_status"] != "limit"
     return split | counts | {"peak_bytes": peak, "peak_rss_mb": rss, "walk_start_s": offset,
                              "first_s": trace[0][0] if trace else None, "trace": trace,
                              "primary_proof_s": offset + proof if proof is not None else None,
+                             "primary_coverage_s": prepare + py["primary_coverage_s"] if assessed else None,
+                             "comparisons_done_s": prepare + duration,
                              "best_effort_min": checkpoints(trace)}
 
 
 def totals(rounds, elapsed_s):
     """Report elapsed time through acceptance. A new grid resets the provisional incumbent."""
-    keys = ("prepare_s", "drive_s", "seeds_s", "index_s", "heuristic_s", "search_s", "coverage_s",
+    keys = ("prepare_s", "drive_s", "seeds_s", "index_s", "heuristic_estimate_s", "search_s", "coverage_s",
             "reconstruction_s", "journey_s", "time_s", "cells_expanded", "vertices_expanded",
             "cells_reopened", "vertices_reopened", "stops_seeded", "stops_expanded")
     total = {key: sum(r["metrics"][key] for r in rounds) for key in keys}
@@ -115,12 +143,15 @@ def totals(rounds, elapsed_s):
         if total["first_s"] is None and m["first_s"] is not None:
             total["first_s"] = elapsed + m["first_s"]
         if row["growth"]["used"]:
-            proof = m["primary_proof_s"]
-            total["primary_proof_s"] = None if proof is None else elapsed + proof
+            for key in ("primary_proof_s", "primary_coverage_s", "comparisons_done_s"):
+                total[key] = None if m[key] is None else elapsed + m[key]
         trace.append((elapsed, None))
         trace.extend((elapsed + at, cost) for at, cost in m["trace"])
     # The accepted round can precede a failed growth attempt.
     accepted = next(r for r in rounds if r["growth"]["used"])
+    total["primary_accepted_s"] = elapsed_s if total["primary_coverage_s"] is not None else None
+    total["heuristic_estimate_exceeds_search"] = any(
+        row["metrics"]["heuristic_estimate_exceeds_search"] for row in rounds)
     trace.append((elapsed_s, accepted["journeys"]["primary"]["effort_min"]))
     total["best_effort_min"] = checkpoints(trace)
     return total
@@ -135,6 +166,8 @@ def trial(settings, effort, layers, payload, rebuild):
         before = time.monotonic()
         peak = rss.peak()
         fingerprints = {k: context[k + "_info"]["cache_key"] for k in ("grid", "network", "vehicle")}
+        if growth.get("terrain"):
+            fingerprints["vegetation"] = growth["terrain"].get("vegetation", {}).get("sha256")
         rounds.append({"growth": growth, "start_s": began - started - excluded,
                        "fingerprints": fingerprints, "tiles": context["tiles"],
                        "metrics": metrics(result, growth["journey_s"], growth["prepare_s"], peak),
@@ -145,10 +178,16 @@ def trial(settings, effort, layers, payload, rebuild):
     road = f"dra:{settings.road_origin_id}" if settings.road_origin_id else None
     with benchmark.PeakRSS() as rss:
         started = time.monotonic()
-        _, context = geodata.journey(settings, effort, payload["resolution_m"], payload["no_lidar_resolution_m"],
+        result, context = geodata.journey(settings, effort, payload["resolution_m"], payload["no_lidar_resolution_m"],
                                      layers, fetch=payload["fetch"] and rebuild, origin_road_id=road,
-                                     rebuild=rebuild, _guidance=payload["guidance"], observe=observe)
+                                     rebuild=rebuild, _guidance=payload["guidance"], observe=observe,
+                                     directions=payload.get("directions", 8), terrain=payload.get("reduction"),
+                                     repeat_origins=payload.get("origins", ()), vegetation=payload.get("vegetation"))
         elapsed = time.monotonic() - started - excluded
+    if rebuild and payload.get("route_output"):
+        from .results import to_geojson
+        from pathlib import Path
+        benchmark._atomic_json(Path(payload["route_output"]), to_geojson(result))
     total = totals(rounds, elapsed)
     used = next(r for r in rounds if r["growth"]["used"])
     return {"rounds": rounds, "total": total, "accepted_round": used["growth"]["round"],

@@ -55,15 +55,28 @@ def _layer_key(layer):
     return key + [layer["tiles_key"]] if "tiles_key" in layer else key  # road_tiles: every tile's key
 
 
+def _region(rings):
+    """Use the same even-odd rule as _inside, including holes and islands."""
+    import shapely
+    region = shapely.Polygon()
+    for ring, _ in rings:
+        region = region.symmetric_difference(shapely.make_valid(shapely.Polygon(ring)))
+    shapely.prepare(region)
+    return region
+
+
 def _beyond(settings, crs, box):
     """The BC boundary (osm_vehicle.boundary) when `box` (in crs) reaches beyond it, else None (also when no
     index gives a boundary yet)."""
-    from aco_router import osm
+    from shapely import box as rectangle
     from rasterio.warp import transform_bounds
 
     from . import osm_vehicle
     rings = osm_vehicle.boundary(settings)
-    return None if not rings or osm.covers(rings, *transform_bounds(crs, 4326, *box, densify_pts=21)) else rings
+    if not rings:
+        return None
+    bounds = rectangle(*transform_bounds(crs, 4326, *box, densify_pts=21))
+    return None if _region(rings).covers(bounds) else rings
 
 
 def _inside(rings, lon, lat):
@@ -144,6 +157,8 @@ def prepare_grid(settings, resolution_m, layer_settings=None, *, rebuild=False, 
     dem, metadata, endpoints, source = geodata.prepare_dem(settings)
     if tiles is not None:
         tiles["dem"] = [Path(s["path"]).name for s in metadata["sources"]]
+        tiles["dem_tiers"] = [{key: tier[key] for key in ("index", "native_m", "lidar")}
+                              for tier in metadata["tiers"]]
     layers = geodata.load_layers(layer_settings or settings, fetch=False)
     water, known = _water(layers)
     transform, shape = Affine(*metadata["transform"]), np.shape(dem)
@@ -264,7 +279,7 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
 # --- Journeys (3c): roads by tile, the vehicle network, area growth ---
 
 # Bump when vehicle.build or the vehicle classification changes, so cached vehicle networks are rebuilt.
-VEHICLE_VERSION = 1
+VEHICLE_VERSION = 2
 ROAD_TILE_M = 10_000.  # aco_router.geodata.road_tiles' tiles in the search CRS (the same cached layers)
 ROAD_SPLIT_DEPTH = 4  # a tile past the WFS feature limit is split in four, this many times at most
 
@@ -366,12 +381,37 @@ def road_tiles(settings, crs, box, fetch=True, session=None, cancelled=lambda: F
 
 
 def _clip_lines(found, rings):
-    """(id, lon/lat coordinates, kind) lines cut to their runs of vertices inside the boundary."""
+    """Clip in source order, preserving one-way orientation even on a road that doubles back."""
+    from shapely import LineString, get_parts
+
+    region = _region(rings)
     out = []
     for source_id, coords, kind in found:
-        inside = np.flatnonzero(_inside(rings, coords[:, 0], coords[:, 1]))
-        out += [(source_id, coords[run], kind) for run in np.split(inside, np.flatnonzero(np.diff(inside) > 1) + 1)
-                if len(run) >= 2]
+        line = LineString(coords)
+        if region.covers(line):
+            out.append((source_id, coords, kind))
+            continue
+        if region.disjoint(line):
+            continue
+        runs = []
+        for a, b in zip(coords, coords[1:]):
+            if np.array_equal(a, b):
+                continue
+            segment = LineString([a, b])
+            pieces = []
+            for part in get_parts(segment.intersection(region)):
+                if part.geom_type != "LineString" or part.is_empty:
+                    continue
+                points = list(part.coords)
+                if np.dot(np.subtract(points[-1], points[0]), b - a) < 0:
+                    points.reverse()
+                pieces.append(points)
+            for points in sorted(pieces, key=lambda p: np.dot(p[0] - a, b - a)):
+                if runs and runs[-1][-1] == points[0]:
+                    runs[-1].extend(points[1:])
+                else:
+                    runs.append(points)
+        out.extend((source_id, np.asarray(run), kind) for run in runs)
     return out
 
 
@@ -504,7 +544,7 @@ def _indexed_tiles(root, keys):
 
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
             session=None, origin_road_id=None, progress=lambda text: None, *, rebuild=False,
-            _guidance="elevation", observe=None):
+            _guidance="elevation", observe=None, directions=8, terrain=None, repeat_origins=(), vegetation=None):
     """The least-effort journey from settings' start to its end (aco_router Settings: the endpoints, the area
     (buffer, bounds or search_polygon), work_dir) with least-effort `effort` Settings, on a grid at resolution_m
     (no_lidar_resolution_m when the first grid holds no LiDAR; every round keeps the first round's spacing),
@@ -585,22 +625,58 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                 break
         progress(f"preparing the grid (buffer {buffer or 0:g} m)")
         tiles = {} if observe is not None else None
-        grid, info = prepare_grid(current, spacing or resolution_m, water, rebuild=rebuild, tiles=tiles)
-        if spacing is None and info["lidar_share"] == 0 and no_lidar_resolution_m not in (None, resolution_m):
-            grid, info = prepare_grid(current, no_lidar_resolution_m, water, rebuild=rebuild, tiles=tiles)
-        spacing = grid.cell_m
-        origin, destination = to_grid_xy(grid, lonlat)
-        progress("preparing the pedestrian network")
-        roads = road_tiles(current, grid.crs, grid_box(grid), fetch, session)
-        if tiles is not None:
-            from aco_router import osm
-            tiles["dra_walk"] = {k: roads[k] for k in ("tiles", "tiles_missing", "tiles_key")}
-            tiles["osm_walk"] = _indexed_tiles(osm.index_dir(water), osm._tiles(*aco.search_bounds(water)[2]))
-        ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads, rebuild=rebuild)
+        if terrain:
+            _, (x0, y0, x1, y1), _ = aco.search_bounds(current)
+            count = math.ceil((x1-x0)/resolution_m) * math.ceil((y1-y0)/resolution_m)
+            if count * 64 > 16 * 2**30:
+                raise ValueError(f"fine backing grid of {count} cells exceeds 16 GiB planning budget at 64 B/cell")
+        # Only the vehicle extent changed. Online fetches can refresh shared road tiles,
+        # and adaptive grids depend on the parking connectors added below.
+        reuse_walk = not (new_area or fetch or terrain)
+        if reuse_walk:
+            grid, ped = kept["grid"], base_ped
+            info = kept["info"] | {"cache_hit": True}
+            ped_info = kept["ped_info"] | {"cache_hit": True}
+            if tiles is not None:
+                tiles.update(walk_tiles)
+        else:
+            grid, info = prepare_grid(current, spacing or resolution_m, water, rebuild=rebuild, tiles=tiles)
+            if spacing is None and info["lidar_share"] == 0 and no_lidar_resolution_m not in (None, resolution_m):
+                grid, info = prepare_grid(current, no_lidar_resolution_m, water, rebuild=rebuild, tiles=tiles)
+            if directions != 8:
+                grid = replace(grid, directions=directions)
+            spacing = grid.cell_m
+            origin, destination = to_grid_xy(grid, lonlat)
+            progress("preparing the pedestrian network")
+            roads = road_tiles(current, grid.crs, grid_box(grid), fetch, session)
+            if tiles is not None:
+                from aco_router import osm
+                tiles["dra_walk"] = {k: roads[k] for k in ("tiles", "tiles_missing", "tiles_key")}
+                tiles["osm_walk"] = _indexed_tiles(osm.index_dir(water), osm._tiles(*aco.search_bounds(water)[2]))
+                walk_tiles = tiles.copy()
+            ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads, rebuild=rebuild)
+            # Always attach the new area's parking to the original, unsplit graph.
+            base_ped = ped if not (fetch or terrain) else None
         area = road_area(grid, margin, origin, reach)
         progress(f"preparing the vehicle network (road margin {margin:g} m)")
         vehicle, ped, vehicle_info = prepare_vehicle_network(current, grid, info, ped, ped_info, effort.drive, area,
                                                              fetch, session, rebuild=rebuild, tiles=tiles)
+        reduction = None
+        if terrain:
+            from .adaptive import reduce_grid
+            extra = to_grid_xy(grid, [[lon, lat] for lat, lon in repeat_origins]) if repeat_origins else []
+            protected = [grid.cell(*pt) for pt in (origin, destination, *extra)]
+            protected.extend(map(tuple, ped.connectors[:, 1:]))
+            classes = None
+            if vegetation:
+                from .vegetation import classes as cover_classes
+                classes, cover = cover_classes(vegetation, grid)
+            grid, reduction = reduce_grid(grid, terrain, protected, classes)
+            reduction["lidar_share"] = info["lidar_share"]
+            reduction["interpolated_without_lidar"] = info["lidar_share"] < 1.
+            if vegetation:
+                reduction["vegetation"] = cover
+                del classes
         progress(f"searching {grid.shape[0]} x {grid.shape[1]} cells")
         searched = time.monotonic()
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
@@ -618,6 +694,8 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                                      "vehicle": vehicle_info["cache_hit"]},
                        "prepare_s": searched - began, "journey_s": time.monotonic() - searched,
                        "time_s": time.monotonic() - began, "used": False})
+        if reduction:
+            rounds[-1]["terrain"] = reduction
         if observe is not None:
             observe(rounds[-1], result, {"tiles": tiles, "grid": grid, "grid_info": info, "network": ped,
                     "network_info": ped_info, "vehicle": vehicle, "vehicle_info": vehicle_info,

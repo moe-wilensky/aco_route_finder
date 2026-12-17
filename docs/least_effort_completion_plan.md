@@ -1,0 +1,146 @@
+# Complete the least-effort routing plan (v2)
+
+## Context
+
+`docs/bc_least_effort_routing_plan_v2.md` is built through Phase 4 (last commit 8751eb9). Phases 5 and 6 are partly done and **uncommitted**. Phase 7 (the map UI) has not started. `docs/least_effort_gap_analysis.md` lists what is left; I checked its main findings against the code and the cached data.
+
+What still stops v2 from being complete:
+- **The graph allows things it should not.** Walks ford large rivers without a warning, and endpoints are moved for free, even across a barrier.
+- **A caller never receives a route before proof.** A time limit returns no geometry (`search.cpp:136`, `engine.py:518`).
+- **There is no UI.** Several promised results are also missing: ascent, walking time, ranked parking, accessibility shading, shorter drive, exclusions and profiles.
+- **Effort factors are uncalibrated**, and some "optimal" walks fail a fine terrain check.
+
+Outcome: an opt-in "least effort" mode in the existing app whose routes are feasible on the represented data, arrive live, and use factors tested on held-out GPX tracks.
+
+### Your decisions (2026-12-17)
+1. **Water.** Assume drivable roads have a bridge, and flag crossings without clear evidence. On foot, streams of magnitude under 100 may be crossed without a documented bridge. The threshold is a setting, to be refined later.
+2. **Parking.** Unchanged: a roadside stop on a confirmed road counts as confirmed. The result will say what that rests on.
+3. **GPX.** Use `sample_routes/` for calibration, local only.
+4. **Order.** Correctness → live delivery → UI → terrain accuracy and calibration.
+
+### Please check when approving
+- **Your GPX note was cut off** at "assume any segments with speeds above,". I assume you meant above **12 km/h is not on foot**, the value `trip_modes.py` already uses. Correct me if not.
+- **Lakes stay blocked on foot.** A river polygon is judged by the largest stream magnitude inside it, and stays blocked if no magnitude is known.
+- **Someone walking along a drivable road** also gets the assumed bridge, with the flag. "Drivable" includes the uncertain roads (overgrown, unknown).
+- **Commits:** approving this plan approves one local commit per step on `least-effort`. No pushes.
+
+### What I measured for this plan
+| Check | Result |
+|---|---|
+| Stream magnitude | Present on all 13,833 cached streams; 1,168 are ≥ 100 |
+| River polygons | 71 of 104 have a largest magnitude < 100, so they open on foot |
+| Saved walks that break the new rule | 30 km (Woden 191, Koch 300, Burton 499), remote wilderness (Slocan River 4361), remote drive-walk's walk-only comparison (4401) |
+| Road and trail water crossings, 15 km grid | 100 raster hits are only 33 real intersections; an OSM bridge is nearby for 12 of 17 road crossings |
+| GPX pool | 55 unique foot tracks: 33 loops or returns, 22 one-way |
+
+## Approach
+
+Keep reverse Dijkstra (J1), eight directions and 10 m. One step per session: failing fixture first → builder, native core, J0 reference and Python replay changed together → checks → `reviewer` → commit. `/code-review high` after each part.
+
+### Part 0 — Preserve the current work
+- **0.** Run the full suite with and without the native module, then commit the Phase 5–6 working tree as it is. Everything later is compared with this revision.
+
+### Part A — Correct the graph
+- **A1 Water.**
+  - New `[water] max_foot_magnitude = 100`. In `geodata.prepare_grid`, load `streams` too and block lakes, streams ≥ the threshold and river polygons whose largest magnitude is ≥ it. A missing stream layer makes cells UNKNOWN, as lakes and rivers do now.
+  - Judge network lines by exact geometry (shapely) instead of the midpoint cell. Classes: raster contact only, documented bridge, assumed bridge (drivable road), small stream, blocked. `network.build` drops blocked edges and lists them in its info.
+  - Rebuild the OSM vehicle index once (`osm_vehicle.INDEX_VERSION` 2) with `bridge`, `tunnel`, `ford` and `natural=cliff`. An OSM bridge within 20 m documents a DRA crossing. Mapped cliffs become barriers off-trail.
+  - Drives and network legs report `assumed_bridges` (points), with a warning.
+  - Replay checks the final route line against the raw water layers, so it shares no logic with the builder.
+  - Fixtures: the gap analysis example, documented bridge, shoreline road, magnitude 99 and 100, river polygon of each kind, missing layer.
+- **A2 Exact endpoints.**
+  - The requested points become nodes joined to their cell or a nearby line by a checked, costed movement: no barrier on the way, grade within limits, no joining bridges or tunnels.
+  - The car start needs such a walk from the origin. It is charged and exported as the first leg. If it is blocked, try the next road within `origin_snap_m`. Zero remaining walk only when the destination is on an eligible stop.
+  - Fixtures: opposite riverbanks, elevated road, parallel roads, two points in one cell, legal drive-only finish.
+  - Guard: endpoints already on cell centres must still match `j1_pins.json` exactly. Review every other changed pin individually.
+- **A3 Evidence and exclusions.**
+  - `parking.evidence`: `documented`, `roadside_confirmed_road` or `roadside_uncertain_road`. Policy unchanged.
+  - User exclusion polygons block cells, paths and roads alike.
+  - Measure how many km of OSM roads have no DRA match. You chose DRA geometry only in Phase 3, so I will bring you the figure rather than add them.
+- **A4 Gate.** Fetch the missing stream layers, run J0 parity for J1–J3, then the ten-case journey gate. Explain every changed route; the three walks above must change.
+
+### Part B — Deliver routes and full results
+- **B1 Live routes.** The native search reports each improvement through a throttled callback that also checks for cancel. On a limit it keeps the best feasible path with its lower bound and status `limit`, never `optimal`. `geodata.journey` passes these on with the round and grid they belong to. Test a limit before and just after the first candidate, during driving and during growth.
+- **B2 Result fields.** Per leg: ascent, descent, elevation and effort profile, effort components, distance by surface. Walking time from a separate `[time]` speed model, or "unavailable". Named hiking and vehicle profiles. Exports are parsed back and checked for leg order, parking and endpoints.
+- **B3 Extra answers from the same search.**
+  - Ranked parking, using the existing `probe_states`, marked partial when some stops are unsettled.
+  - A shorter-drive alternative: a second drive with a higher time weight on the same `KeptSearch`, reporting shared route and minutes actually saved.
+  - An accessibility field that separates unsettled from unreachable.
+
+### Part C — Map UI (Phase 7)
+- **C1 Backend.** New job kind `least_effort` in `aco_router/web.py`, reusing `run_job`, status, cancel and export routes. Lazy import: without the native module the option is hidden and everything else works. Keep the last search in a persistent worker so changing only the origin is fast.
+- **C2 Frontend.** A mode switch beside trail alignment (default unchanged), in a new `static/least_effort.js`. Shows:
+  - live route, journey and comparisons, each with its own status;
+  - warnings for assumed bridges, access and parking;
+  - ranked parking, shading, profiles, exclusions and limits;
+  - an "uncalibrated" label until D4.
+- **C3 Compare.** Overlay both engines and an uploaded GPX, scored by one evaluator (`validation.replay_line`, `benchmark.rescore_journey`). Minutes and metres are never mixed.
+- **C4 Gate.** Playwright tests for both modes, with and without the native module; cancel, limits and export replay; existing app tests unchanged.
+
+### Part D — Terrain accuracy and calibration (rest of Phase 5)
+- **D1 Fine terrain.**
+  - First separate the causes on 15 km (166 m failing), Slocan Park and remote wilderness: diagonal sampling, 1–2 m micro-relief, or real steep ground. Measure grade over a walking-scale window, as `aco_router.validation.fine_check` does.
+  - Then test a per-step "passable on LiDAR" flag: is there a fine path between neighbouring cells within the grade limit? Built per LiDAR tile in C++ and cached.
+  - Adopt it if failures on LiDAR fall to zero or are explained, narrow-pass fixtures survive, and warm time grows by at most 10%.
+  - Then re-decide 8 or 16 directions with equal sampling. Close the quadtree as not adopted (17–18% more effort, up to 15 GB).
+- **D2 Missing cases.** Add flat throughput, mixed LiDAR, dense vegetation and GPX reference, with pinned sources.
+- **D3 Surfaces.** A per-cell surface class from VRI and fire history, a roughness class from LiDAR, and a stream-crossing cost by magnitude. Factors apply at search time, so calibrating does not rebuild caches.
+- **D4 Calibration.**
+  - Cut tracks at speeds above the limit, split returns at the far point, and group by area before splitting off a held-out set.
+  - Fit the time model from speeds and the effort factors from route choices.
+  - On the same graph, no feasible reference may cost less than the optimum. Report held-out agreement separately.
+  - Change defaults only if held-out agreement improves; otherwise they stay labelled as hypotheses. I will bring you any change to the magnitude threshold.
+
+### Part E — Performance and closing (rest of Phase 6)
+- **E1 Preparation.** Profile first. Warm 15 km spends 7.6 of 14.5 s preparing; repeated DEM discovery and input loading are the known suspects. No GPU, RoutingKit or overlays unless profiling points to them.
+- **E2 Final acceptance.** All cases, cold and warm, plus J1 against J2 once on the final graph. Targets from v2: delivered first route under 2 / 5 / 10 s, proof under 30 s, cached driving under 1 s, repeated destination under 2 s, memory under 16 GB. Report misses as misses. Update `AGENTS.md` and mark each v2 item done, rejected with evidence, or open.
+
+## Main files
+- `src/least_effort/`: `geodata.py`, `network.py`, `vehicle.py`, `osm_vehicle.py`, `engine.py`, `validation.py`, `results.py`, `settings.py`, `contract.py`, `calibration.py`
+- `src/least_effort_cpp/`: `search.cpp`, `core.hpp`, `network.cpp`, `effort.cpp`, `bindings.cpp`
+- `src/aco_router/`: `web.py`, `static/index.html`, new `static/least_effort.js`
+- `tests/least_effort/` (`reference.py`, `fixtures.py`, `j1_pins.json`), `tests/test_browser.py`, `least_effort.ini` and its template
+- Bump `TERRAIN_VERSION`, `NETWORK_VERSION` and `VEHICLE_VERSION` whenever what they cache changes
+
+## Verification
+Every step:
+- `.venv/bin/pip install ./src/least_effort_cpp`, the CMake build and `ctest`
+- `.venv/bin/python -m pytest tests/least_effort`, then the full suite with Chromium, and again without the native module
+- Native equals J0 to 1e-9, and every proven journey replays to its own cost
+
+End of each part:
+- `python -m least_effort benchmark --engine journey` on the ten cases: replays feasible, walk-only and conservative cost no less than primary, warm equals first run
+
+End to end after Part C:
+- `trail-planner serve`: run Slocan Park drive-walk in the new mode, watch the live route, cancel one run, export GPX and check its legs and parking point. Then switch back and confirm trail alignment behaves as before.
+
+## Risks
+- **Blocking big streams may leave some walks with no route** where a real bridge is unmapped. Results will name the blocked crossings nearby so you can judge them.
+- **BC OpenMaps failed intermittently on 13 December.** A1 and A4 need new stream downloads; missing layers are reported, never treated as dry ground.
+- **55 tracks, 24 of them in one area, may be too few** for a firm held-out result. D4 may end with the defaults unchanged.
+- **BC recreation trails stay out** as a source: their licence is "Access Only" (`benchmarks/least_effort/sources.json`). OSM trails cover walking.
+
+## Status and handoff
+
+Approved 2026-12-17. Update this list in the same commit as each step.
+
+- [x] **0** Preserve Phase 5–6 work. Done 2026-12-17, committed as it was: fresh native build, `ctest` 1/1, full suite with Chromium 1186 passed, without the native module 579 passed and 607 skipped. The commit that ticks this line is the revision later steps compare with.
+- [ ] **A1** Water · [ ] **A2** Exact endpoints · [ ] **A3** Evidence and exclusions · [ ] **A4** Gate
+- [ ] **B1** Live routes · [ ] **B2** Result fields · [ ] **B3** Extra answers
+- [ ] **C1** Backend · [ ] **C2** Frontend · [ ] **C3** Compare · [ ] **C4** Gate
+- [ ] **D1** Fine terrain · [ ] **D2** Missing cases · [ ] **D3** Surfaces · [ ] **D4** Calibration
+- [ ] **E1** Preparation · [ ] **E2** Final acceptance
+
+Open question, needed before D4: the GPX speed above which a segment is not on foot. The user's note was cut off; 12 km/h is an assumption.
+
+Facts a new session needs:
+
+- Rebuild the native module after every C++ change and before testing (`.venv/bin/pip install ./src/least_effort_cpp`). The installed build matches step 0's sources.
+- The full suite takes about 14 min with the native module and 6 min without it. The test count in `AGENTS.md` (1140) is from before step 0.
+- Full suite with Chromium: `PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-1208/*/chrome-headless-shell) .venv/bin/python -m pytest`
+- Without the native module, leaving it installed: `.venv/bin/python -c "import sys, pytest; sys.modules['least_effort_native'] = None; sys.exit(pytest.main(sys.argv[1:]))" tests`
+- Water data: streams carry `STREAM_MAGNITUDE`; river polygons do not, so take the largest magnitude of the streams that run inside them. `aco_router.geodata.LAYERS` already defines the `streams` layer.
+- OSM bridges: a pass over `.trail-planner/osm/extract.osm.pbf` for `bridge`/`ford` ways took 23 s.
+- The native module rejects edge flags above 3 (`src/least_effort_cpp/src/network.cpp`), so a new flag needs a C++ change too.
+- The December decisions on water crossings (unflagged edges stay walkable) are superseded by decision 1 above. The parking decision stands.
+- Saved J1 routes to compare with: `.trail-planner/least-effort/benchmarks/strategies-20261215/4g/gate/` and `gate-dense/`.

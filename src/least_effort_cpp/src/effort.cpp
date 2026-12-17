@@ -82,7 +82,36 @@ double cross_slope(const GridView& grid, long row, long col, int dir) {
     return 0.0;
 }
 
+// Bilinear profile in two squares, sampled at quarter steps.
+static double long_step(const GridView& grid, const EffortParams* p, long row, long col, int dir) {
+    const int dr = kDr[dir], dc = kDc[dir];
+    const double a = height(grid, row, col), d = height(grid, row + dr, col + dc);
+    const double b = grid.elevation[grid.interior(row, col, dir, 0)];
+    const double c = grid.elevation[grid.interior(row, col, dir, 1)];
+    double s = height(grid, row + dr % 2, col + dc % 2);
+    double t = height(grid, row + 2 * (dr / 2), col + 2 * (dc / 2));
+    if (!std::isfinite(s)) s = a + c - b;
+    if (!std::isfinite(t)) t = d + b - c;
+    const double z[] = {a, (3*a + 3*b + s + c)/8, (b+c)/2, (b + t + 3*c + 3*d)/8, d};
+    const double run = grid.cell_m * std::sqrt(5.) / 4;
+    double total = 0;
+    for (int i = 0; i < 4; ++i) {
+        const double rise = z[i+1] - z[i], length = std::hypot(run, rise);
+        if (!p) { total += length; continue; }
+        const double grade = rise / run;
+        if (!(grade >= -p->max_downhill_grade && grade <= p->max_uphill_grade)) return kInf;
+        const double x = (i % 2 + .5) / 2, y = (i + .5) / 4;
+        const double u = i < 2 ? b-a : t-b, v = i < 2 ? c-s : d-c;
+        const double w = i < 2 ? s-a : c-b, q = i < 2 ? c-b : d-t;
+        const double cross = (2*((1-x)*w+x*q) - ((1-y)*u+y*v)) / (4*run);
+        total += length / p->pace_m_per_min * (minetti(grade) / kMinetti[5]) * p->surface *
+                 cross_slope_factor(cross, *p);
+    }
+    return total;
+}
+
 double step_length(const GridView& grid, long row, long col, int dir) {
+    if (dir >= 8) return long_step(grid, nullptr, row, col, dir);
     const bool diagonal = kDr[dir] != 0 && kDc[dir] != 0;
     const double horizontal = grid.cell_m * (diagonal ? std::sqrt(2.0) : 1.0);
     return std::hypot(horizontal, height(grid, row + kDr[dir], col + kDc[dir]) - height(grid, row, col));
@@ -90,6 +119,7 @@ double step_length(const GridView& grid, long row, long col, int dir) {
 
 double step_effort(const GridView& grid, const EffortParams& params, long row, long col, int dir) {
     if (!step_open(grid, row, col, dir)) return kInf;
+    if (dir >= 8) return long_step(grid, &params, row, col, dir);
     const bool diagonal = kDr[dir] != 0 && kDc[dir] != 0;
     const double horizontal = grid.cell_m * (diagonal ? std::sqrt(2.0) : 1.0);
     const double rise = height(grid, row + kDr[dir], col + kDc[dir]) - height(grid, row, col);

@@ -116,6 +116,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     const char* phase = "search";
     auto& gap_records = core.gap_records;
     auto& edge_records = core.edge_records;
+    const double search_start = elapsed();
     double coverage_start = -1;
     const auto expanded = [&](std::size_t state) {
         ++out.expanded;
@@ -124,7 +125,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     const auto finish = [&] {
         out.runtime_s = elapsed();
         out.heuristic_s = core.lookup_seconds();
-        out.coverage_s = coverage_start < 0 ? out.records_s : out.runtime_s - coverage_start;
+        // Inclusive of heuristic lookups and interleaved J1 coverage.
+        out.search_s = (coverage_start < 0 ? out.runtime_s : coverage_start) - search_start;
+        out.coverage_s = coverage_start < 0 ? out.records_s : out.runtime_s - coverage_start +
+                         (limits.guidance == Guidance::reverse ? out.records_s : 0.);
         out.gap_records = gap_records.size();
         out.edge_records = edge_records.size();
         return std::move(out);
@@ -187,7 +191,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                net.y(v) <= south + kBoundaryM;
     };
     const auto edge_cell = [&](long r, long c) {
-        return r == 0 || c == 0 || r + 1 == static_cast<long>(grid.rows) || c + 1 == static_cast<long>(grid.cols);
+        // A two-cell move can enter the second ring directly from outside.
+        const long width = grid.directions == 16 ? 2 : 1;
+        return r < width || c < width || r + width >= static_cast<long>(grid.rows) ||
+               c + width >= static_cast<long>(grid.cols);
     };
     const auto edge_state = [&](std::size_t s) {
         return s < n ? edge_cell(static_cast<long>(s / grid.cols), static_cast<long>(s % grid.cols)) : on_boundary(s - n);
@@ -236,7 +243,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     // cost and coverage flags (none for a cost of 0, which nothing beats). Records count up to now, those of
     // states at most its cost away.
     const auto decide = [&](std::size_t k) {
-        if (!astar && !k) out.proof_s = elapsed();
+        if (!astar && !k && out.proof_s < 0) out.proof_s = elapsed();
         done[k] = 1;
         auto& result = out.comparisons[k];
         result.status = Status::kOptimal;
@@ -282,7 +289,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     };
     std::vector<Box> origins;
     bool bounded = false;
-    if (astar) {
+    if (astar) try {
         const Spot target = spot(goal);
         const auto guidance = [&](std::size_t s) {
             if (limits.guidance == Guidance::none) return 0.0;
@@ -342,7 +349,9 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                     Spot at = spot(state);
                     if (limits.guidance == Guidance::flat) at.z = std::numeric_limits<double>::quiet_NaN();
                     double h = kInf;
+                    std::size_t scanned = 0;
                     for (const auto j : order[k]) {
+                        core.check_seed_deadline(++scanned);
                         if (seeds[j].access >= h) break;
                         h = std::min(h, seeds[j].access + reach(seed_spots[k][j], at));
                     }
@@ -391,8 +400,8 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
                 const double proved = elapsed();
                 if (!k && result.seed >= 0) out.proof_s = proved;
                 if (result.seed >= 0)
-                    result.path = reconstruct(grid, net, out.dist, out.next_dir, out.next_state,
-                                              seeds[result.seed].state, goal);
+                    result.path = std::make_shared<Path>(reconstruct(
+                        grid, net, out.dist, out.next_dir, out.next_state, seeds[result.seed].state, goal, false, &core));
                 out.reconstruction_s += elapsed() - proved;
                 continue;
             }
@@ -422,9 +431,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             if (std::isfinite(best[k])) {
                 const double proved = elapsed();
                 if (!k) out.proof_s = proved;
-                result.path = reconstruct(grid, net, out.dist, out.next_dir, out.next_state, goal, kNoCell, true);
+                result.path = std::make_shared<Path>(reconstruct(
+                    grid, net, out.dist, out.next_dir, out.next_state, goal, kNoCell, true, &core));
                 out.reconstruction_s += elapsed() - proved;
-                const auto winner = lookup(k, result.path.states.front());
+                const auto winner = lookup(k, result.path->states.front());
                 if (winner == seeds.size()) throw std::logic_error("forward path has no seed");
                 result.seed = static_cast<std::int64_t>(winner);
             }
@@ -464,6 +474,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
             for (std::size_t i = 0; i < limits.probe_count; ++i)
                 if (!edge_state(limits.probes[i])) extra_probes.include(spot(limits.probes[i]));
         }
+    } catch (const PathLimit&) {
+        return stop("memory");
+    } catch (const Deadline&) {
+        return stop("time");
     }
     // Fuse the virtual-start queries into one bounded reverse Dijkstra. On
     // popping x, every continuation through x costs at least d plus the flat
@@ -523,7 +537,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     const auto ready = [&](double d) {
         bool all_done = count > 0;
         for (std::size_t k = 0; k < count; ++k) {
-            now[k] = !done[k] && best[k] < d + least_unsettled(k) && best[k] <= d;
+            const double lower = d + least_unsettled(k);
+            if (!astar && !k && out.proof_s < 0 && std::isfinite(best[k]) && best[k] <= lower)
+                out.proof_s = elapsed();
+            now[k] = !done[k] && best[k] < lower && best[k] <= d;
             all_done = all_done && (done[k] || now[k]);
         }
         return all_done;
@@ -596,7 +613,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     if (count == 0) return finish();
 
     phase = "coverage";
-    if (!astar) coverage_start = elapsed() - out.records_s;
+    if (!astar) coverage_start = elapsed();
     if (const char* why = core.exhausted(comparisons, done, goal, goal_gap, goal_edge, edge_state))
         return stop(why);
     if (dijkstra) core.swap_frontier(*dijkstra);
@@ -654,7 +671,7 @@ SearchResult as_walk(JourneyResult&& journey) {
         out.limit_phase = journey.limit_phase;
     } else {
         auto& walk = journey.comparisons.front();
-        out.path = std::move(walk.path);
+        if (walk.path) out.path = std::move(*walk.path);
         out.search = walk.search;
         out.reopened = walk.reopened;
         out.trace = std::move(walk.trace);

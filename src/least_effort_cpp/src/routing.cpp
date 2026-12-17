@@ -4,18 +4,27 @@
 #include <stdexcept>
 
 #include "least_effort/effort.hpp"
+#include "least_effort/core.hpp"
 
 namespace least_effort {
 
 Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<double>& dist,
                  const std::vector<std::int8_t>& next_dir, const std::vector<std::int64_t>& next_state,
-                 std::size_t source, std::size_t goal, bool forward) {
+                 std::size_t source, std::size_t goal, bool forward, SearchCore* budget) {
     const std::size_t n = grid.size(), states = n + graph.vertices();
     if (next_dir.size() != n || next_state.size() != graph.vertices() || dist.size() != states || source >= states ||
         (!forward && goal >= states))
         throw std::logic_error("reconstruct: arrays or states do not match the grid and graph");
     Path path;
+    const auto reserve_state = [&] {
+        if (!budget) return;
+        budget->path_room(path.states);
+        budget->path_room(path.dist);
+        budget->path_room(path.cumulative_m);
+        if (!path.states.empty()) budget->path_room(path.edges);
+    };
     std::size_t state = source;
+    reserve_state();
     path.states.push_back(state);
     path.dist.push_back(dist[state]);
     path.cumulative_m.push_back(0.0);
@@ -30,15 +39,15 @@ Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<dou
         if (state < n) {
             const int dir = next_dir[state];
             const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
-            if (dir >= 0 && dir < kDirections) {
+            if (dir >= 0 && dir < grid.directions) {
                 if (!grid.inside(row + kDr[dir], col + kDc[dir]))
                     throw std::logic_error("reconstruct: next_dir leaves the grid");
                 length = step_length(grid, row, col, dir);
                 next = grid.index(row + kDr[dir], col + kDc[dir]);
             } else {
                 const auto [first, last] = graph.cell_connectors(state);
-                const std::size_t k = first + static_cast<std::size_t>(dir - kDirections);
-                if (dir < kDirections || k >= last) throw std::logic_error("reconstruct: next_dir does not lead to the goal");
+                const std::size_t k = first + static_cast<std::size_t>(dir - grid.directions);
+                if (dir < grid.directions || k >= last) throw std::logic_error("reconstruct: next_dir does not lead to the goal");
                 length = graph.conn_length_m[k];
                 next = n + static_cast<std::size_t>(graph.conn_node[k]);
             }
@@ -66,6 +75,7 @@ Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<dou
         }
         path.length_m += length;
         state = next;
+        reserve_state();
         path.states.push_back(state);
         path.dist.push_back(dist[state]);
         path.cumulative_m.push_back(path.length_m);

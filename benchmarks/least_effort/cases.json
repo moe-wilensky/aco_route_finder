@@ -1,5 +1,9 @@
 {
  "note": "Permanent least-effort benchmark journeys (docs/bc_least_effort_routing_plan_v2.md, 'Permanent benchmarks'). Keep inputs fixed across revisions. 'journey' fixes the road and trail switches (least_effort.benchmark.JOURNEYS); 'settings' are aco_router overrides applied on top of the run's config (profile defaults replace its [constraints]); status 'todo' marks a category without a case yet.",
+ "terrain_checks": {
+  "flat-throughput": {"runner": "benchmarks/least_effort/terrain_windows.py", "shape": [513, 513], "spacing_m": 10},
+  "mixed-lidar-coverage": {"case": "15km-slocan-valley", "required": "Primary route vertices on both LiDAR and non-LiDAR tiers"}
+ },
  "cases": [
   {
    "name": "5km-slocan-valley",
@@ -187,7 +191,7 @@
    "name": "flat-throughput",
    "status": "todo",
    "category": "flat_throughput",
-   "notes": "Large flat area for raw search throughput (cells/s); no case chosen yet."
+   "notes": "Synthetic throughput is measured by terrain_windows.py. No separate geographic case yet."
   },
   {
    "name": "dense-logging-roads",
@@ -262,7 +266,7 @@
    "name": "mixed-lidar-coverage",
    "status": "todo",
    "category": "mixed_lidar_coverage",
-   "notes": "Journey crossing LiDAR and non-LiDAR data; candidate: 7km-lidar-edge in benchmarks/cases.json."
+   "notes": "Phase 5 uses 15km-slocan-valley for mixed source coverage. No separate edge case yet. The 7km-lidar-edge window had no cached LiDAR."
   },
   {
    "name": "dense-vegetation",

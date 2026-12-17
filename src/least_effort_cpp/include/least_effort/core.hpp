@@ -57,6 +57,9 @@ struct ReverseField {
 
 // The result owns distances and links so reconstruction needs no copy. Heap entries
 // retain J1's cost/state ordering. The exhaustion flood reuses the same storage.
+struct PathLimit {};
+struct Deadline {};
+
 class SearchCore {
     const GridView& grid;
     const Graph& net;
@@ -65,7 +68,7 @@ class SearchCore {
     JourneyResult& out;
     std::chrono::steady_clock::time_point start;
     const std::size_t n, vertices;
-    std::size_t base = 0;
+    std::size_t base = 0, path_bytes = 0;
     std::vector<Entry> heap;
     std::function<double(std::size_t)> heuristic;
     std::vector<bool> closed;
@@ -80,7 +83,7 @@ class SearchCore {
     }
 
     std::size_t held() const {
-        return base + heap.capacity() * sizeof(Entry) +
+        return base + path_bytes + heap.capacity() * sizeof(Entry) +
                (gap_records.capacity() + edge_records.capacity()) * sizeof(Record);
     }
 
@@ -147,7 +150,7 @@ public:
     bool initialize(std::size_t extra_bytes, ReverseField* field = nullptr) {
         base = net.bytes() + (n + vertices) * sizeof(double) + n * sizeof(std::int8_t) +
                vertices * sizeof(std::int64_t) + extra_bytes;
-        if (!fits(base + kMinHeap * sizeof(Entry))) return false;
+        if (!fits(base + path_bytes + kMinHeap * sizeof(Entry))) return false;
         if (field && !field->dist.empty()) {
             field->swap_labels(out);
             swap_frontier(*field);
@@ -175,9 +178,21 @@ public:
         return true;
     }
 
+    // grow() checks the temporary peak while both allocations are live.
+    template<class T>
+    void path_room(std::vector<T>& buffer) {
+        const auto old = buffer.capacity();
+        if (!grow(buffer, 1)) throw PathLimit{};
+        path_bytes += (buffer.capacity() - old) * sizeof(T);
+    }
+
+    void check_seed_deadline(std::size_t scanned) const {
+        if (scanned % 256 == 0 && elapsed() > limits.time_limit_s) throw Deadline{};
+    }
+
     const char* limit() const {
         if (limits.max_expansions && out.expanded >= limits.max_expansions) return "expansions";
-        if (out.expanded % kTimeCheckEvery == 0 && elapsed() > limits.time_limit_s) return "time";
+        if (out.expanded % (limits.reverse_astar ? 16 : kTimeCheckEvery) == 0 && elapsed() > limits.time_limit_s) return "time";
         return nullptr;
     }
 
@@ -258,17 +273,17 @@ public:
                 const auto k = static_cast<std::size_t>(net.conn_of[i]);
                 const auto c = static_cast<std::size_t>(net.conn_cell[k]);
                 if (connector_void(k)) border(c, d);
-                if (!relax(c, d + (reverse ? net.to_node[k] : net.to_cell[k]), [&] { out.next_dir[c] = static_cast<std::int8_t>(kDirections + net.conn_rank[k]); }))
+                if (!relax(c, d + (reverse ? net.to_node[k] : net.to_cell[k]), [&] { out.next_dir[c] = static_cast<std::int8_t>(grid.directions + net.conn_rank[k]); }))
                     return false;
             }
         } else {
             const long row = static_cast<long>(top.cell / grid.cols), col = static_cast<long>(top.cell % grid.cols);
-            for (int dir = 0; dir < kDirections; ++dir) {
+            for (int dir = 0; dir < grid.directions; ++dir) {
                 // dir always points from the neighbour back to top, including forward predecessor links.
                 const long ur = row - kDr[dir], uc = col - kDc[dir];
                 if (!grid.inside(ur, uc)) continue;
                 const long r = reverse ? ur : row, c = reverse ? uc : col;
-                const int move = reverse ? dir : kDirections - 1 - dir;
+                const int move = reverse ? dir : (dir ^ 7);
                 const double step = step_effort(grid, params, r, c, move);
                 if (!std::isfinite(step)) {
                     if (step_needs_elevation(grid, r, c, move)) border(grid.index(ur, uc), d);
@@ -369,7 +384,7 @@ public:
                     continue;
                 }
                 const long row = static_cast<long>(state / grid.cols), col = static_cast<long>(state % grid.cols);
-                for (int dir = 0; dir < kDirections && !settled_flood(); ++dir) {
+                for (int dir = 0; dir < grid.directions && !settled_flood(); ++dir) {
                     const long wr = row + kDr[dir], wc = col + kDc[dir];
                     if (!grid.inside(wr, wc)) continue;
                     if (!std::isfinite(step_effort(grid, params, row, col, dir)) && !step_needs_elevation(grid, row, col, dir))

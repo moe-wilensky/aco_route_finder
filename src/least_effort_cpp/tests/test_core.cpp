@@ -129,6 +129,18 @@ void test_search() {
         check(core.seed(source, 3.) && core.pop_astar(entry, kInf) && core.seed(source, 1.) &&
               core.pop_astar(entry, kInf) && entry.cost == 1. && run.reopened == 1,
               "an improved closed label reopens");
+
+        // Simulate expiration during dense J3 work without a wall-clock tolerance.
+        limits.time_limit_s = -1;
+        result.expanded = 16;
+        check(core.limit() && std::strcmp(core.limit(), "time") == 0, "J3 checks before 1024 expansions");
+        bool interrupted = false;
+        try {
+            for (std::size_t i = 1; i <= 256; ++i) core.check_seed_deadline(i);
+        } catch (const Deadline&) {
+            interrupted = true;
+        }
+        check(interrupted, "dense J3 seed scans check the deadline inside an expansion");
     }
     auto r = reverse_dijkstra(flat.view(), p, flat.at(2, 0), flat.at(2, 4), {});
     check(r.status == Status::kOptimal, "flat search is optimal");
@@ -586,8 +598,8 @@ void test_journey() {
             const auto& x = f.comparisons[k];
             check(x.status == Status::kOptimal && near(x.cost, c[k].cost) && x.seed == c[k].seed,
                   "forward winner and cost");
-            check(x.path.states.front() == comparisons[k].seeds[x.seed].state &&
-                  x.path.states.back() == field.at(2, 19) && x.path.dist.back() == 0,
+            check(x.path->states.front() == comparisons[k].seeds[x.seed].state &&
+                  x.path->states.back() == field.at(2, 19) && x.path->dist.back() == 0,
                   "forward reconstruction ends");
         }
     }

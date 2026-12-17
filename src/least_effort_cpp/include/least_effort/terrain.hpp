@@ -11,10 +11,10 @@ namespace least_effort {
 
 enum Mask : std::uint8_t { kOpen = 0, kBarrier = 1, kUnknown = 2 };
 
-// The 8 neighbour directions as (row, col) offsets; a direction is its index.
+// First eight ordinary, then eight extended neighbour directions as (row, col) offsets; a direction is its index.
 inline constexpr int kDirections = 8;
-inline constexpr std::array<int, kDirections> kDr{-1, -1, -1, 0, 0, 1, 1, 1};
-inline constexpr std::array<int, kDirections> kDc{-1, 0, 1, -1, 1, -1, 0, 1};
+inline constexpr std::array<int, 16> kDr{-1, -1, -1, 0, 0, 1, 1, 1, -2,-2,-1,-1,1,1,2,2};
+inline constexpr std::array<int, 16> kDc{-1, 0, 1, -1, 1, -1, 0, 1, -1,1,-2,2,-2,2,-1,1};
 
 struct GridView {
     const float* elevation;
@@ -25,6 +25,13 @@ struct GridView {
     // Top-left corner of cell (0, 0) in the grid's CRS (metres); used only to place network connectors.
     double origin_x = 0.0;
     double origin_y = 0.0;
+    int directions = kDirections;
+
+    // A knight move crosses two intermediate cells in this order.
+    std::size_t interior(long r, long c, int dir, int i) const {
+        const int dr = kDr[dir], dc = kDc[dir];
+        return index(r + (dr / 2 ? dr / 2 : i * dr), c + (dc / 2 ? dc / 2 : i * dc));
+    }
 
     std::size_t size() const { return rows * cols; }
     bool inside(long row, long col) const {

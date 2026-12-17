@@ -121,7 +121,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("info", help="settings and native engine status")
     bench = commands.add_parser("benchmark", help="run the permanent benchmark journeys through an engine")
-    bench.add_argument("--engine", choices=benchmark.ENGINES, required=True)
+    bench.add_argument("--engine", choices=(*benchmark.ENGINES, "grass", "calibration"), required=True)
+    bench.add_argument("--vegetation", help="cached VRI directory for terrain subdivision")
+    bench.add_argument("--references", help="licensed reference window manifest for calibration")
+    bench.add_argument("--terrain", help="comma-separated terrain variants: uniform8,uniform16,summary8,summary16,quadtree20,quadtree16")
     bench.add_argument("--strategy", help="journey comparison: comma-separated search strategies")
     bench.add_argument("--guidance", help="comma-separated A* guidance modes (default elevation)")
     bench.add_argument("--repeat", type=int, help="warm trials per strategy (default 5)")
@@ -170,6 +173,18 @@ def main(argv=None):
     if args.command == "benchmark":
         names = [name.strip() for name in args.cases.split(",")] if args.cases else None
         try:
+            if args.vegetation and args.engine != "terrain":
+                raise ValueError("--vegetation requires --engine terrain")
+            if args.engine == "calibration":
+                from .calibration import benchmark as calibration_benchmark
+                return calibration_benchmark(args.references, args.output, args.config)
+            if args.references:
+                raise ValueError("--references requires --engine calibration")
+            if args.engine == "grass":
+                from .grass_check import benchmark as grass_benchmark
+                if names or args.terrain or args.strategy or args.repeat:
+                    raise ValueError("GRASS runs the fixed directional fixture")
+                return grass_benchmark(args.output, args.config)
             baselines = [d.strip() for d in args.baseline.split(",")] if args.baseline else []
             root, records = benchmark.benchmark(args.engine, args.existing_config, args.cases_file, names,
                                                 args.seconds, args.output, effort_config=args.config,
@@ -177,11 +192,11 @@ def main(argv=None):
                                                 no_lidar_resolution_m=args.no_lidar_resolution,
                                                 networks=[m.strip() for m in args.network.split(",")],
                                                 fetch=not args.offline, strategies=args.strategy,
-                                                guidance=args.guidance, repeat=args.repeat)
+                                                guidance=args.guidance, repeat=args.repeat, terrain=args.terrain, vegetation=args.vegetation)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         for record in records:
-            if args.strategy:
+            if args.strategy or args.engine == "terrain":
                 print(json.dumps({"case": record["case"]["name"], "status": record["status"],
                                   "warm_median_s": record["warm_median_s"], "errors": record["errors"]}))
                 continue
@@ -198,7 +213,7 @@ def main(argv=None):
                                  "checks": record["checks"], "rounds": len(record["growth"])}
                                 if args.engine == "journey" else {})))
         print(root.resolve())
-        return int(bool(args.strategy) and any(r["status"] != "done" for r in records))
+        return int((bool(args.strategy) or args.engine == "terrain") and any(r["status"] != "done" for r in records))
     if args.command == "info":
         settings = Settings.from_ini(args.config)
         info = {"settings": settings.to_dict(), "native": engine.available()}

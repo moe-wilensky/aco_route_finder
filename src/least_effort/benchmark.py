@@ -32,7 +32,7 @@ import psutil
 
 CASES = "benchmarks/least_effort/cases.json"
 OUTPUT_ROOT = ".trail-planner/least-effort/benchmarks"
-ENGINES = ("existing", "walk", "journey")
+ENGINES = ("existing", "walk", "journey", "terrain")
 NETWORK_MODES = ("off", "on")  # walk: terrain only, or with the pedestrian network
 RSS_INTERVAL_S = 0.1
 MB = 1024 ** 2
@@ -710,12 +710,20 @@ def _walk_record(case, payload, outcome, root):
 
 def benchmark(engine="existing", config="config.ini", cases=CASES, names=None, seconds=None, output=None,
               isolate=True, *, effort_config=None, baselines=(), resolution_m=10., no_lidar_resolution_m=25.,
-              networks=("off",), fetch=True, strategies=None, guidance=None, repeat=None):
+              networks=("off",), fetch=True, strategies=None, guidance=None, repeat=None, terrain=None, vegetation=None):
     """Run the cases and write <output>/run.json, summary.json and per case: `existing`: <name>-result.json
     (and <name>-routes.geojson when a route validated); `walk`: <name>-walk.json and <name>-walk.geojson
     (a walk per network mode in `networks` and the baseline route). isolate=False (tests) runs in-process."""
     if engine not in ENGINES:
         raise ValueError(f"Unknown engine {engine!r}; choose from {', '.join(ENGINES)}")
+    if engine == "terrain":
+        from .terrain_benchmark import compare
+        if strategies or guidance:
+            raise ValueError("terrain comparisons use reverse_dijkstra")
+        return compare(config, cases, names, seconds, output, isolate, effort_config, baselines,
+                       resolution_m, no_lidar_resolution_m, repeat, terrain, vegetation)
+    if terrain is not None:
+        raise ValueError("--terrain requires --engine terrain")
     comparison = {}
     if strategies is not None or guidance is not None or repeat is not None:
         from .strategies import options

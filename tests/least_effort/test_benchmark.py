@@ -510,6 +510,37 @@ def test_strategy_options_and_limits():
     assert strategies.checkpoints([(1., 4.), (5.01, 3.)]) == {"1": 4., "5": 4., "10": 3., "30": 3.}
 
 
+def test_tied_unknown_paths_and_sampled_timing():
+    pytest.importorskip("least_effort_native")
+    import fixtures as f
+    from least_effort import engine, settings, strategies
+    from least_effort.contract import Network, EffortParams
+
+    mask = np.zeros((10, 10), np.uint8)
+    mask[2, 2] = f.UNKNOWN
+    grid = f.grid(np.zeros_like(mask), mask)
+    context = dict(grid=grid, network=Network.empty(), vehicle=None, origin=(15., -15.), destination=(35., -25.))
+    effort = settings.Settings()
+    records = []
+    for strategy in ("reverse_dijkstra", "forward_astar"):
+        result = engine.journey(grid, EffortParams.from_settings(effort), context["network"], None,
+                                context["origin"], context["destination"], settings.Search(strategy=strategy),
+                                effort.drive, fixed_area=True)
+        records.append(strategies.outcomes(result, context, effort))
+        native = result.stats["native"]
+        native["heuristic_s"] = native["total_s"] + 1
+        metrics = strategies.metrics(result, 2., 1., 1.)
+        assert metrics["search_s"] == native["search_s"] > 0
+        assert metrics["heuristic_estimate_exceeds_search"]
+    a, b = records
+    assert a["primary"]["status"] == "incomplete_coverage" and b["primary"]["status"] == "optimal"
+    assert strategies.matches(a, b) and strategies.matches(b, a)
+    a["primary"]["coverage"]["elevation_gap"] = True
+    assert not strategies.matches(a, b)
+    a["primary"]["coverage"].update(elevation_gap=False, unknown_cells_on_path=2)
+    assert not strategies.matches(a, b)
+
+
 def test_strategy_trials_and_repeated_queries(tmp_path):
     pytest.importorskip("least_effort_native")
     area, config, cases, saved, ini = journey_setup(tmp_path)
@@ -532,12 +563,17 @@ def test_strategy_trials_and_repeated_queries(tmp_path):
                 assert run["repeated"]["changed_preference"]["fresh_equal"]
             warm, = run["warm"]
             assert warm["accepted_round"] == 1
+            total = warm["total"]
+            assert (total["first_s"] <= total["primary_proof_s"] <= total["primary_coverage_s"]
+                    <= total["comparisons_done_s"] <= total["primary_accepted_s"] == total["time_s"])
             assert record["warm_median_s"][key] == sum(r["growth"]["journey_s"] for r in warm["rounds"])
             for row in warm["rounds"]:
                 assert all(row["growth"]["cache_hit"].values())
                 assert all(j["replay"]["matches"] for j in row["journeys"].values())
                 m = row["metrics"]
-                assert 0 <= m["first_s"] <= m["primary_proof_s"] <= m["time_s"]
+                assert (0 <= m["first_s"] <= m["primary_proof_s"] <= m["primary_coverage_s"]
+                        <= m["comparisons_done_s"] == m["time_s"])
+                assert m["search_s"] > 0
                 assert m["peak_bytes"] > 0 and m["peak_rss_mb"] > 0
                 assert m["cells_expanded"] + m["vertices_expanded"] > 0
 
@@ -580,3 +616,40 @@ def test_the_journey_benchmark_starts_the_car_on_the_cases_road(tmp_path, monkey
     assert on_r3["endpoints"]["origin_offset_m"] == pytest.approx(35, abs=1)
     assert on_r3["checks"]["replays_feasible"] and on_r3["checks"]["max_replay_rel_diff"] < 1e-9
     assert on_r3["journeys"]["primary"]["effort_min"] > nearest["journeys"]["primary"]["effort_min"]
+
+
+def test_terrain_trials_replay_on_common_grid(tmp_path):
+    pytest.importorskip("least_effort_native")
+    area, config, cases, saved, ini = journey_setup(tmp_path)
+    root, (record,) = benchmark.benchmark("terrain", config, cases, ["area"], output=tmp_path / "terrain",
+                                         isolate=False, baselines=[saved], no_lidar_resolution_m=10,
+                                         effort_config=ini, repeat=1, terrain="uniform8,uniform16")
+    assert record["status"] == "done", record["errors"]
+    assert set(record["common_replay"]["terrain_legs"]) == {"uniform8", "uniform16"}
+    for variant, file in record["files"].items():
+        assert (root / file).with_name("routes.geojson").is_file()
+        data = json.loads((root / file).read_text())
+        assert data["inputs"]["directions"] == (8 if variant == "uniform8" else 16)
+        assert not data["inputs"]["fetch"]
+        assert data["runs"]["cold"]["first"]["rounds"][0]["journeys"]["primary"]["replay"]["matches"]
+
+
+def test_terrain_matrix_requires_one_complete_run(tmp_path):
+    pytest.importorskip("least_effort_native")
+    from benchmarks.least_effort.terrain_matrix import VARIANTS, rows
+
+    _, config, cases, saved, ini = journey_setup(tmp_path)
+    root, (record,) = benchmark.benchmark(
+        "terrain", config, cases, ["area"], seconds=600, output=tmp_path / "area",
+        isolate=False, baselines=[saved], no_lidar_resolution_m=10,
+        effort_config=ini, repeat=1, terrain=",".join(VARIANTS))
+    selected = [record["case"]]
+    results = list(rows([tmp_path], selected))
+    assert [row["variant"] for row in results] == list(VARIANTS)
+    assert all(row["common_m"] == 2 and not row["error"] for row in results)
+    with pytest.raises(ValueError, match="one completed"):
+        list(rows([tmp_path, tmp_path], selected))
+    record["errors"].append("uniform8: failed replay")
+    (root / "summary.json").write_text(json.dumps([record]))
+    failed = next(rows([tmp_path], selected))
+    assert failed["status"] == "error" and failed["failed_pieces"] is None

@@ -311,11 +311,23 @@ def test_vehicle_network_from_road_tiles_and_the_osm_index(tmp_path):
     np.testing.assert_array_equal(again.edges, vehicle.edges)
     np.testing.assert_array_equal(again.stops, vehicle.stops)
     # A road area reaching beyond British Columbia (x = 60 here): nothing is missing, and R2, whose other end lies
-    # outside, is left out.
+    # outside, ends at the boundary.
     osm_vehicle.build_index(tmp_path / "x.osm.pbf", area.settings, [[_ring(60, -5000, 5000, 5000), False]])
     clipped, _, info = geodata.prepare_vehicle_network(area.settings, grid, ginfo, ped, pinfo, drive, box, fetch=False)
     assert info["complete"] and info["boundary_clipped"] and not info["cache_hit"] and info["matches"]["parking"] == 1
-    assert clipped.source_ids == ["dra:1"] and clipped.nodes[:, 0].min() >= X0 + 60
+    assert set(clipped.source_ids) == {"dra:1", "dra:2"}
+    assert clipped.nodes[:, 0].min() == pytest.approx(X0 + 60, abs=1.0)
+
+
+def test_clip_road_concavity_hole_and_direction():
+    rings = [([(0, 0), (10, 0), (10, 10), (6, 10), (6, 3), (4, 3), (4, 10), (0, 10)], False),
+             ([(1, 4), (2, 4), (2, 6), (1, 6)], True)]
+    roads = [("dra:a", np.array([[8., 5.], [3., 5.]]), "oneway"),
+             ("dra:b", np.array([[-1., 5.], [11., 5.]]), "road")]
+    pieces = geodata._clip_lines(roads, rings)
+    assert [(name, kind, xy[:, 0].tolist()) for name, xy, kind in pieces] == [
+        ("dra:a", "oneway", [8, 6]), ("dra:a", "oneway", [4, 3]),
+        ("dra:b", "road", [0, 1]), ("dra:b", "road", [2, 4]), ("dra:b", "road", [6, 10])]
 
 
 def _grown_water(area, buffer_m):
@@ -433,16 +445,29 @@ def test_a_road_area_without_a_margin_still_grows(tmp_path):
     assert [r["road_margin_m"] for r in context["rounds"]] == [0., 2000.]  # from 0 straight to the cap
 
 
-def test_a_growing_road_area_keeps_the_grids_water_layers(tmp_path):
+def test_a_growing_road_area_keeps_the_grids_water_layers(tmp_path, monkeypatch):
     pytest.importorskip("least_effort_native")
     area = _journey_area(tmp_path)  # water cached for the 200 m buffer only
     effort = _growing()
     effort.area.max_buffer_m = 203.  # the grid stays put: only the road area grows
+    from unittest.mock import Mock
+    prepare = Mock(wraps=geodata.prepare_grid)
+    network = Mock(wraps=geodata.prepare_network)
+    vehicle = Mock(wraps=geodata.prepare_vehicle_network)
+    monkeypatch.setattr(geodata, "prepare_grid", prepare)
+    monkeypatch.setattr(geodata, "prepare_network", network)
+    monkeypatch.setattr(geodata, "prepare_vehicle_network", vehicle)
+    tiles = []
     # As the benchmark passes a saved run: its grid a little wider than the area its water was fetched for.
     result, context = geodata.journey(replace(area.settings, buffer_m=203.), effort, 10, layer_settings=area.settings,
-                                      fetch=False)
+                                      fetch=False, observe=lambda _, result, ctx, start: tiles.append(ctx["tiles"]))
     assert [r["road_margin_m"] for r in context["rounds"]] == [1000., 2000.] and context["stopped"] is None
     assert all(r["water_known"] for r in context["rounds"])
+    assert prepare.call_count == network.call_count == 1
+    assert vehicle.call_count == 2
+    assert vehicle.call_args_list[0].args[3] is vehicle.call_args_list[1].args[3]
+    for key in ("dem", "dem_tiers", "dra_walk", "osm_walk"):
+        assert tiles[0][key] == tiles[1][key]
 
 
 def test_growth_stops_where_the_grown_area_has_no_water_layers_and_keeps_the_round_before(tmp_path):

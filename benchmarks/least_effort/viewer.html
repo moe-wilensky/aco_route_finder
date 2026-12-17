@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terrain trials · Route viewer</title>
+<link rel="stylesheet" href="/assets/leaflet.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;display:grid;grid-template-columns:335px 1fr;height:100dvh;font:15px/1.45 system-ui;color:#163936}
+aside{padding:25px;overflow:auto;background:#fcfcf7}
+h1{font-size:26px;letter-spacing:-1px;margin:4px 0}
+small,label{font-size:11px;font-weight:750;letter-spacing:1.4px;text-transform:uppercase;color:#516b64}
+label{display:block;margin:21px 0 6px}
+select,button{font:inherit;color:inherit;background:white;border:1px solid #c9d4cc;border-radius:7px;padding:9px;cursor:pointer}
+select{width:100%}
+button:hover{border-color:#007764}
+#variants{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#variants button{text-align:left;font-size:14px}
+#variants span{display:block;font-size:12px;color:#62716c}
+#variants .error span{color:#ad421d}
+#variants [aria-pressed=true]{background:#164d43;color:white}
+#variants [aria-pressed=true] span{color:#ebf7ef}
+#progress{height:5px;background:#e4e8e1;margin:14px 0 6px}
+#bar{height:100%;background:#07816a}
+#counts,#sync,#source,#terrain{font-size:12px;color:#536963}
+#info{font-size:17px;font-weight:600;margin:18px 0 6px}
+#notice{color:#90411e;font-size:13px;overflow-wrap:anywhere}
+main{position:relative;min-height:0}
+#map{height:100%;background-color:#ecefe8;background-image:linear-gradient(#81978419 1px,transparent 1px),linear-gradient(90deg,#81978419 1px,transparent 1px);background-size:44px 44px}
+#key,#fit{position:absolute;z-index:500;right:15px;background:white;box-shadow:0 2px 8px #14373026}
+#fit{top:15px}
+#key{bottom:30px;padding:10px 14px;border-radius:8px;font-size:13px}
+i{display:inline-block;width:17px;height:4px;vertical-align:middle;margin:0 5px 0 7px}
+@media(max-width:700px){body{grid-template-columns:1fr;grid-template-rows:48% 52%}aside{padding:15px}#key{font-size:11px;bottom:35px}}
+</style>
+<aside>
+<small>Least effort / Read only</small>
+<h1>Terrain trials</h1>
+<div id="progress"><div id="bar"></div></div>
+<div id="counts"></div><div id="sync"></div>
+<label for="case">Benchmark case</label><select id="case"></select>
+<label>Terrain variant</label><div id="variants"></div>
+<label for="policy">Journey</label><select id="policy"></select>
+<div id="info"></div><div id="source"></div><p id="notice"></p>
+</aside>
+<main>
+<div id="map"></div><button id="fit">Fit route</button>
+<div id="key"><i style="background:#ad3916"></i>Off trail
+<i style="background:#00765d"></i>Network
+<i style="background:#3052bb"></i>Drive
+<div id="terrain"></div></div>
+</main>
+<script src="/assets/leaflet.js"></script>
+<script>
+const el = id => document.getElementById(id)
+const cases = el('case'), policy = el('policy')
+const map = L.map('map',{preferCanvas:true}).setView([49.65,-117.5],10)
+L.control.scale({imperial:false}).addTo(map)
+const lines = L.featureGroup().addTo(map)
+let catalog, variant, key, data, background, imageUrl, terrainCase
+const title = s => s.replaceAll('-', ' ').replace(/\b[a-z]/g, c => c.toUpperCase())
+async function get(url) {
+  const response = await fetch(url,{cache:'no-store'})
+  if (!response.ok) throw Error(response.status)
+  return response
+}
+async function terrain(name) {
+  terrainCase = name
+  if (background) background.remove()
+  if (imageUrl) URL.revokeObjectURL(imageUrl)
+  el('terrain').textContent = 'Loading local terrain…'
+  try {
+    const response = await get('/relief/'+name)
+    const [w,s,e,n] = JSON.parse(response.headers.get('X-Bounds'))
+    const blob = await response.blob()
+    if (name !== terrainCase) return
+    imageUrl = URL.createObjectURL(blob)
+    background = L.imageOverlay(imageUrl,[[s,w],[n,e]],{pane:'tilePane'}).addTo(map)
+    el('terrain').textContent = 'Local CDED relief · blank where unavailable'
+  } catch {
+    if (name === terrainCase) el('terrain').textContent = 'No local relief available'
+  }
+}
+function fit() {
+  if (lines.getBounds().isValid()) map.fitBounds(lines.getBounds(),{padding:[50,50],maxZoom:17,animate:false})
+}
+function draw() {
+  lines.clearLayers()
+  const journey = policy.value
+  const details = journey === 'primary' ? data.properties : data.properties.comparisons?.[journey]
+  let first, last, metres = 0
+  for (const {geometry:g,properties:p} of data.features) {
+    if (p.journey !== journey) continue
+    if (g.type === 'Point') {
+      L.circleMarker(L.GeoJSON.coordsToLatLng(g.coordinates),{color:'#563787',fillOpacity:1,radius:7})
+        .bindTooltip('Parking').addTo(lines)
+      continue
+    }
+    if (g.type !== 'LineString') continue
+    const points = g.coordinates.map(([x,y]) => [y,x])
+    first ??= points[0]
+    last = points.at(-1)
+    metres += p.length_m
+    const drive = p.kind === 'drive', network = p.on === 'network'
+    const color = drive ? '#3052bb' : network ? '#00765d' : '#ad3916'
+    L.polyline(points,{color:'white',weight:7,interactive:false}).addTo(lines)
+    L.polyline(points,{color,weight:4}).bindTooltip(
+      (drive ? 'Drive' : network ? 'Network walk' : 'Terrain walk')+' · '+Math.round(p.length_m)+' m'
+    ).addTo(lines)
+  }
+  if (first) {
+    for (const [pt,label] of [[first,'Start'],[last,'Finish']]) {
+      L.circleMarker(pt,{color:'white',weight:2,fillColor:'#163936',fillOpacity:1,radius:6})
+        .bindTooltip(label,{permanent:true,direction:'top'}).addTo(lines)
+    }
+    fit()
+  }
+  el('info').textContent = first ? (metres/1000).toFixed(2)+' km · '+(details?.effort_min?.toFixed(1) ?? '—')+' effort min' : 'No route geometry'
+  el('notice').textContent = [details?.status,...(details?.warnings || [])].filter(Boolean).join(' · ')
+}
+async function select(v) {
+  const name = cases.value, record = catalog[name][v]
+  variant = v
+  const id = key = JSON.stringify([name,v,record])
+  for (const b of el('variants').children) b.setAttribute('aria-pressed', b.value === v)
+  lines.clearLayers()
+  policy.disabled = true
+  const previous = policy.value
+  policy.replaceChildren()
+  el('source').textContent = record.updated ? record.batch+' / '+v+' · '+new Date(record.updated).toLocaleString() : ''
+  el('notice').textContent = record.error || ''
+  el('info').textContent = 'No saved route · '+record.status
+  if (record.status !== 'done') return
+  el('info').textContent = 'Loading route…'
+  try {
+    const result = await (await get('/route/'+name+'/'+v)).json()
+    if (id !== key) return
+    data = result
+    const choices = new Set(data.features.map(f => f.properties.journey))
+    for (const p of choices) policy.add(new Option(title(p.replaceAll('_',' ')),p))
+    if (choices.has(previous)) policy.value = previous
+    policy.disabled = false
+    draw()
+  } catch {
+    if (id === key) {
+      key = null
+      el('info').textContent = 'Route unavailable · retrying on refresh'
+    }
+  }
+}
+function render() {
+  const name = cases.value, trials = catalog[name]
+  if (terrainCase !== name) {
+    terrain(name)
+    if (trials[variant]?.status !== 'done') variant = Object.keys(trials).find(v => trials[v].status === 'done') || Object.keys(trials)[0]
+  }
+  el('variants').replaceChildren()
+  for (const [v,r] of Object.entries(trials)) {
+    const b = document.createElement('button'), status = document.createElement('span')
+    b.value = v
+    b.textContent = title(v.replace(/\d+$/, ' $&'))
+    b.className = r.status
+    status.textContent = r.status
+    b.append(status)
+    b.setAttribute('aria-pressed', v === variant)
+    b.onclick = () => select(v)
+    el('variants').append(b)
+  }
+  if (key !== JSON.stringify([name,variant,trials[variant]])) select(variant)
+}
+async function refresh() {
+  try {
+    const next = await (await get('/catalog')).json()
+    if (!catalog) for (const name in next) cases.add(new Option(title(name),name))
+    if (JSON.stringify(next) !== JSON.stringify(catalog) || !key) {
+      catalog = next
+      const all = Object.values(next).flatMap(Object.values)
+      const count = s => all.filter(t => t.status === s).length
+      el('counts').textContent = count('done')+' of '+all.length+' maps · '+count('error')+' errors · '+(all.length-count('done')-count('error'))+' unavailable'
+      el('bar').style.width = 100*count('done')/all.length+'%'
+      render()
+    }
+    el('sync').textContent = 'Checked '+new Date().toLocaleTimeString()+' · refreshes every 30s'
+  } catch { el('sync').textContent = 'Offline · retrying in 30s' }
+  setTimeout(refresh,30000)
+}
+cases.onchange = render
+policy.onchange = draw
+el('fit').onclick = fit
+refresh()
+</script>
+</html>

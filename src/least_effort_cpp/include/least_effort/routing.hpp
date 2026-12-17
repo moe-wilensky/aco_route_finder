@@ -11,6 +11,8 @@
 
 namespace least_effort {
 
+class SearchCore;
+
 // With forward=true, pass the destination as source and kNoCell as goal.
 // Follow predecessors to the root, then reverse the path into walking order.
 // Otherwise follows next_dir and next_state from source to goal (states: cells [0, N), vertices N + v). Between two
@@ -19,7 +21,7 @@ namespace least_effort {
 // a move, a step off the grid, a move the graph does not hold or a cycle).
 Path reconstruct(const GridView& grid, const Graph& graph, const std::vector<double>& dist,
                  const std::vector<std::int8_t>& next_dir, const std::vector<std::int64_t>& next_state,
-                 std::size_t source, std::size_t goal, bool forward = false);
+                 std::size_t source, std::size_t goal, bool forward = false, SearchCore* budget = nullptr);
 
 inline Path reconstruct(const GridView& grid, const Graph& graph, const SearchResult& search, std::size_t source,
                         std::size_t goal) {

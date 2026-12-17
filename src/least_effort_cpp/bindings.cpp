@@ -182,8 +182,11 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
-           const std::string& strategy, const std::string& guidance) {
+           const std::string& strategy, const std::string& guidance, int directions) {
             GridView grid = view(elevation, mask, cell_m);
+            if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
+                throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
+            grid.directions = directions;
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
             const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
@@ -232,7 +235,7 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
-        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation");
+        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation", py::arg("directions") = 8);
 
     m.def(
         "journey",
@@ -245,8 +248,11 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
            const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance,
-           KeptSearch* kept, const std::string& context) {
+           KeptSearch* kept, const std::string& context, int directions) {
             GridView grid = view(elevation, mask, cell_m);
+            if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
+                throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
+            grid.directions = directions;
             grid.origin_x = origin_x;
             grid.origin_y = origin_y;
             const auto params = effort_params(pace_m_per_min, max_uphill_grade, max_downhill_grade, surface,
@@ -284,7 +290,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 limits.started = std::chrono::steady_clock::now();
                 auto hash = py::module_::import("hashlib").attr("sha256")();
                 hash.attr("update")(py::bytes(py::repr(py::make_tuple(
-                    context, strategy, guidance, goal, judge_edge, origin_x, origin_y, cell_m,
+                    context, strategy, guidance, directions, goal, judge_edge, origin_x, origin_y, cell_m,
                     pace_m_per_min, max_uphill_grade, max_downhill_grade, surface))));
                 const auto add = [&](const py::array& array) {
                     hash.attr("update")(py::bytes(py::repr(array.attr("shape"))));
@@ -330,10 +336,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 r = least_effort::journey(grid, params, goal, list, limits, net, graph, judge_edge);
                 for (std::size_t k = 0; k < comparisons; ++k)
                     if (r.comparisons[k].status == least_effort::Status::kOptimal) {
-                        if (strategy != "reverse_dijkstra") {
-                            paths[k] = std::move(r.comparisons[k].path);
-                            continue;
-                        }
+                        if (strategy != "reverse_dijkstra") continue;
                         const auto& seed = list[k].seeds[static_cast<std::size_t>(r.comparisons[k].seed)];
                         const auto began = std::chrono::steady_clock::now();
                         paths[k] = least_effort::reconstruct(grid, graph, r.dist, r.next_dir, r.next_state, seed.state,
@@ -360,7 +363,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 one["elevation_gap"] = c.elevation_gap;
                 one["grid_edge"] = c.grid_edge;
                 one["edge_join"] = c.edge_join;
-                put_path(one, paths[k]);
+                put_path(one, c.path ? *c.path : paths[k]);
                 results.append(one);
             }
             // dist at the probe states (effort to the goal; past the last state settled, a tentative value no
@@ -380,6 +383,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 guard.saved = true;
             }
             out["probe_dist"] = probe_dist;
+            out["search_s"] = r.search_s;
             out["proof_s"] = r.proof_s < 0 ? py::none() : py::cast(r.proof_s);
             out["total_s"] = r.runtime_s + (strategy == "reverse_dijkstra" ? r.reconstruction_s : 0.);
             out["cells_expanded"] = r.cells_expanded;
@@ -412,7 +416,7 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
         py::arg("probe_states").noconvert() = empty<std::int64_t>(),
         py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation",
-        py::arg("kept") = nullptr, py::arg("context") = "");
+        py::arg("kept") = nullptr, py::arg("context") = "", py::arg("directions") = 8);
 
     m.def(
         "drive",

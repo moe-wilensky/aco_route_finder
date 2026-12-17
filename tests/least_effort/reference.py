@@ -32,7 +32,7 @@ def _moves(network):
 def _successors(grid, state, by_node, by_cell):
     if isinstance(state, int):
         return sorted(by_node[state], key=str)
-    out = [(state[0] + dr, state[1] + dc) for dr, dc in sorted(validation.NEIGHBOURS)]
+    out = [(state[0] + dr, state[1] + dc) for dr, dc in sorted(validation.neighbours(grid))]
     return [s for s in out if validation._inside(grid, s)] + sorted(by_cell[state])
 
 
@@ -73,9 +73,12 @@ def walk(grid, params, source, goal, network=None):
 def _needs_elevation(grid, a, b):
     """The step a -> b is closed only by missing elevation: no barrier end or diagonal barrier corner, and
     an end inside the grid without elevation."""
-    if not (validation._inside(grid, a) and validation._inside(grid, b)) or BARRIER in (grid.mask[a], grid.mask[b]):
+    if not (validation._inside(grid, a) and validation._inside(grid, b)) or BARRIER in (grid.movement[a], grid.movement[b]):
         return False
-    if a[0] != b[0] and a[1] != b[1] and BARRIER in (grid.mask[a[0], b[1]], grid.mask[b[0], a[1]]):
+    if grid.directions == 16 and grid.interior(a, b):
+        cells = (a, b, *grid.interior(a, b))
+        return all(grid.movement[c] != BARRIER for c in cells) and any(validation._height(grid, c) is None for c in cells)
+    if a[0] != b[0] and a[1] != b[1] and BARRIER in (grid.movement[a[0], b[1]], grid.movement[b[0], a[1]]):
         return False
     return validation._height(grid, a) is None or validation._height(grid, b) is None
 
@@ -87,7 +90,7 @@ def _void_move(grid, network, a, b):
     cells = [s for s in (a, b) if isinstance(s, tuple)]
     if len(cells) == 2:
         return _needs_elevation(grid, a, b)
-    if any(grid.mask[cell] == BARRIER for cell in cells):
+    if any(grid.movement[cell] == BARRIER for cell in cells):
         return False
     return (any(math.isnan(network.node_z[s]) for s in (a, b) if isinstance(s, int))
             or any(validation._height(grid, cell) is None for cell in cells))
@@ -109,7 +112,7 @@ def _edge(grid, network, state):
     """A cell in the grid's outer rows or columns, or a node on its outer boundary."""
     rows, cols = grid.shape
     if isinstance(state, tuple):
-        return state[0] in (0, rows - 1) or state[1] in (0, cols - 1)
+        return min(*state, rows - 1 - state[0], cols - 1 - state[1]) < (2 if grid.directions == 16 else 1)
     x, y = (float(v) for v in network.nodes[state])
     left, top = grid.origin_x, grid.origin_y
     right, bottom = left + cols * grid.cell_m, top - rows * grid.cell_m
@@ -209,7 +212,7 @@ def seeded_coverage(grid, params, seeds, goal, network=None, flat=False):
         for w in _successors(grid, v, by_node, by_cell):
             if not gap and _void_move(grid, network, w, v) and d + least(w) < cost:
                 gap = True
-        if not edge and isinstance(v, tuple) and (v[0] in (0, rows - 1) or v[1] in (0, cols - 1)):
+        if not edge and isinstance(v, tuple) and _edge(grid, network, v):
             edge = d + (least(v) - slack) < cost
         elif not edge and isinstance(v, int) and _edge(grid, network, v):
             edge = d + least(v) < cost
@@ -235,7 +238,7 @@ def _flood(grid, params, source, network, sources=None):
     """The states the source (or each of `sources`) reaches over open movements and those closed only by missing
     elevation."""
     starts = [s if isinstance(s, int) else tuple(s) for s in (sources if sources is not None else [source])]
-    starts = [s for s in starts if isinstance(s, int) or grid.mask[s] != BARRIER]
+    starts = [s for s in starts if isinstance(s, int) or grid.movement[s] != BARRIER]
     by_node, by_cell = _moves(network)
     seen, todo = set(starts), list(starts)
     while todo:
@@ -432,7 +435,7 @@ def outside_stops(grid, params, network, vehicle, drive_params, policy, start, g
     for v, d in dist.items():
         if d > cost:
             continue
-        if isinstance(v, tuple) and (v[0] in (0, rows - 1) or v[1] in (0, cols - 1)):
+        if isinstance(v, tuple) and _edge(grid, network, v):
             states.append((grid.centre(*v), d - grid.cell_m * per_m))
         elif isinstance(v, int) and _edge(grid, network, v):
             states.append(((float(network.nodes[v][0]), float(network.nodes[v][1])), d))

@@ -101,7 +101,7 @@ def cross_slope(grid, a, b):
 
 
 def _blocked(grid, cell):
-    if grid.mask[cell] == BARRIER:
+    if grid.movement[cell] == BARRIER:
         return "barrier"
     if _height(grid, cell) is None:
         return "no elevation"
@@ -116,8 +116,8 @@ def replay(grid, cells, params):
     for k, cell in enumerate(cells):
         if not _inside(grid, cell):
             raise ValueError(f"cell {cell} (path index {k}) lies outside the grid")
-        if k and (cell[0] - cells[k - 1][0], cell[1] - cells[k - 1][1]) not in NEIGHBOURS:
-            raise ValueError(f"cells {cells[k - 1]} and {cell} (path index {k}) are not 8-neighbours")
+        if k and (cell[0] - cells[k - 1][0], cell[1] - cells[k - 1][1]) not in neighbours(grid):
+            raise ValueError(f"cells {cells[k - 1]} and {cell} (path index {k}) are not {grid.directions}-neighbours")
     out = Replay(feasible=True, cells=cells)
 
     def fail(step, reason):
@@ -136,12 +136,53 @@ def replay(grid, cells, params):
     return out
 
 
+EXTENDED = NEIGHBOURS | {(r, c) for r in range(-2, 3) for c in range(-2, 3) if r*r+c*c == 5}
+
+
+def neighbours(grid):
+    return EXTENDED if grid.directions == 16 else NEIGHBOURS
+
+
+def _long_step(grid, a, b, params):
+    import numpy as np
+    from .contract import TerrainGrid
+
+    inner = grid.interior(a, b)
+    for cell in inner:
+        if reason := _blocked(grid, cell):
+            return f"cell {cell}: {reason}"
+    # Orient a local patch along the major axis, then sample its bilinear surface.
+    rows, cols = [range(i, j + (1 if j > i else -1), 1 if j > i else -1) for i, j in zip(a, b)]
+    z = grid.elevation[np.ix_(rows, cols)].astype(float)
+    if len(rows) == 3:
+        z = z.T
+    for r, c in ((1, 0), (0, 2)):
+        if math.isnan(z[r, c]):
+            z[r, c] = z[1-r, c] + z[r, 1] - z[1-r, 1]
+    patch = TerrainGrid(z, np.zeros_like(z), 1, -.5, .5, grid.crs)
+    patch.elevation = z  # retain double precision when filling the two side samples
+    run = math.sqrt(5) * grid.cell_m / 4
+    parts = []
+    last = z[0, 0]
+    for i in range(1, 5):
+        end = _bilinear(patch, i/2, -i/4)[0]
+        _, gx, gy = _bilinear(patch, (i-.5)/2, -(i-.5)/4)
+        cross = (-2*gy-gx) / (4*run)
+        if not effort.grade_feasible((end-last)/run, params):
+            return f"step {a} -> {b}: grade breaks the limit"
+        parts.append(_movement(a, b, run, end-last, cross, params.off_network_factor, params))
+        last = end
+    return {"parts": parts, "unknown": sum(int(grid.mask[c] == UNKNOWN) for c in inner)}
+
+
 def _cell_step(grid, a, b, params):
     """The step between neighbouring cells a -> b as a movement record (see _movement), or why it is infeasible."""
     if blocked := _blocked(grid, b):
         return f"cell {b}: {blocked}"
+    if grid.directions == 16 and grid.interior(a, b):
+        return _long_step(grid, a, b, params)
     diagonal = a[0] != b[0] and a[1] != b[1]
-    if diagonal and BARRIER in (grid.mask[a[0], b[1]], grid.mask[b[0], a[1]]):
+    if diagonal and BARRIER in (grid.movement[a[0], b[1]], grid.movement[b[0], a[1]]):
         return f"diagonal {a} -> {b} passes a barrier corner"
     horizontal = grid.cell_m * (math.sqrt(2) if diagonal else 1.)
     rise = float(grid.elevation[b]) - float(grid.elevation[a])
@@ -163,6 +204,11 @@ def _movement(a, b, horizontal, rise, cross, surface, params):
 
 
 def _add(out, step):
+    if "parts" in step:
+        out.unknown_cells += step["unknown"]
+        for part in step["parts"]:
+            _add(out, part)
+        return
     out.steps.append({k: step[k] for k in ("from", "to", "effort_min", "grade", "cross_slope")})
     horizontal, rise, grade = step["horizontal_m"], step["rise_m"], step["grade"]
     out.effort_min += step["effort_min"]
@@ -317,8 +363,8 @@ def replay_walk(grid, network, states, params):
     for k, (a, b) in enumerate(zip(states, states[1:])):
         cells = isinstance(a, tuple), isinstance(b, tuple)
         if all(cells):
-            if (b[0] - a[0], b[1] - a[1]) not in NEIGHBOURS:
-                return fail(k, f"cells {a} and {b} are not 8-neighbours")
+            if (b[0] - a[0], b[1] - a[1]) not in neighbours(grid):
+                return fail(k, f"cells {a} and {b} are not {grid.directions}-neighbours")
             move = _cell_step(grid, a, b, params)
         elif any(cells):
             move = _connector_move(grid, network, b if cells[1] else a, a if cells[1] else b, cells[1], params)

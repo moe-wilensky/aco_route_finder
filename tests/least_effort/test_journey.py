@@ -371,3 +371,12 @@ def test_kept_equal_cost_paths_preserve_unknown_coverage(strategy):
         actual = engine.journey(*args, fixed_area=True, kept=kept)
         assert actual.coverage == fresh.coverage
         assert actual.status == fresh.status
+
+
+@pytest.mark.parametrize("name", ["walk_wins", "gap_by_stop", "void_ringed_goal"])
+def test_uniform16_journey_matches_j0(name):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    case.grid.directions = 16
+    case.expect = {}  # stop selection can change with the graph
+    check_journey(case)

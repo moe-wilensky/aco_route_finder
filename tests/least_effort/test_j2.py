@@ -142,6 +142,21 @@ def test_journey(name, guidance, astar):
         assert result.stats["searches"][2] == ("covered" if name.endswith("same") else "ran")
 
 
+def test_saved_paths_share_storage_and_respect_memory_limit(astar):
+    grid = f.grid(np.zeros((1, 100_000)))
+    args = grid, params(), None, None, (5., -5.), (999995., -5.)
+    limited = engine.journey(*args, astar(memory_limit_mb=4), fixed_area=True)
+    assert limited.status == "limit" and limited.stats["limit"] == "memory"
+    assert limited.stats["peak_bytes"] <= 4 * 2**20
+    assert not limited.stats["states"]
+    result = engine.journey(*args, astar(memory_limit_mb=8), fixed_area=True)
+    assert result.status == "optimal"
+    assert result.stats["searches"] == ["ran", "copied", "copied"]
+    assert 32 * 100_000 <= result.stats["peak_bytes"] <= 8 * 2**20
+    for other in result.comparisons.values():
+        assert other.stats["states"] == result.stats["states"]
+
+
 def test_limits(astar):
     case = f.flat()
     for search, reason in [(astar(memory_limit_mb=.001), "memory"), (astar(max_expansions=1), "expansions")]:

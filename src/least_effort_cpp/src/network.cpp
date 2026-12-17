@@ -90,7 +90,7 @@ Graph::Graph(const GridView& grid, const NetworkView& network, const EffortParam
         const std::size_t v = network.connectors[3 * c];
         const long row = network.connectors[3 * c + 1], col = network.connectors[3 * c + 2];
         rank = (k && cells[order[k - 1]] == cells[c]) ? rank + 1 : 0;
-        if (rank >= kMaxCellConnectors) throw std::invalid_argument("too many connectors on one cell");
+        if (rank >= kMaxCellConnectors - (grid.directions - kDirections)) throw std::invalid_argument("too many connectors on one cell");
         conn_cell[k] = cells[c];
         conn_node[k] = static_cast<std::int32_t>(v);
         conn_rank[k] = static_cast<std::int8_t>(rank);

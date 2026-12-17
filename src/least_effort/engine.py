@@ -47,7 +47,7 @@ def checksum(grid: TerrainGrid):
 
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
          network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, _guidance="elevation"):
-    """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the 8-neighbour grid and, when
+    """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the configured terrain grid and, when
     given, a pedestrian `network` built on this grid (`network_info`: geodata.prepare_network's info, whose
     `sources` and `complete` say whether every source was loaded; without it the network counts as complete).
 
@@ -68,14 +68,14 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     search = search or Search()
     search.validate()
     net = network if network is not None else Network.empty()
-    out = native().walk(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
+    out = native().walk(grid.elevation, grid.movement, grid.cell_m, params.reference_pace_m_per_min,
                         params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
                         params.cross_slopes, params.cross_slope_factors, tuple(map(int, source)),
                         tuple(map(int, goal)), search.time_limit_s, search.max_expansions,
                         int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                         params.surface_factors if network is not None else np.zeros(0),  # none: terrain's bound
                         net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                        not fixed_area, search.strategy, _guidance)
+                        not fixed_area, search.strategy, _guidance, grid.directions)
     n, cols = grid.elevation.size, grid.shape[1]
     states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in out["states"]]
     stats = {"reopened": out["reopened"], "searches": [out["search"]],
@@ -84,7 +84,7 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
              "trace": out["trace"], "seeds_settled": out["seeds_settled"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
     legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"])
-    status, coverage, warnings = _coverage(grid, network, network_info, out, stats["cells"], fixed_area)
+    status, coverage, warnings = _coverage(grid, network, network_info, out, _crossed(grid, states), fixed_area)
     return Result(status, grid.crs, legs=legs, stats=stats, coverage=coverage, warnings=warnings)
 
 
@@ -100,6 +100,14 @@ def _sources(data, info):
     if not info["complete"] and not missing:
         missing = list(sources)
     return sources, missing
+
+
+def _crossed(grid, states):
+    for i, cell in enumerate(states):
+        if isinstance(cell, tuple):
+            if grid.directions == 16 and i and isinstance(states[i-1], tuple):
+                yield from grid.interior(states[i-1], cell)
+            yield cell
 
 
 def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving=None):
@@ -272,9 +280,11 @@ def edge_states(grid, network):
     slack one cell at min_effort_per_m's rate, as the native grid_edge rule) and the network's nodes on its
     boundary (within ROAD_BOUNDARY_M; slack 0). Slack is in cells (× cell_m × the rate by the caller)."""
     rows, cols = grid.shape
-    rr, cc = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
-    outer = (rr == 0) | (cc == 0) | (rr == rows - 1) | (cc == cols - 1)
-    r, c = rr[outer], cc[outer]
+    # Only build the perimeter. A full meshgrid is prohibitive on fine grids.
+    width = 2 if grid.directions == 16 else 1
+    sides = np.unique(np.r_[np.arange(min(width, cols)), np.arange(max(0, cols-width), cols)])
+    c = np.concatenate([np.arange(cols) if i < width or i >= rows-width else sides for i in range(rows)])
+    r = np.repeat(np.arange(rows), [cols if i < width or i >= rows-width else len(sides) for i in range(rows)])
     states = r * cols + c
     points = np.column_stack([grid.origin_x + (c + .5) * grid.cell_m, grid.origin_y - (r + .5) * grid.cell_m])
     slack = np.ones(len(states))
@@ -476,14 +486,14 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     costs = np.array([r[1] for r in seed_rows], np.float64)
     groups = np.array([r[2] for r in seed_rows], np.int32)
     walk_start = time.monotonic()
-    out = module.journey(grid.elevation, grid.mask, grid.cell_m, params.reference_pace_m_per_min,
+    out = module.journey(grid.elevation, grid.movement, grid.cell_m, params.reference_pace_m_per_min,
                            params.max_uphill_grade, params.max_downhill_grade, params.off_network_factor,
                            params.cross_slopes, params.cross_slope_factors, int(goal_state),
                            states, costs, groups, len(COMPARISONS), remaining().time_limit_s,
                            search.max_expansions, int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                            params.surface_factors if network is not None else np.zeros(0),
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                           not fixed_area, probes, search.strategy, _guidance, kept, context)
+                           not fixed_area, probes, search.strategy, _guidance, kept, context, grid.directions)
 
     # 4. Results.
     result_start = time.monotonic()
@@ -492,6 +502,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     from .effort import min_effort_per_m
     walk_per_m = min_effort_per_m(params, network is not None)
     results = {}
+    primary_coverage_s = None
     for k, name in enumerate(COMPARISONS):
         c = dict(out["comparisons"][k])
         d = drives.get(POLICY[name])
@@ -535,8 +546,10 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             driving = {"sources": vehicle_sources, "missing": vehicle_missing,
                        "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["coverage_cost"]), "outside": found}
         stats["coverage_check"] = check
-        status, coverage, warnings = _coverage(grid, network, network_info, c, stats["cells"], fixed_area, driving)
+        status, coverage, warnings = _coverage(grid, network, network_info, c, _crossed(grid, states), fixed_area, driving)
         coverage_s += time.monotonic() - coverage_start
+        if k == 0:
+            primary_coverage_s = time.monotonic() - started
         if road_refused:
             warnings.append(endpoints["vehicle_note"])
         totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
@@ -551,10 +564,11 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))
     primary = results["primary"]
     primary.comparisons = {name: results[name] for name in COMPARISONS[1:]}
-    primary.stats["timing"] = {"drive_s": seed_start - drive_start, "seeds_s": walk_start - seed_start,
+    primary.stats["timing"] = {"primary_coverage_s": primary_coverage_s,
+                               "drive_s": seed_start - drive_start, "seeds_s": walk_start - seed_start,
                                "walk_start_s": walk_start - started, "python_coverage_s": coverage_s,
                                "reconstruction_s": time.monotonic() - result_start - coverage_s}
     primary.stats["native"] = {k: out[k] for k in (
         "cells_expanded", "vertices_expanded", "cells_reopened", "vertices_reopened", "index_s",
-        "heuristic_s", "coverage_s", "reconstruction_s", "seeds_s", "proof_s", "total_s")}
+        "search_s", "heuristic_s", "coverage_s", "reconstruction_s", "seeds_s", "proof_s", "total_s")}
     return primary

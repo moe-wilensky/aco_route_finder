@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -62,7 +63,7 @@ struct Limits {
 };
 
 struct SearchResult {
-    Path path;  // J2 or J3 saves its winner before reusing the arrays for coverage.
+    Path path;
     const char* search = "reverse";
     std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
@@ -141,7 +142,7 @@ inline constexpr std::size_t kInlineSeeds = 16;
 
 struct ComparisonResult {
     std::size_t stops_expanded = 0;  // as seeds_settled, excluding seed zero (origin)
-    Path path;  // J2 or J3 saves its winner before reusing the arrays for coverage.
+    std::shared_ptr<Path> path;  // Equivalent comparisons share the saved A* winner.
     const char* search = "reverse";
     std::size_t reopened = 0;
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
@@ -161,6 +162,7 @@ struct ComparisonResult {
 
 struct JourneyResult {
     std::size_t cells_expanded = 0, vertices_expanded = 0, cells_reopened = 0, vertices_reopened = 0;
+    double search_s = 0;
     double index_s = 0, seeds_s = 0, heuristic_s = 0, coverage_s = 0, reconstruction_s = 0, proof_s = -1;
     // kLimit when a limit stopped the search or a coverage flood (comparisons not settled by then are kLimit
     // with the same limit and phase), else kOptimal.
