@@ -36,7 +36,7 @@ Graph::Graph(const GridView& grid, const NetworkView& network, const EffortParam
         if (a == b) throw std::invalid_argument("a network edge joins a node to itself");
         if (network.edge_surface[e] < 0 || network.edge_surface[e] >= kSurfaceClasses)
             throw std::invalid_argument("unknown network surface class");
-        if (network.edge_flags[e] > 3) throw std::invalid_argument("unknown network edge flags");
+        if (network.edge_flags[e] & ~kNetworkFlags) throw std::invalid_argument("unknown network edge flags");
         ++offsets[a + 1];
         ++offsets[b + 1];
     }

@@ -12,7 +12,7 @@ from least_effort.contract import BARRIER, OPEN, UNKNOWN
 
 def test_grid_has_the_dem_the_endpoints_and_mapped_water_as_barriers(tmp_path):
     area = local_area(tmp_path)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     grid, info = geodata.prepare_grid(area.settings, 10)
     dem, metadata, endpoints, _ = aco_geodata.prepare_dem(area.settings)
     assert grid.shape == dem.shape and grid.crs == metadata["crs"] == "EPSG:32611" and grid.cell_m == CELL
@@ -23,7 +23,7 @@ def test_grid_has_the_dem_the_endpoints_and_mapped_water_as_barriers(tmp_path):
     inside = (x > 400 + 450_000) & (x < 500 + 450_000) & (y < 5_500_000 - 150) & (y > 5_500_000 - 350)
     assert (grid.mask[inside] == BARRIER).all()
     assert (grid.mask[(x < 380 + 450_000) | (x > 520 + 450_000)] == OPEN).all()  # all_touched widens by < 1 cell
-    assert info["water"] == {"lakes": "available", "rivers": "available"} and info["water_known"]
+    assert info["water"] == dict.fromkeys(("lakes", "rivers", "streams"), "available") and info["water_known"]
     assert info["barrier_cells"] == int((grid.mask == BARRIER).sum()) and info["unknown_cells"] == 0
     assert info["lidar_share"] == 0 and not info["cache_hit"]
 
@@ -44,7 +44,7 @@ def test_missing_water_layers_leave_the_land_unknown(tmp_path):
 
 def test_layers_come_from_the_area_they_were_fetched_for(tmp_path):
     area = local_area(tmp_path)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     wider = replace(area.settings, buffer_m=210)
     _, info = geodata.prepare_grid(wider, 10)
     assert not info["water_known"]  # cached for buffer 200, not 210
@@ -54,12 +54,12 @@ def test_layers_come_from_the_area_they_were_fetched_for(tmp_path):
 
 def test_cells_outside_a_search_polygon_are_barriers(tmp_path):
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     w, s_, e, n = aco_geodata.search_bounds(area.settings)[2]
     triangle = [[w, s_], [e, s_], [w, n]]  # the south-west half of the area; the grid takes its bounding box
     polygon = replace(area.settings, search_polygon=triangle)
     area.settings = polygon
-    area.write_layers(lakes=[], rivers=[])  # cached for the polygon's area
+    area.write_layers(lakes=[], rivers=[], streams=[])  # cached for the polygon's area
     grid, info = geodata.prepare_grid(polygon, 10)
     rows, cols = grid.shape  # the grid's box encloses the polygon's, so its edge rows may fall outside
     assert grid.mask[rows // 8, cols * 7 // 8] == BARRIER and grid.mask[rows * 3 // 4, cols // 8] == OPEN
@@ -69,7 +69,7 @@ def test_cells_outside_a_search_polygon_are_barriers(tmp_path):
 
 def test_wgs84_points_land_in_the_grid_crs(tmp_path):
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     grid, info = geodata.prepare_grid(area.settings, 10)
     s = area.settings
     (sx, sy), (ex, ey) = geodata.to_grid_xy(grid, [[s.start_lon, s.start_lat], [s.end_lon, s.end_lat]])
@@ -95,7 +95,7 @@ def _sources(area, osm=True, polygon=None):
 def test_network_from_the_road_atlas_and_openstreetmap(tmp_path):
     from least_effort.settings import Network as NetworkSettings
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     _sources(area)
     grid, ginfo = geodata.prepare_grid(area.settings, 10)
     net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
@@ -125,7 +125,7 @@ def test_a_new_road_layer_rebuilds_the_network(tmp_path):
     from fixtures import X0, Y0
     from least_effort.settings import Network as NetworkSettings
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     _sources(area)
     grid, ginfo = geodata.prepare_grid(area.settings, 10)
     _, before = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
@@ -140,7 +140,7 @@ def test_a_new_road_layer_rebuilds_the_network(tmp_path):
 def test_a_missing_source_leaves_the_network_incomplete(tmp_path, missing, reason):
     from least_effort.settings import Network as NetworkSettings
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     _sources(area, osm=missing != "osm")
     if missing == "roads":
         from aco_router import geodata as aco
@@ -165,7 +165,7 @@ def test_terrain_and_paths_beyond_british_columbia_are_excluded_and_leave_nothin
 
     from least_effort.settings import Network as NetworkSettings
     area = local_area(tmp_path)
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     _, whole = geodata.prepare_grid(area.settings, 10)  # no index yet: the boundary is unknown
     assert not whole["boundary_clipped"] and whole["barrier_cells"] == 0
     _sources(area, polygon=_ring(-5000, -5000, 655, 5000))  # the province ends at x = 655: the road crosses it
@@ -177,7 +177,7 @@ def test_terrain_and_paths_beyond_british_columbia_are_excluded_and_leave_nothin
     assert info["complete"] and info["sources"]["osm"]["status"] == "available"
     assert sorted(net.source_ids) == ["dra:1", "osm:way:10"]
     assert 640 < net.nodes[net.edges.ravel(), 0].max() - X0 < 665  # cut at the boundary's cell
-    assert info["water_crossings"] == 0  # BARRIER there is not water
+    assert info["water"]["classes"]["raster_contact"]["edges"] == 0  # BARRIER there is not water
 
 
 def test_network_edges_stay_inside_a_search_polygon(tmp_path):
@@ -185,14 +185,14 @@ def test_network_edges_stay_inside_a_search_polygon(tmp_path):
     area = local_area(tmp_path)
     w, s_, e, n = aco_geodata.search_bounds(area.settings)[2]
     area.settings = replace(area.settings, search_polygon=[[w, s_], [e, s_], [w, n]])  # the south-west half
-    area.write_layers(lakes=[], rivers=[])
+    area.write_layers(lakes=[], rivers=[], streams=[])
     _sources(area, osm=False)
     grid, ginfo = geodata.prepare_grid(area.settings, 10)
     assert ginfo["fixed_area"]  # a drawn area: the walk may not leave it
     net, info = geodata.prepare_network(area.settings, grid, ginfo, NetworkSettings())
     cells = [grid.cell(*((net.nodes[a] + net.nodes[b]) / 2)) for a, b in net.edges]
     assert cells and all(grid.mask[c] != BARRIER for c in cells)  # outside the polygon is BARRIER in the grid
-    assert info["water_crossings"] == 0 and .2 < info["km_by_surface"]["good_road"] < .65  # the 700 m road is cut
+    assert not info["water"]["blocked"] and .2 < info["km_by_surface"]["good_road"] < .65  # the 700 m road is cut
 
 
 # --- Journeys (3c): roads by tile, the vehicle network, area growth ---
@@ -203,7 +203,7 @@ def _journey_area(tmp_path):
     any road area up to 2 km wide."""
     from fixtures import X0, Y0, dra
     area = local_area(tmp_path)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     roads = [(dra(1), [(X0 + 100, Y0 - 230), (X0 + 380, Y0 - 230), (X0 + 380, Y0 - 120), (X0 + 700, Y0 - 120),
                        (X0 + 700, Y0 - 255)]),
              (dra(2, "resource", "loose"), [(X0 + 100, Y0 - 230), (X0 - 3000, Y0 - 230)])]
@@ -335,7 +335,7 @@ def _grown_water(area, buffer_m):
     """Cache the lake for the area grown to buffer_m too (a grown round needs its water layers)."""
     first = area.settings
     area.settings = replace(first, buffer_m=buffer_m)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     area.settings = first
 
 
@@ -612,7 +612,7 @@ def test_a_fixed_area_never_grows_its_grid(tmp_path):
     effort.drive.road_margin_m = effort.drive.max_road_margin_m = 1000.
     fixed = replace(area.settings, bounds=list(bounds))
     area.settings = fixed
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     result, context = geodata.journey(fixed, effort, 10, fetch=False)
     assert [r["buffer_m"] for r in context["rounds"]] == [None]
     assert result.comparisons["walk_only"].coverage["grid_edge"] is None and result.coverage["area"] == "fixed"

@@ -133,7 +133,7 @@ def test_missing_elevation_outside_the_search_area_leaves_no_gap_inside():
     assert np.isnan(net.node_z[net.nodes[:, 0] >= 70]).all() and np.isfinite(net.node_z[net.nodes[:, 0] <= 45]).all()
 
 
-def test_edges_outside_the_search_area_are_dropped_and_not_counted_as_water():
+def test_edges_outside_the_search_area_are_dropped():
     mask = np.zeros((12, 12), np.uint8)
     outside = np.zeros((12, 12), bool)
     outside[:, 8:] = True
@@ -142,7 +142,6 @@ def test_edges_outside_the_search_area_are_dropped_and_not_counted_as_water():
     net = build([line([[5, 55], [115, 55]])], g, 30, outside=outside)
     assert net.nodes[:, 0].max() == pytest.approx(80)
     assert not {c for _, _, c in net.connectors} & set(range(8, 12))
-    assert network.info(build([line([[5, 55], [115, 55]])], g, 30), g, outside)["water_crossings"] == 0
 
 
 def test_a_straight_line_on_a_plane_keeps_its_heights():
@@ -176,7 +175,7 @@ def test_missing_elevation_reaches_the_nodes_within_the_window():
     gone = np.isnan(net.node_z)
     assert gone.any() and not gone.all()
     assert np.all(np.abs(net.nodes[gone, 0] - 65) < 30)  # segments touching the NaN cell's bilinear reach, plus half the window
-    assert network.info(net, grid(z))["edges_without_elevation"] == int((gone[net.edges[:, 0]] | gone[net.edges[:, 1]]).sum())
+    assert network.info(net)["edges_without_elevation"] == int((gone[net.edges[:, 0]] | gone[net.edges[:, 1]]).sum())
 
 
 def test_a_blocked_node_removes_its_edges():
@@ -202,18 +201,17 @@ def test_lines_are_clipped_to_the_grid():
     assert len(build([line([[-50, 55], [-5, 55]])], grid(), 30).edges) == 0
 
 
-def test_info_counts_water_crossings_but_not_bridges():
+def test_info_counts_bridges_and_a_deck_has_no_connectors():
     mask = np.zeros((12, 12), np.uint8)
     mask[:, 6] = BARRIER
     g = grid(mask=mask)
-    lines = [line([[5, 55], [115, 55]], source="ford"), line([[5, 95], [55, 95]], source="w"),
+    lines = [line([[5, 55], [115, 55]], source="road"), line([[5, 95], [55, 95]], source="w"),
              line([[55, 95], [75, 95]], source="deck", bridge=True), line([[75, 95], [115, 95]], source="e")]
-    info = network.info(build(lines, g, 30), g)
-    assert info["water_crossings"] == 1 and info["water_crossing_m"] == pytest.approx(10)
+    info = network.info(build(lines, g, 30))
     assert info["bridge_edges"] == 3 and info["bridge_km"] == pytest.approx(.02)
     assert info["km_by_surface"]["good_road"] == pytest.approx(.22)
     cells = {(r, c) for _, r, c in build(lines, g, 30).connectors}
-    assert (2, 6) not in cells and (6, 6) in cells  # none on the deck; the ford's is charged (and refused) by the search
+    assert (2, 6) not in cells and (6, 6) in cells  # none on the deck; the road's is charged (and refused) by the search
 
 
 @pytest.mark.parametrize("kind, cls, surface, expected", [

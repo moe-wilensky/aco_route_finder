@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 
 from . import benchmark, engine, geodata, validation
-from .contract import DriveParams, EffortParams, UNKNOWN
+from .contract import DriveParams, EffortParams
 from .settings import Settings
 
 J1 = "reverse_dijkstra"
@@ -48,10 +48,10 @@ def outcomes(result, context, effort):
             r = validation.replay_journey(context["grid"], ped, vehicle, params, drive, engine.POLICY[name],
                                           stats["states"], edges, start if edges is not None else None,
                                           stats.get("stop"), origin=origin, goal=goal)
-            grid = context["grid"]
-            unknown = sum(int(grid.mask[s] == UNKNOWN) for s in engine._crossed(grid, stats["states"]))
-            replay = {"unknown_cells_on_path": unknown, "feasible": r.feasible, "reason": r.reason, "effort_min": r.effort_min if r.feasible else None,
-                      "matches": r.feasible and close(r.effort_min, one.effort_min)}
+            water = benchmark.journey_water(context, effort, r, one.legs, ped, vehicle)
+            replay = {"unknown_cells_on_path": r.walk.unknown_cells if r.walk else 0, "feasible": r.feasible, "reason": r.reason,
+                      "effort_min": r.effort_min if r.feasible else None, "water": water,
+                      "matches": r.feasible and close(r.effort_min, one.effort_min) and (water is None or water["feasible"])}
         records[name] = {"status": one.status, "search_status": stats["search_status"], "limit": stats["limit"],
                          "effort_min": one.effort_min if proven else None, "replay": replay,
                          "coverage": {k: v for k, v in one.coverage.items() if k != "growth"},
@@ -74,6 +74,7 @@ def matches(actual, reference):
             # Tied winners may traverse different UNKNOWN cells. Check each against its own replay.
             for result, coverage in ((one, a), (other, b)):
                 unknown = coverage.pop("unknown_cells_on_path")
+                coverage.pop("blocked_crossings", None)  # those near the path, so a tied one's differ
                 replay = result["replay"]
                 if not replay or not replay["matches"] or replay["unknown_cells_on_path"] != unknown:
                     return False
@@ -212,12 +213,12 @@ def repeated(context, effort, guidance, origins):
                 effort.search, drive, context["network_info"], context["vehicle_info"],
                 context["grid_info"]["fixed_area"], road)
         began = time.monotonic()
-        result = engine.journey(*args, _guidance=guidance, kept=kept)
+        result = engine.journey(*args, grid_info=context["grid_info"], _guidance=guidance, kept=kept)
         duration = time.monotonic() - began
         current = context | {"origin": point, "origin_road_id": road}
         model = replace(effort, drive=drive)
         actual = outcomes(result, current, model)
-        fresh = outcomes(engine.journey(*args, _guidance=guidance), current, model)
+        fresh = outcomes(engine.journey(*args, grid_info=context["grid_info"], _guidance=guidance), current, model)
         queries.append({"origin": point, "parking_min": drive.parking_min, "journey_s": duration,
                         "journeys": actual, "fresh_equal": matches(actual, fresh) and matches(fresh, actual)})
     return {"queries": queries[:-1], "changed_preference": queries[-1],

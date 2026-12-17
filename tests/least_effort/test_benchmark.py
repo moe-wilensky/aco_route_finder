@@ -170,7 +170,7 @@ def walk_setup(tmp_path):
     """The synthetic area as a case, its config, and a saved existing run of it with a route round the lake."""
     from fixtures import X0, Y0, local_area, lonlat
     area = local_area(tmp_path)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     s = area.settings
     config = tmp_path / "area.ini"
     ini = configparser.ConfigParser()
@@ -261,7 +261,7 @@ def test_walk_benchmark_walks_with_and_without_the_network(tmp_path, monkeypatch
     assert record["error"] is None and list(record["walks"]) == ["off", "on"]
     off, on = record["walks"]["off"], record["walks"]["on"]
     info = record["network"]["info"]
-    assert info["complete"] and info["cache_hit"] and info["water_crossings"] == 1  # warm: from the cache
+    assert info["complete"] and info["cache_hit"] and len(info["water"]["assumed_bridges"]) == 1  # warm: from the cache
     assert record["network"]["cold_s"] > 0 and record["network"]["warm_s"] > 0
     assert on["coverage"]["network"] == {"dra": "available", "osm": "available"}
     # Along the road over the lake: cheaper than round it, and the same walk as J0's over the network.
@@ -272,7 +272,8 @@ def test_walk_benchmark_walks_with_and_without_the_network(tmp_path, monkeypatch
     j0_cost, j0_states = reference.walk(grid, params, *ginfo["endpoints"], network=net)
     assert on["effort_min"] == pytest.approx(j0_cost, rel=1e-9) and on["effort_min"] < off["effort_min"]
     assert on["replay"]["feasible"] and on["replay"]["rel_diff"] < 1e-9
-    assert (on["legs"], on["network_legs"], on["transfers"], on["water_crossings"], on["sources"]) == (3, 1, 2, 1, 1)
+    assert (on["legs"], on["network_legs"], on["transfers"], on["assumed_bridges"], on["sources"]) == (3, 1, 2, 1, 1)
+    assert on["replay"]["water"] == {"feasible": True, "assumed": 1, "reason": None}
     assert on["surfaces_m"]["good_road"] == pytest.approx(on["network_m"]) and 290 < on["network_m"] < 310
     assert on["latency_s"] is None  # the grid was built here
     _, (again,) = benchmark.benchmark("walk", config, cases, ["area"], output=tmp_path / "again", isolate=False, baselines=[saved],
@@ -419,7 +420,7 @@ def journey_setup(tmp_path, roads=()):
     area, config, cases, saved, route = walk_setup(tmp_path)
     first = area.settings
     area.settings = replace(first, buffer_m=400.)
-    area.write_layers(lakes=[area.lake], rivers=[])
+    area.write_layers(lakes=[area.lake], rivers=[], streams=[])
     area.settings = first
     area.write_road_tiles([(dra(1), [(X0 + 100, Y0 - 230), (X0 + 380, Y0 - 230), (X0 + 380, Y0 - 120),
                                      (X0 + 700, Y0 - 120), (X0 + 700, Y0 - 255)]),
@@ -458,7 +459,7 @@ def test_journey_benchmark_replays_every_journey_and_rescores_the_baseline(tmp_p
     walk_case, drive_case = records
     for record in records:
         assert record["error"] is None and record["status"] == "done", record["error"]
-        assert record["checks"] == {"replays_feasible": True, "max_replay_rel_diff": record["checks"]["max_replay_rel_diff"],
+        assert record["checks"] == {"replays_feasible": True, "water_feasible": True, "max_replay_rel_diff": record["checks"]["max_replay_rel_diff"],
                                     "walk_only_ge_primary": True, "conservative_ge_primary": True, "warm_equal": True}
         assert record["checks"]["max_replay_rel_diff"] < 1e-9
         assert set(record["journeys"]) == {"primary", "walk_only", "conservative"}

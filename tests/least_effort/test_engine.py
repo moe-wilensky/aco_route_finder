@@ -85,7 +85,7 @@ def _check_coverage(case, params, result):
     if result.stats["search_status"] != "optimal":
         assert result.coverage["unknown_cells_on_path"] is None
         return flags
-    unknown = sum(int(case.grid.mask[cell] == UNKNOWN) for cell in result.stats["cells"])
+    unknown = validation.replay_walk(case.grid, case.network, result.stats["states"], params).unknown_cells
     assert result.coverage["unknown_cells_on_path"] == unknown
     reasons = sum(flags.values()) + bool(unknown)
     assert result.status == ("incomplete_coverage" if reasons else "optimal") and len(result.warnings) == reasons
@@ -316,7 +316,7 @@ def _check_against_j0(case, params):
     for leg, check in zip(result.legs, replay.legs):
         assert leg.kind == "walk" and leg.effort_min == pytest.approx(check.effort_min, rel=1e-9, abs=1e-12)
         assert leg.length_m == pytest.approx(check.length_m, rel=1e-9)
-        assert (leg.sources, leg.water_crossings) == (check.sources, check.water_crossings)
+        assert leg.sources == check.sources
         assert leg.surfaces == pytest.approx(check.surfaces, rel=1e-9)
     for before, after in zip(result.legs, result.legs[1:]):
         assert before.on != after.on and before.coordinates[-1] == after.coordinates[0]  # shared transfer point
@@ -394,7 +394,7 @@ def test_the_bridge_carries_the_walk_over_the_river_and_has_no_connectors():
     deck = set(case.network.edges[bridge].ravel()) - set(case.network.edges[~bridge].ravel())
     assert deck and not deck & set(case.network.connectors[:, 0].tolist())
     assert [leg.on for leg in result.legs] == ["terrain", "network", "terrain"]
-    assert result.legs[1].sources == ["west", "bridge", "east"] and result.legs[1].water_crossings == 0
+    assert result.legs[1].sources == ["west", "bridge", "east"]
 
 
 def test_only_the_network_lets_the_coverage_flood_reach_a_gap_past_the_river():

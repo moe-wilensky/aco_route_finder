@@ -87,6 +87,11 @@ def walk(args, parser):
                 and isinstance(network_info["sources"], dict)
                 and all(isinstance(record, dict) for record in network_info["sources"].values())):
             raise ValueError(f"{info_path} is not a network's info (sources by name, and complete)")
+        # Likewise prepare_grid caches the grid's info (its obstacle sources) beside it.
+        beside = Path(args.grid).with_name("info.json")
+        grid_info = json.loads(beside.read_text()) if beside.exists() else None
+        if grid_info is not None and not isinstance(grid_info, dict):
+            raise ValueError(f"{beside} is not a grid's info")
     except (OSError, KeyError, ValueError) as exc:
         parser.error(f"cannot read --config/--grid/--network: {exc}")
     rows, cols = grid.shape
@@ -98,7 +103,7 @@ def walk(args, parser):
         cells.append(cell)
     try:
         result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search, network=network,
-                             network_info=network_info, fixed_area=args.fixed_area)
+                             network_info=network_info, fixed_area=args.fixed_area, grid_info=grid_info)
     except (RuntimeError, ValueError) as exc:  # native engine missing, or inputs outside its contract
         parser.error(str(exc))
     if args.output:

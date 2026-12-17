@@ -1,7 +1,7 @@
 // Pedestrian network over caller-owned arrays, and the graph the search walks.
 // Conventions match least_effort/contract.py (Network): nodes (V, 2) float64 in the grid's CRS, node_z (V,)
 // float64 with NaN for missing heights, edges (E, 2) int32 node indices walked both ways, edge_surface (E,)
-// int8 surface classes, edge_flags (E,) uint8 (1 bridge, 2 tunnel), connectors (C, 3) int32 rows of
+// int8 surface classes, edge_flags (E,) uint8 (kNetworkFlags), connectors (C, 3) int32 rows of
 // (node, row, col): a movement between the node and the centre of that cell.
 #pragma once
 
@@ -14,6 +14,9 @@
 #include "least_effort/terrain.hpp"
 
 namespace least_effort {
+
+// Network.edge_flags bits: 1 bridge, 2 tunnel, 32 assumed bridge (the search treats them alike).
+inline constexpr unsigned kNetworkFlags = 1u | 2u | 32u;
 
 struct NetworkView {
     const double* nodes = nullptr;

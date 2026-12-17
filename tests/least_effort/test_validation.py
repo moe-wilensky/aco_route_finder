@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from least_effort import effort, validation
-from least_effort.contract import BARRIER, BRIDGE, UNKNOWN, EffortParams, Network, TerrainGrid
+from least_effort.contract import ASSUMED_BRIDGE, BARRIER, BRIDGE, UNKNOWN, EffortParams, Network, TerrainGrid
 from least_effort.settings import Settings
 
 CELL = 10.
@@ -321,20 +321,15 @@ def test_a_connector_needs_its_node_in_the_cell_on_an_ordinary_edge_there_and_a_
     assert "centre" in fails(g, centred, [0, (1, 1)])
 
 
-def test_water_crossings_count_runs_of_ordinary_edges_over_barriers():
+def test_unknown_cells_under_network_edges_count_but_not_under_mapped_bridges():
     p = params()
     mask = np.zeros((3, 5), np.uint8)
-    mask[1, 1] = mask[1, 3] = BARRIER
-    nodes = ROAD_NODES + [(40., -13.), (47., -13.)]
-    edges = ROAD_EDGES + [(3, 4), (4, 5)]
-    road = net(nodes, edges)
-    walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, list(range(6)), p)
-    assert walk.legs[0].water_crossings == 2  # cells (1, 1) and (1, 3), with dry (1, 2) between
-    mask[1, 2] = BARRIER
-    walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, list(range(6)), p)
-    assert walk.legs[0].water_crossings == 1  # one run over three cells
-    bridged = net(nodes, edges, flags=[0, BRIDGE, BRIDGE, BRIDGE, 0])
-    assert validation.replay_walk(grid(np.zeros((3, 5)), mask), bridged, list(range(6)), p).legs[0].water_crossings == 0
+    mask[1, 1] = mask[1, 2] = UNKNOWN
+    states = list(range(len(ROAD_NODES)))
+    for flag, unknown in ((0, 2), (ASSUMED_BRIDGE, 2), (BRIDGE, 0)):
+        road = net(ROAD_NODES, ROAD_EDGES, flags=[flag] * len(ROAD_EDGES))
+        walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, states, p)
+        assert walk.unknown_cells == walk.legs[0].unknown_cells == unknown
 
 
 def test_unknown_cells_are_counted_once_across_legs_and_malformed_walks_are_errors():
@@ -343,7 +338,7 @@ def test_unknown_cells_are_counted_once_across_legs_and_malformed_walks_are_erro
     mask[1, 0] = mask[1, 2] = UNKNOWN
     road = net(ROAD_NODES, ROAD_EDGES)
     walk = validation.replay_walk(grid(np.zeros((3, 5)), mask), road, [(1, 0), 0, 1, 2, 3, (1, 2), (1, 3)], p)
-    assert walk.unknown_cells == 2 and [leg.unknown_cells for leg in walk.legs] == [1, 0, 1]
+    assert walk.unknown_cells == 2 and [leg.unknown_cells for leg in walk.legs] == [1, 2, 1]  # the road lies in both
     g = grid(np.zeros((3, 5)))
     with pytest.raises(ValueError, match="not in the network"):
         validation.replay_walk(g, road, [(1, 0), 7], p)

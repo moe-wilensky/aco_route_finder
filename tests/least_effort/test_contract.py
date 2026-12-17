@@ -49,7 +49,8 @@ def test_cell_and_centre_agree():
     (dict(edges=[[0, 1]], node_z=[1.]), "node_z"),
     (dict(edges=[[0, 1]], edge_surface=[4]), "SURFACES"),
     (dict(edges=[[0, 1]], edge_surface=[0, 0]), "edge_surface"),
-    (dict(edges=[[0, 1]], edge_flags=[4]), "BRIDGE"),
+    (dict(edges=[[0, 1]], edge_flags=[4]), "BRIDGE"),  # UNCERTAIN: a vehicle network's
+    (dict(edges=[[0, 1]], edge_flags=[64]), "BRIDGE"),
     (dict(edges=[[0, 1]], connectors=[[2, 0, 0]]), "existing nodes"),
     (dict(edges=[[0, 1]], connectors=[[0, -1, 0]]), "connectors"),
     (dict(edges=[[0, 1]], connectors=[[0, 0]]), "shape"),

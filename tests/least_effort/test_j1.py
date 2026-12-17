@@ -1,4 +1,5 @@
-"""Exact regression data captured from 9f285d9 before extracting the shared walking core."""
+"""Exact regression data captured from 9f285d9 before extracting the shared walking core. unknown_cells_on_path of
+rough_2 to rough_5_network is later (2026-12-17): the cells a path's network edges lie in count since then."""
 import json
 import math
 from pathlib import Path

@@ -19,6 +19,9 @@ Pure numpy/scipy; `least_effort.geodata` reads the sources (BC Digital Road Atla
 - Connectors: each non-bridge, non-tunnel edge entering a new cell (a line's first edge included) gives one
   connector between its first node and that cell; none closer than CONNECTOR_MIN_SHARE of a cell to the
   cell's centre.
+- Mapped water (`water`, a water.Water) is judged by each edge's own geometry, after the heights: an edge over
+  water that stops a walker keeps a BRIDGE flag (documented) or gets ASSUMED_BRIDGE (a drivable road), else it
+  is dropped like an edge at a blocked node. `crossings` lists what was found.
 """
 import math
 from dataclasses import dataclass, replace
@@ -27,7 +30,8 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 
-from .contract import BARRIER, BRIDGE, SURFACES, TUNNEL, Network
+from . import water as waters
+from .contract import ASSUMED_BRIDGE, BARRIER, BRIDGE, SURFACES, TUNNEL, UNKNOWN, Network
 from .validation import _bilinear
 
 # Vertices of different lines this close (m) are one junction; a line end this close to another line joins it.
@@ -85,13 +89,15 @@ def classify_osm(tags):
 
 @dataclass
 class Line:
-    """A mapped line in the grid's CRS. node_ids: the source's vertex ids (OSM node ids), one per point, or None."""
+    """A mapped line in the grid's CRS. node_ids: the source's vertex ids (OSM node ids), one per point, or None.
+    drivable: a road a car may use, uncertain ones included (its water crossings are assumed to have a bridge)."""
     source_id: str
     points: np.ndarray
     surface: int
     bridge: bool = False
     tunnel: bool = False
     node_ids: list | None = None
+    drivable: bool = False
 
     @property
     def special(self):
@@ -366,9 +372,46 @@ def _fill_outside(grid, outside):
     return replace(grid, elevation=elevation)
 
 
-def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
+def _judged(candidates, positions, grid, water, crossings):
+    """build's candidate edges with their verdict (water.judge) appended, the blocked ones None. Fills crossings:
+    `classes` (edges and metres per water.CLASSES name) and, per run of consecutive edges of one line, the
+    `blocked` ones and those on `assumed_bridges`: the line, the water (kind, name, magnitude), the midpoint of
+    the run's middle edge and the run's length."""
+    found = [k for k, candidate in enumerate(candidates) if candidate is not None]
+    edges = [candidates[k] for k in found]
+    a, b = (positions[[edge[i] for edge in edges]] if edges else np.zeros((0, 2)) for i in (1, 2))
+    classes, over = water.judge(a, b, [grid.mask[cell] == BARRIER for *_, cell in edges],
+                                [line.special for line, *_ in edges], [line.drivable for line, *_ in edges])
+    unknown = np.array([grid.mask[cell] == UNKNOWN for *_, cell in edges], bool)
+    classes[(classes == waters.DRY) & unknown] = waters.NOT_KNOWN
+    length = np.hypot(*(b - a).T)
+    crossings["classes"] = {name: {"edges": int((classes == k).sum()), "m": float(length[classes == k].sum())}
+                            for k, name in enumerate(waters.CLASSES)}
+    for key, wanted in (("blocked", waters.BLOCKED), ("assumed_bridges", waters.ASSUMED)):
+        runs = []
+        for i in np.flatnonzero(classes == wanted).tolist():
+            if runs and runs[-1][-1] == i - 1 and found[i - 1] == found[i] - 1:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        crossings[key] = []
+        for run in runs:
+            # The run's water: a named one before an unnamed one, then the largest magnitude.
+            item = max((water.items[over[i]] for i in run), key=lambda w: (w["name"] is not None, w["magnitude"] or 0))
+            middle = run[len(run) // 2]
+            crossings[key].append({"line": edges[middle][0].source_id} | item
+                                  | {"point": ((a[middle] + b[middle]) / 2).tolist(), "length_m": float(length[run].sum())})
+    out = [None] * len(candidates)
+    for k, edge, verdict in zip(found, edges, classes.tolist()):
+        out[k] = None if verdict == waters.BLOCKED else (*edge, verdict)
+    return out
+
+
+def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=None, crossings=None):
     """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
-    outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped)."""
+    outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped);
+    water: the water.Water that judges the edges (None: no edge is judged); crossings: a dict filled with what it
+    found (_judged)."""
     positions, blocked, sequences = topology(lines, grid, blocked_nodes=blocked_nodes)
 
     # Heights.
@@ -410,30 +453,41 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
     # Edges and connectors.
     source_ids, source_index = [], {}
     edges, surface, flags, sources, connectors = [], [], [], [], []
+    candidates = []  # (line, a, b, cell) of every edge walkers may use, None where a line starts or is interrupted
     for line, sequence in sequences:
-        source = source_index.setdefault(line.source_id, len(source_ids))
-        if source == len(source_ids):
+        if source_index.setdefault(line.source_id, len(source_ids)) == len(source_ids):
             source_ids.append(line.source_id)
-        flag = (BRIDGE if line.bridge else 0) | (TUNNEL if line.tunnel else 0)
-        previous = None
+        candidates.append(None)
         for a, b in zip(sequence, sequence[1:]):
             cell = _cell(grid, *((positions[a] + positions[b]) / 2))
-            if (blocked[a] or blocked[b] or math.hypot(*(positions[b] - positions[a])) < MERGE_M
-                    or (outside is not None and outside[cell])):
-                previous = None
-                continue
-            edges.append((a, b))
-            surface.append(line.surface)
-            flags.append(flag)
-            sources.append(source)
-            if flag:
-                previous = None
-                continue
-            if cell != previous:
-                centre = np.array(grid.centre(*cell))
-                if math.hypot(*(positions[a] - centre)) >= CONNECTOR_MIN_SHARE * grid.cell_m:
-                    connectors.append((a, *cell))
-            previous = cell
+            dropped = (blocked[a] or blocked[b] or math.hypot(*(positions[b] - positions[a])) < MERGE_M
+                       or (outside is not None and outside[cell]))
+            candidates.append(None if dropped else (line, a, b, cell))
+    if water is not None:
+        candidates = _judged(candidates, positions, grid, water, {} if crossings is None else crossings)
+    previous = None
+    for candidate in candidates:
+        if candidate is None:
+            previous = None
+            continue
+        line, a, b, cell, *verdict = candidate
+        flag = (BRIDGE if line.bridge else 0) | (TUNNEL if line.tunnel else 0)
+        if verdict == [waters.DOCUMENTED] and not flag:
+            flag = BRIDGE
+        elif verdict == [waters.ASSUMED]:
+            flag = ASSUMED_BRIDGE
+        edges.append((a, b))
+        surface.append(line.surface)
+        flags.append(flag)
+        sources.append(source_index[line.source_id])
+        if flag:
+            previous = None
+            continue
+        if cell != previous:
+            centre = np.array(grid.centre(*cell))
+            if math.hypot(*(positions[a] - centre)) >= CONNECTOR_MIN_SHARE * grid.cell_m:
+                connectors.append((a, *cell))
+        previous = cell
 
     # Keep the nodes edges use.
     edges = np.array(edges, np.int64).reshape(-1, 2)
@@ -446,25 +500,11 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None):
                    np.array(surface, np.int64), np.array(flags, np.int64), connectors)
 
 
-def info(network, grid, outside=None):
-    """Counts and lengths of a network on its grid: nodes, edges, connectors, km (horizontal) in all and by
-    surface class, bridges and tunnels, water_crossings (groups of joined non-bridge, non-tunnel edges in
-    BARRIER cells, not counting cells outside the search area: `outside` as in build) and their length,
-    edges_without_elevation."""
+def info(network):
+    """Counts and lengths of a network: nodes, edges, connectors, km (horizontal) in all and by surface class,
+    bridges (documented crossings included) and tunnels, edges_without_elevation."""
     a, b = network.edges.T
-    p, q = network.nodes[a], network.nodes[b]
-    horizontal = np.hypot(*(q - p).T) if len(a) else np.zeros(0)
-    middle = (p + q) / 2
-    cells = [_cell(grid, x, y) for x, y in middle]
-    special = network.edge_flags != 0
-    wet = (np.array([grid.mask[c] == BARRIER and (outside is None or not outside[c]) for c in cells], bool) & ~special
-           if cells else np.zeros(0, bool))
-    joins = _Joins()
-    for _ in range(len(network.nodes)):
-        joins.add()
-    for i in np.flatnonzero(wet):
-        joins.join(int(a[i]), int(b[i]))
-    crossings = {joins.root(int(a[i])) for i in np.flatnonzero(wet)}
+    horizontal = np.hypot(*(network.nodes[b] - network.nodes[a]).T) if len(a) else np.zeros(0)
     return {"nodes": len(network.nodes), "edges": len(network.edges), "connectors": len(network.connectors),
             "km": float(horizontal.sum() / 1000),
             "km_by_surface": {name: float(horizontal[network.edge_surface == k].sum() / 1000)
@@ -473,7 +513,6 @@ def info(network, grid, outside=None):
             "bridge_km": float(horizontal[network.edge_flags & BRIDGE != 0].sum() / 1000),
             "tunnel_edges": int((network.edge_flags & TUNNEL != 0).sum()),
             "tunnel_km": float(horizontal[network.edge_flags & TUNNEL != 0].sum() / 1000),
-            "water_crossings": len(crossings), "water_crossing_m": float(horizontal[wet].sum()),
             "edges_without_elevation": int((np.isnan(network.node_z[a]) | np.isnan(network.node_z[b])).sum())}
 
 

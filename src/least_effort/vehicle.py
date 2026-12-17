@@ -14,10 +14,13 @@ and hands `build` projected `RoadLine`s and `OsmData`.
 - A closed or unknown gate splits its line into two vertices at the gate's point: none join them across a
   closed gate, two zero-length edges flagged GATE_UNKNOWN and UNCERTAIN across an unknown one. An open gate
   changes nothing.
-- Stops: a vertex inside the grid on a road where a car may stop (not highway or arterial, bridge or tunnel)
+- Stops: a vertex inside the grid on a road where a car may stop (not highway or arterial, bridge or tunnel, nor
+  over water that stops a walker: documented parking neither)
   that a pedestrian node of the same line coincides with (within network.JOIN_M). Its parking is confirmed
   when one of those roads at the vertex is confirmed, else uncertain; documented parking (`attach`) is
   confirmed.
+- Water never stops a car: a road over water that would stop a walker, without evidence of a bridge, has one
+  assumed (edge flag ASSUMED_BRIDGE), with evidence it is flagged BRIDGE. Only edges inside the grid are judged: its water layers end there.
 """
 import math
 from dataclasses import dataclass, field
@@ -26,7 +29,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from . import network as networks
-from .contract import (BRIDGE, DIRECTION_ASSUMED, GATE_UNKNOWN, PARKING_CONFIRMED, PARKING_UNCERTAIN, TUNNEL,
+from . import water as waters
+from .contract import (ASSUMED_BRIDGE, BRIDGE, DIRECTION_ASSUMED, GATE_UNKNOWN, PARKING_CONFIRMED, PARKING_UNCERTAIN, TUNNEL,
                        UNCERTAIN, VehicleNetwork)
 from .settings import ROAD_CLASSES, ROAD_SURFACES, Drive
 
@@ -352,12 +356,12 @@ def _locate(positions, sequence, point):
     return (k, float(t[k])) if gap[k] <= networks.JOIN_M else None
 
 
-def build(lines, area, grid, ped, osm=None, settings=None):
+def build(lines, area, grid, ped, osm=None, settings=None, water=None):
     """The VehicleNetwork of `lines` (RoadLine) over `area` (xmin, ymin, xmax, ymax: the road area, the walk
     grid's box and more) with cell-boundary vertices inside `grid`, OSM attributes from `osm` (OsmData, None:
     none, every road two-way and DIRECTION_ASSUMED), and stops matched to the pedestrian network `ped` built
-    on `grid` (None: no stops). Documented parking becomes vertices listed in `parking` (see attach).
-    Returns (vehicle, info)."""
+    on `grid` (None: no stops). Documented parking becomes vertices listed in `parking` (see attach). water: the
+    water.Water that judges the edges inside the grid (None: none is judged). Returns (vehicle, info)."""
     settings = settings or Drive()
     transfers, counts = transfer_osm(lines, osm, settings) if osm is not None else ([Transfer() for _ in lines], {})
     kept = [(line, t) for line, t in zip(lines, transfers) if t.access != "denied"]
@@ -450,15 +454,30 @@ def build(lines, area, grid, ped, osm=None, settings=None):
         emit(a, b, line, flag, 0.)
         emit(b, a, line, flag, 0.)
 
-    edges = np.array(edges, np.int64).reshape(-1, 2)
+    edges, flags = np.array(edges, np.int64).reshape(-1, 2), np.array(flags, np.int64)
+    if water is not None and len(edges):
+        a, b = positions[edges[:, 0]], positions[edges[:, 1]]
+        xmin, ymin, xmax, ymax = networks._box(grid)
+        x, y = ((a + b) / 2).T
+        judged = np.flatnonzero((x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax) & (flags & GATE_UNKNOWN == 0))
+        verdicts, _ = water.judge(a[judged], b[judged], np.zeros(len(judged), bool),
+                                  flags[judged] & (BRIDGE | TUNNEL) != 0, np.ones(len(judged), bool))
+        flags[judged[verdicts == waters.ASSUMED]] |= ASSUMED_BRIDGE
+        flags[judged[verdicts == waters.DOCUMENTED]] |= BRIDGE
     used = np.unique(edges)
     index = np.full(len(positions), -1, np.int64)
     index[used] = np.arange(len(used))
     vehicle = VehicleNetwork(positions[used], index[edges], np.array(lengths), np.array(classes), np.array(surfaces),
-                             np.array(flags), source_ids, np.array(sources, np.int64), None,
+                             flags, source_ids, np.array(sources, np.int64), None,
                              np.array(sorted({int(index[v]) for v in parking if index[v] >= 0}), np.int64), area)
     ok_sources = {line.source_id for line, _ in kept if line.kind.stop_ok}
     vehicle.stops = _stops(vehicle, grid, ped, ok_sources)
+    if water is not None and len(used):  # a car does not stop on a bridge over water, known or assumed
+        x, y = vehicle.nodes.T
+        wet = (x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax)
+        wet[wet] = water.over(vehicle.nodes[wet])
+        vehicle.stops = vehicle.stops[~wet[vehicle.stops[:, 0]]]
+        vehicle.parking = vehicle.parking[~wet[vehicle.parking]]
     return vehicle, counts
 
 
@@ -633,15 +652,15 @@ def snap_destination(ped, point, snap_m, vehicle=None):
         return snap
     out, vertex = _split(vehicle, found[0], ped.nodes[node])
     at = np.flatnonzero(((out.edges == vertex).any(axis=1)) & (out.edge_sources == out.source_ids.index(sid))
-                        & (out.edge_flags & (GATE_UNKNOWN | BRIDGE | TUNNEL) == 0)
+                        & (out.edge_flags & (GATE_UNKNOWN | BRIDGE | TUNNEL | ASSUMED_BRIDGE) == 0)
                         & ~np.isin(out.edge_class, [ROAD_CLASSES.index(c) for c in NO_STOP_CLASSES]))
     snap.vehicle, snap.vertex = out, vertex
-    if not len(at):
-        return snap
     rows = out.stops.tolist()
     existing = [k for k, (v, n, _) in enumerate(rows) if v == vertex and n == node]
     if existing:
         snap.stop = existing[0]
+        return snap
+    if not len(at):
         return snap
     confirmed = bool((out.edge_flags[at] & UNCERTAIN == 0).any())
     rows.append((vertex, node, PARKING_CONFIRMED if confirmed else PARKING_UNCERTAIN))
@@ -652,7 +671,8 @@ def snap_destination(ped, point, snap_m, vehicle=None):
 
 def info(vehicle):
     """Counts and lengths: vertices, edges, km of road (each two-way road once) in all, by class, by surface and
-    uncertain, one-way and direction-assumed km, gates of unknown state, stops by parking class."""
+    uncertain, one-way and direction-assumed km, km on assumed bridges, gates of unknown state, stops by parking
+    class."""
     real = vehicle.edge_flags & GATE_UNKNOWN == 0
     a, b = vehicle.edges[:, 0], vehicle.edges[:, 1]
     reverse = {(int(p), int(q), int(s)) for p, q, s in zip(a, b, vehicle.edge_sources)}
@@ -665,6 +685,7 @@ def info(vehicle):
             "uncertain_km": float(weight[vehicle.edge_flags & UNCERTAIN != 0].sum()),
             "one_way_km": float(weight[~two_way & real].sum()),
             "direction_assumed_km": float(weight[vehicle.edge_flags & DIRECTION_ASSUMED != 0].sum()),
+            "assumed_bridge_km": float(weight[vehicle.edge_flags & ASSUMED_BRIDGE != 0].sum()),
             "unknown_gates": int((~real).sum() // 2),
             "stops": len(vehicle.stops),
             "confirmed_stops": int((vehicle.stops[:, 2] == PARKING_CONFIRMED).sum()) if len(vehicle.stops) else 0,

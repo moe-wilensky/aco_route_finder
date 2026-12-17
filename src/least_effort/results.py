@@ -4,7 +4,8 @@ start = goal, gives an empty FeatureCollection and a GPX without tracks).
 A journey (a Result with `totals`, from engine.journey) exports the primary journey and each comparison: its
 features carry `journey` (primary, walk_only, conservative) and a Point feature marks its parking; its GPX tracks
 are named "<journey> <n> <drive|walk on ...>" and its parking is a waypoint. effort_min is None without a proven
-walk or journey (infeasible, a limit)."""
+walk or journey (infeasible, a limit). A GeoJSON feature's `assumed_bridges` are [lon, lat] points; JSON keeps the
+legs' own CRS."""
 from dataclasses import asdict
 from xml.sax.saxutils import escape
 
@@ -53,10 +54,11 @@ def to_geojson(result: Result):
         tag = {} if name is None else {"journey": name}
         for i, (leg, points) in enumerate(zip(one.legs, _wgs84(one))):
             properties = tag | {"order": i, "kind": leg.kind, "on": leg.on, "effort_min": leg.effort_min,
-                                "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces}
+                                "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces,
+                                "assumed_bridges": [list(_transform(one).transform(*p)) for p in leg.assumed_bridges]}
             if leg.kind == "drive":
                 properties |= {"time_min": leg.time_min, "road_ids": leg.road_ids, "uncertain": leg.uncertain,
-                               "direction_assumed": leg.direction_assumed}
+                               "direction_assumed": leg.direction_assumed, "water_unchecked_m": leg.water_unchecked_m}
             features.append({"type": "Feature", "properties": properties,
                              "geometry": {"type": "LineString", "coordinates": [list(p) for p in points]}})
         if one.parking:

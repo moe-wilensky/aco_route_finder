@@ -449,10 +449,18 @@ class Area:
                                    "type": "FeatureCollection", "features": features})
 
     def write_layers(self, **features):
-        """Cache water layers for the area (name -> list of projected rings) as load_layers stores them."""
-        for name, rings in features.items():
-            geometry = [{"type": "Polygon", "coordinates": [[list(lonlat(x, y)) for x, y in ring]]} for ring in rings]
-            self._write_layer(name, [{"type": "Feature", "geometry": g, "properties": {}} for g in geometry])
+        """Cache water layers for the area (name -> list of projected rings; streams: (projected points, magnitude)
+        pairs) as load_layers stores them."""
+        for name, items in features.items():
+            if name == "streams":
+                self._write_layer(name, [{"type": "Feature", "properties": {"STREAM_MAGNITUDE": magnitude,
+                                                                            "GNIS_NAME": "Test Creek"},
+                                          "geometry": {"type": "LineString", "coordinates": [list(lonlat(x, y)) for x, y in points]}}
+                                         for points, magnitude in items])
+                continue
+            geometry = [{"type": "Polygon", "coordinates": [[list(lonlat(x, y)) for x, y in ring]]} for ring in items]
+            self._write_layer(name, [{"type": "Feature", "geometry": g, "properties": {"GNIS_NAME_1": f"Test {name}"}}
+                                     for g in geometry])
 
     def write_roads(self, roads, retrieved_at=1.):
         """Cache the Digital Road Atlas layer: (properties, projected points) pairs as LineStrings."""

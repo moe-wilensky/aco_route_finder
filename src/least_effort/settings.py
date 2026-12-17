@@ -188,7 +188,24 @@ class Area:
             raise ValueError("max_buffer_m must be finite and not negative")
 
 
-SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive, "area": Area}
+@dataclass
+class Water:
+    """Crossing mapped water (water.py)."""
+    # Streams of a smaller magnitude may be crossed on foot anywhere; from it up only on a bridge. River polygons
+    # count by the largest stream inside them, lakes always stop a walker.
+    max_foot_magnitude: float = 100.
+    # A mapped path stays open over the outline of a lake or river no deeper in than this (m): map error at the shore.
+    shore_m: float = 5.
+    # An OpenStreetMap bridge this near (m) documents the crossing of a mapped line.
+    bridge_match_m: float = 20.
+
+    def validate(self):
+        for name in ("max_foot_magnitude", "shore_m", "bridge_match_m"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and not negative")
+
+
+SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive, "area": Area, "water": Water}
 
 
 def _parse(key, value):
@@ -210,6 +227,7 @@ class Settings:
     network: Network = field(default_factory=Network)
     drive: Drive = field(default_factory=Drive)
     area: Area = field(default_factory=Area)
+    water: Water = field(default_factory=Water)
 
     def validate(self):
         self.effort.validate()
@@ -217,6 +235,7 @@ class Settings:
         self.network.validate()
         self.drive.validate()
         self.area.validate()
+        self.water.validate()
         return self
 
     def to_dict(self):

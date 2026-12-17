@@ -18,6 +18,13 @@ Outcome: an opt-in "least effort" mode in the existing app whose routes are feas
 3. **GPX.** Use `sample_routes/` for calibration, local only.
 4. **Order.** Correctness → live delivery → UI → terrain accuracy and calibration.
 
+Added while building A1 (same day):
+
+5. **Shore paths.** A mapped path stays open where it runs no more than 5 m (`[water] shore_m`) inside the mapped outline of a lake or river and crosses no stream that stops a walker. Open ground there stays blocked.
+6. **OSM tracks** (`highway=track`) count as drivable roads: an assumed bridge on foot, flagged.
+7. **Fords** are ignored: a mapped ford on water that stops a walker is an ordinary road crossing (assumed bridge, flagged) for walkers and cars.
+8. **The 20 m bridge rule** (`bridge_match_m`) holds for OSM trails as well as DRA lines. Each piece of the line over water must lie within 20 m of a mapped bridge.
+
 ### Please check when approving
 - **Your GPX note was cut off** at "assume any segments with speeds above,". I assume you meant above **12 km/h is not on foot**, the value `trip_modes.py` already uses. Correct me if not.
 - **Lakes stay blocked on foot.** A river polygon is judged by the largest stream magnitude inside it, and stays blocked if no magnitude is known.
@@ -125,7 +132,8 @@ End to end after Part C:
 Approved 2026-12-17. Update this list in the same commit as each step.
 
 - [x] **0** Preserve Phase 5–6 work. Done 2026-12-17, committed as it was: fresh native build, `ctest` 1/1, full suite with Chromium 1186 passed, without the native module 579 passed and 607 skipped. The commit that ticks this line is the revision later steps compare with.
-- [ ] **A1** Water · [ ] **A2** Exact endpoints · [ ] **A3** Evidence and exclusions · [ ] **A4** Gate
+- [x] **A1** Water. Done 2026-12-17. Offline journey gate in `.trail-planner/least-effort/benchmarks/a1-20261217/` against the saved J1 routes: every replay and every water check passed, nine of the ten cases kept their routes exactly, and 30 km changed as the rule requires (554.3 → 565.8 min). Its old walk crossed Woden Creek (191) and Koch Creek (300) over open ground; the new one crosses both on forest roads (Woden 278, Koch 273) with assumed bridges, and its road crossing of Burton Creek (499) is now flagged. Remote wilderness and remote drive-walk cannot change before A4: none of their water layers is cached. Checks: `ctest` 1/1, full suite with Chromium 1230 passed, without the native module 597 passed and 633 skipped.
+- [ ] **A2** Exact endpoints · [ ] **A3** Evidence and exclusions · [ ] **A4** Gate
 - [ ] **B1** Live routes · [ ] **B2** Result fields · [ ] **B3** Extra answers
 - [ ] **C1** Backend · [ ] **C2** Frontend · [ ] **C3** Compare · [ ] **C4** Gate
 - [ ] **D1** Fine terrain · [ ] **D2** Missing cases · [ ] **D3** Surfaces · [ ] **D4** Calibration
@@ -136,11 +144,16 @@ Open question, needed before D4: the GPX speed above which a segment is not on f
 Facts a new session needs:
 
 - Rebuild the native module after every C++ change and before testing (`.venv/bin/pip install ./src/least_effort_cpp`). The installed build matches step 0's sources.
-- The full suite takes about 14 min with the native module and 6 min without it. The test count in `AGENTS.md` (1140) is from before step 0.
+- The full suite takes about 14 min with the native module and 6 min without it. The test count is in `AGENTS.md`.
 - Full suite with Chromium: `PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-1208/*/chrome-headless-shell) .venv/bin/python -m pytest`
 - Without the native module, leaving it installed: `.venv/bin/python -c "import sys, pytest; sys.modules['least_effort_native'] = None; sys.exit(pytest.main(sys.argv[1:]))" tests`
 - Water data: streams carry `STREAM_MAGNITUDE`; river polygons do not, so take the largest magnitude of the streams that run inside them. `aco_router.geodata.LAYERS` already defines the `streams` layer.
-- OSM bridges: a pass over `.trail-planner/osm/extract.osm.pbf` for `bridge`/`ford` ways took 23 s.
-- The native module rejects edge flags above 3 (`src/least_effort_cpp/src/network.cpp`), so a new flag needs a C++ change too.
-- The December decisions on water crossings (unflagged edges stay walkable) are superseded by decision 1 above. The parking decision stands.
+- Water rules live in `src/least_effort/water.py` (the builder) and, independently, `validation.replay_water`. The OSM vehicle index is version 2 (`vehicle-v2`, 19,252 bridges and 5,174 cliffs; rebuilt from the kept extract in 214 s).
+- The native module accepts the edge flags `BRIDGE` 1, `TUNNEL` 2 and `ASSUMED_BRIDGE` 32 only (`network.hpp`, `kNetworkFlags`), so a new pedestrian flag needs a C++ change too.
+- The December decisions on water crossings (unflagged edges stay walkable) are superseded by decisions 1 and 5–8 above. The parking decision stands.
+- Assumed and documented bridges keep the terrain model's heights, so a crossing over a deep creek still pays for the dip.
+- A car does not stop over water that stops a walker, so not on an assumed or documented bridge, only on dry ground at its ends (the Phase 3 rule against stops on bridges, applied to the bridges A1 found).
+- When the streams are missing, a river polygon stays closed but the answer says so: `grid_info["rivers_unsized"]` makes the answer `incomplete_coverage`. Pass `grid_info` to `engine.walk` and `engine.journey`.
+- Water is judged on the walking grid only. The part of a drive outside it is reported (`water_unchecked_m`, with a warning), not judged.
+- No water layer (lakes, rivers, streams) is cached for remote wilderness, remote drive-walk and dense logging roads: their results stay `incomplete_coverage` and their walks have not changed yet. A4 fetches them.
 - Saved J1 routes to compare with: `.trail-planner/least-effort/benchmarks/strategies-20261215/4g/gate/` and `gate-dense/`.

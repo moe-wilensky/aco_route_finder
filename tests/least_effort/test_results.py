@@ -11,10 +11,11 @@ ALBERS_ORIGIN = (1_000_000.0, 0.0)
 
 def journey():
     return Result("optimal", "EPSG:3005", legs=[
-        Leg("drive", [ALBERS_ORIGIN, (1_000_100.0, 0.0)], effort_min=3.0, length_m=100.0),
+        Leg("drive", [ALBERS_ORIGIN, (1_000_100.0, 0.0)], effort_min=3.0, length_m=100.0,
+            assumed_bridges=[ALBERS_ORIGIN]),
         Leg("walk", [(1_000_100.0, 0.0), (1_000_100.0, 50.0)], effort_min=1.5, length_m=50.0),
         Leg("walk", [(1_000_100.0, 50.0), (1_000_100.0, 90.0)], effort_min=.5, length_m=40.0, on="network",
-            sources=["dra:7", "osm:way:9"], surfaces={"good_road": 30.0, "maintained_trail": 10.0}, water_crossings=1),
+            sources=["dra:7", "osm:way:9"], surfaces={"good_road": 30.0, "maintained_trail": 10.0}),
     ])
 
 
@@ -24,9 +25,10 @@ def test_json_keeps_leg_order_and_total():
         (0, "drive", "road"), (1, "walk", "terrain"), (2, "walk", "network")]
     assert out["effort_min"] == pytest.approx(5.)
     network = out["legs"][2]
-    assert (network["sources"], network["surfaces"], network["water_crossings"]) == (
-        ["dra:7", "osm:way:9"], {"good_road": 30.0, "maintained_trail": 10.0}, 1)
-    assert (out["legs"][1]["sources"], out["legs"][1]["surfaces"], out["legs"][1]["water_crossings"]) == ([], {}, 0)
+    assert (network["sources"], network["surfaces"]) == (
+        ["dra:7", "osm:way:9"], {"good_road": 30.0, "maintained_trail": 10.0})
+    assert (out["legs"][1]["sources"], out["legs"][1]["surfaces"]) == ([], {})
+    assert [leg["assumed_bridges"] for leg in out["legs"]] == [[ALBERS_ORIGIN], [], []]
 
 
 def test_geojson_is_wgs84_in_leg_order():
@@ -35,6 +37,8 @@ def test_geojson_is_wgs84_in_leg_order():
         ("drive", "road"), ("walk", "terrain"), ("walk", "network")]
     assert features[2]["properties"]["sources"] == ["dra:7", "osm:way:9"]
     assert features[2]["properties"]["surfaces"] == {"good_road": 30.0, "maintained_trail": 10.0}
+    (bridge,), *others = [f["properties"]["assumed_bridges"] for f in features]
+    assert bridge == pytest.approx([-126, 45]) and others == [[], []]
     lon, lat = features[0]["geometry"]["coordinates"][0]
     assert (lon, lat) == (pytest.approx(-126), pytest.approx(45))
     assert features[0]["geometry"]["coordinates"][-1] == features[1]["geometry"]["coordinates"][0]

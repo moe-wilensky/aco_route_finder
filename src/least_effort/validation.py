@@ -20,12 +20,16 @@ Lengths are along the ground (3D); grades are rise / horizontal run.
 
 replay_walk adds the network (see its docstring). It reads the network's nodes, heights and edges but
 not its connector list: a movement between a node and a cell is judged from the geometry alone.
+
+replay_water checks the walked and driven line against the raw water layers. It states the rules of `least_effort.water`
+again on points sampled along the line and shares no code with it.
 """
 import math
 from dataclasses import dataclass, field
 
 from . import effort
-from .contract import BARRIER, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED, POLICIES, SURFACES, UNCERTAIN, UNKNOWN
+from .contract import (ASSUMED_BRIDGE, BARRIER, BRIDGE, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED, POLICIES, SURFACES,
+                       TUNNEL, UNCERTAIN, UNKNOWN)
 
 NEIGHBOURS = {(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)} - {(0, 0)}
 
@@ -36,7 +40,8 @@ class Replay:
     then the grade's share, then the surface's, then the cross slope's. On an infeasible path
     effort_min is infinite and the other totals (unknown_cells too) cover the steps before the failing one.
     In replay_walk's legs, `cells` holds the leg's states, `on` is "terrain" or "network" and a network leg
-    has its `sources`, `surfaces` (metres along the ground by surface class) and `water_crossings`."""
+    has its `sources`, `surfaces` (metres along the ground by surface class) and `edges`; unknown_cells counts the
+    UNKNOWN cells its states and its edges off mapped bridges and tunnels lie in, each once."""
     feasible: bool
     cells: list
     effort_min: float = 0.
@@ -58,7 +63,7 @@ class Replay:
     on: str = "terrain"
     sources: list = field(default_factory=list)
     surfaces: dict = field(default_factory=dict)
-    water_crossings: int = 0
+    edges: list = field(default_factory=list)
 
 
 def _inside(grid, cell):
@@ -174,7 +179,7 @@ def _long_step(grid, a, b, params):
             return f"step {a} -> {b}: grade breaks the limit"
         parts.append(_movement(a, b, run, end-last, cross, params.off_network_factor, params))
         last = end
-    return {"parts": parts, "unknown": sum(int(grid.mask[c] == UNKNOWN) for c in inner)}
+    return {"parts": parts, "unknown": {c for c in inner if grid.mask[c] == UNKNOWN}}
 
 
 def _cell_step(grid, a, b, params):
@@ -207,7 +212,7 @@ def _movement(a, b, horizontal, rise, cross, surface, params):
 
 def _add(out, step):
     if "parts" in step:
-        out.unknown_cells += step["unknown"]
+        out.unknown_cells += len(step["unknown"])
         for part in step["parts"]:
             _add(out, part)
         return
@@ -326,15 +331,15 @@ def _connector_move(grid, network, cell, v, to_cell, params):
     return _movement(a, b, horizontal, rise, 0., params.off_network_factor, params)
 
 
-def _edge_wet(grid, network, e):
-    """An edge without a bridge or tunnel flag whose midpoint cell is a BARRIER."""
-    if network.edge_flags[e]:
-        return False
+def _edge_unknown(grid, network, e):
+    """The cell of an edge's midpoint when it is UNKNOWN and the edge is not on a mapped bridge or in a tunnel, else None."""
+    if network.edge_flags[e] & (BRIDGE | TUNNEL):
+        return None
     rows, cols = grid.shape
     x, y = (network.nodes[network.edges[e, 0]] + network.nodes[network.edges[e, 1]]) / 2
     row = min(max(math.floor((grid.origin_y - y) / grid.cell_m), 0), rows - 1)
     col = min(max(math.floor((x - grid.origin_x) / grid.cell_m), 0), cols - 1)
-    return grid.mask[row, col] == BARRIER
+    return (row, col) if grid.mask[row, col] == UNKNOWN else None
 
 
 def replay_walk(grid, network, states, params):
@@ -343,7 +348,7 @@ def replay_walk(grid, network, states, params):
     Movements: cell -> cell as replay; node -> node along the cheapest feasible edge joining them (both
     heights known, grade within the limits, the edge's surface factor, no cross slope); node <-> cell (a
     connector) as _connector_move, off-network surface, no cross slope. A start cell must be standable.
-    UNKNOWN cells on the path are counted."""
+    UNKNOWN cells the path passes are counted, each once (Replay; WalkReplay over every leg)."""
     states = [_state(s) for s in states]
     if not states:
         raise ValueError("a path needs at least one state")
@@ -362,6 +367,8 @@ def replay_walk(grid, network, states, params):
     if isinstance(states[0], tuple) and (blocked := _blocked(grid, states[0])):
         return fail(None, f"start cell {states[0]}: {blocked}")
     leg = None
+    unknown_at = lambda state: {state} if isinstance(state, tuple) and grid.mask[state] == UNKNOWN else set()
+    unknown = []  # per leg
     for k, (a, b) in enumerate(zip(states, states[1:])):
         cells = isinstance(a, tuple), isinstance(b, tuple)
         if all(cells):
@@ -376,27 +383,209 @@ def replay_walk(grid, network, states, params):
             return fail(k, move)
         on = "terrain" if any(cells) else "network"
         if leg is None or leg.on != on:
-            leg = Replay(feasible=True, cells=[a], on=on, unknown_cells=int(isinstance(a, tuple) and grid.mask[a] == UNKNOWN))
+            leg = Replay(feasible=True, cells=[a], on=on)
             out.legs.append(leg)
-            wet = False
+            unknown.append(unknown_at(a))
         leg.cells.append(b)
         _add(leg, move)
-        if isinstance(b, tuple):
-            leg.unknown_cells += int(grid.mask[b] == UNKNOWN)
+        unknown[-1] |= unknown_at(b) | move.get("unknown", set())
         if on == "network":
             e = move["edge"]
+            leg.edges.append(e)
+            unknown[-1] |= unknown_at(_edge_unknown(grid, network, e))
             source = int(network.edge_sources[e])
             if source >= 0 and network.source_ids[source] not in leg.sources:
                 leg.sources.append(network.source_ids[source])
             name = SURFACES[network.edge_surface[e]]
             leg.surfaces[name] = leg.surfaces.get(name, 0.) + math.hypot(move["horizontal_m"], move["rise_m"])
-            now = _edge_wet(grid, network, e)
-            leg.water_crossings += int(now and not wet)
-            wet = now
     out.effort_min = sum(leg.effort_min for leg in out.legs)
     out.length_m = sum(leg.length_m for leg in out.legs)
-    out.unknown_cells = (sum(leg.unknown_cells for leg in out.legs) if out.legs
-                         else int(isinstance(states[0], tuple) and grid.mask[states[0]] == UNKNOWN))
+    for leg, cells in zip(out.legs, unknown):
+        leg.unknown_cells = len(cells)
+    out.unknown_cells = len(set().union(unknown_at(states[0]), *unknown))
+    return out
+
+
+# --- Water: the route line against the raw layers ---
+
+WATER_SAMPLE_M = .5  # the line is sampled at least this densely
+WATER_SLACK_M = .5  # leeway on shore_m and bridge_match_m: samples and the builder's exact geometry differ by less
+
+
+@dataclass
+class WaterReplay:
+    """A walked and driven line checked against mapped water: assumed counts its assumed bridges."""
+    feasible: bool = True
+    assumed: int = 0
+    reason: str | None = None
+
+
+class _RawWater:
+    def __init__(self, layers, rules):
+        import numpy as np
+        import shapely
+        self.np, self.shapely, self.layers, self.rules = np, shapely, layers, rules
+        self.polygons = [("lake", p) for p in layers.lakes] + [("river", p) for p in layers.rivers]
+        self.bounds = np.array([p.bounds for _, p in self.polygons], float).reshape(-1, 4)
+        self.stream_bounds = np.array([s.bounds for s in layers.streams], float).reshape(-1, 4)
+        self.bridges = shapely.MultiLineString(list(layers.bridges)) if layers.bridges else None
+        self.stopping = {}
+
+    @staticmethod
+    def _near(bounds, box):
+        return ((bounds[:, 0] <= box[2]) & (bounds[:, 2] >= box[0]) & (bounds[:, 1] <= box[3]) & (bounds[:, 3] >= box[1])).nonzero()[0]
+
+    def _stops(self, i):
+        """Whether polygon i stops a walker: a lake, or a river unless a stream's magnitude inside it is known and
+        none reaches the limit."""
+        np, shapely = self.np, self.shapely
+        if i not in self.stopping:
+            kind, polygon = self.polygons[i]
+            largest = None
+            for s in self._near(self.stream_bounds, polygon.bounds) if kind == "river" else ():
+                stream, magnitude = self.layers.streams[s], float(self.layers.magnitudes[s])
+                if math.isnan(magnitude) or (largest is not None and magnitude <= largest):
+                    continue
+                n = max(1, math.ceil(stream.length / .1))
+                along = shapely.line_interpolate_point(stream, (np.arange(n) + .5) / n, normalized=True)
+                if shapely.contains(polygon, along).sum() * stream.length / n > 1.:  # more than a touch of its outline
+                    largest = magnitude
+            self.stopping[i] = largest is None or largest >= self.rules.max_foot_magnitude
+        return self.stopping[i]
+
+    def wet(self, points):
+        """Where the polyline's segments lie over water that stops a walker: (segment, depth from the outline, x, y)
+        rows, a stream's crossings at infinite depth."""
+        np, shapely = self.np, self.shapely
+        points = np.asarray(points, float)
+        if len(points) < 2:
+            return np.zeros((0, 4))
+        box = [*points.min(axis=0), *points.max(axis=0)]
+        steps = np.maximum(np.ceil(np.hypot(*np.diff(points, axis=0).T) / WATER_SAMPLE_M), 1).astype(int)
+        segment = np.repeat(np.arange(len(steps)), steps)
+        share = np.concatenate([(np.arange(n) + .5) / n for n in steps])
+        x, y = (points[segment] + share[:, None] * (points[segment + 1] - points[segment])).T
+        rows = []
+        for i in self._near(self.bounds, box):
+            polygon = self.polygons[i][1]
+            shapely.prepare(polygon)
+            hit = np.flatnonzero(shapely.contains_xy(polygon, x, y))
+            if len(hit) and self._stops(i):
+                depth = shapely.distance(shapely.points(x[hit], y[hit]), polygon.boundary)
+                rows.append(np.column_stack([segment[hit], depth, x[hit], y[hit]]))
+        segments = shapely.linestrings(np.stack([points[:-1], points[1:]], axis=1))
+        for i in self._near(self.stream_bounds, box):
+            if self.layers.magnitudes[i] < self.rules.max_foot_magnitude:
+                continue
+            stream = self.layers.streams[i]
+            shapely.prepare(stream)
+            for k in np.flatnonzero(shapely.intersects(stream, segments)):
+                for px, py in shapely.get_coordinates(shapely.intersection(segments[k], stream)):
+                    rows.append([[k, math.inf, px, py]])
+        return np.vstack(rows) if rows else np.zeros((0, 4))
+
+    def from_bridge(self, x, y):
+        return (self.shapely.distance(self.shapely.points(x, y), self.bridges) if self.bridges is not None
+                else self.np.full(len(x), math.inf))
+
+
+def replay_water(layers, lines, rules, grid, walk, legs, network=None, vehicle=None, drive=None):
+    """Check a replayed route against mapped water: layers (contract.WaterLayers) and lines ({source id: (mapped as a
+    bridge or tunnel, drivable)}) as the sources give them (geodata.water_evidence), rules a settings.Water; walk a
+    feasible WalkReplay on `grid` and `network`, drive a DriveReplay on `vehicle`, legs the result's.
+
+    Open ground may not touch water that stops a walker. A network edge may lie over it on a line mapped as a
+    bridge or tunnel, within shore_m of the outline (streams excepted), within bridge_match_m of a mapped bridge, or
+    flagged ASSUMED_BRIDGE on a drivable line; a driven edge inside the grid likewise. The flag may stand only
+    where none of the others holds (on it or, where an edge was split, on another part of it), and the legs must report a point on every run of such edges."""
+    import numpy as np
+    raw, out = _RawWater(layers, rules), WaterReplay()
+
+    def fail(reason):
+        out.feasible, out.reason = False, reason
+        return out
+
+    def uncovered(points, *slacks):
+        """Per slack, the segments of a polyline deeper in than shore_m with a part over the water too far from a bridge."""
+        wet = raw.wet(points)
+        gap = raw.from_bridge(wet[:, 2], wet[:, 3])
+        edge = wet[:, 0].astype(int)
+        return [set(edge[wet[:, 1] > rules.shore_m + slack].tolist()) & set(edge[gap > rules.bridge_match_m + slack].tolist())
+                for slack in slacks]
+
+    def beside(net, e):
+        """Whether a flagged edge of the same line in edge e's cell may need its flag: an edge (within one cell) split
+        at an endpoint or a parking place leaves the flag on all its parts, of which some may be dry."""
+        cell = lambda i: grid.cell(*net.nodes[net.edges[i]].mean(axis=0))
+        near = np.flatnonzero((net.edge_sources == net.edge_sources[e]) & (net.edge_flags & ASSUMED_BRIDGE != 0))
+        return any(cell(i) == cell(e) and uncovered(net.nodes[net.edges[i]], -WATER_SLACK_M)[0] for i in near)
+
+    def carried(points, net, edges, flags, structure, drivable, where):
+        """Why a run of edges of `net` (the network or the vehicle network) is not carried over the water, or None."""
+        needs, may = uncovered(points, WATER_SLACK_M, -WATER_SLACK_M)
+        for k, e in enumerate(edges):
+            assumed = bool(flags[k] & ASSUMED_BRIDGE)
+            if assumed and not drivable[k]:
+                return f"{where} edge {e}: a bridge is assumed on a line no car may use"
+            if assumed and (structure[k] or not (k in may or beside(net, e))):
+                return f"{where} edge {e}: a bridge is assumed where none is needed"
+            if k in needs and not (structure[k] or assumed):
+                return f"{where} edge {e} crosses water at {tuple(points[k])} without a known bridge"
+        return None
+
+    def reported(points, flags, leg, where):
+        """Why the leg's assumed_bridges are not one point on each run of flagged edges, or None."""
+        runs, last = [], None
+        for k, flag in enumerate(flags):
+            if flag & ASSUMED_BRIDGE:
+                if last != k - 1 or not runs:
+                    runs.append([])
+                runs[-1].append(k)
+                last = k
+        out.assumed += len(runs)
+        if len(runs) != len(leg.assumed_bridges):
+            return f"{where}: {len(leg.assumed_bridges)} assumed bridges reported, {len(runs)} crossed"
+        for run, point in zip(runs, leg.assumed_bridges):
+            if not any(raw.shapely.LineString(points[k:k + 2]).distance(raw.shapely.Point(point)) <= .01 for k in run):
+                return f"{where}: no assumed bridge at {tuple(point)}"
+        return None
+
+    walks = [leg for leg in legs if leg.kind == "walk"]
+    if len(walks) != len(walk.legs):
+        return fail(f"{len(walks)} walking legs reported, {len(walk.legs)} replayed")
+    for i, (replayed, leg) in enumerate(zip(walk.legs, walks)):
+        points = [grid.centre(*s) if isinstance(s, tuple) else tuple(map(float, network.nodes[s])) for s in replayed.cells]
+        if replayed.on == "terrain":
+            wet = raw.wet(points)
+            wet = wet[wet[:, 1] > .01]
+            if len(wet):
+                return fail(f"walking leg {i} crosses water on open ground at {tuple(wet[0, 2:])}")
+            continue
+        kinds = [lines[network.source_ids[network.edge_sources[e]]] for e in replayed.edges]
+        flags = network.edge_flags[replayed.edges]
+        if why := (carried(points, network, replayed.edges, flags, [k[0] for k in kinds], [k[1] for k in kinds], f"walking leg {i},")
+                   or reported(points, flags, leg, f"walking leg {i}")):
+            return fail(why)
+    driven = [leg for leg in legs if leg.kind == "drive"]
+    if drive is not None and driven:
+        points = [tuple(map(float, vehicle.nodes[v])) for v in drive.vertices]
+        flags = vehicle.edge_flags[drive.edges]
+        rows, cols = grid.shape
+        inside = []
+        for a, b in zip(points, points[1:]):
+            r, c = grid.cell((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            inside.append(0 <= r < rows and 0 <= c < cols)
+        # Outside the grid there are no water layers to judge by: such edges need nothing and may not be flagged.
+        # Nor do the zero-length edges through a gate.
+        judged = [within and a != b for within, a, b in zip(inside, points, points[1:])]
+        ids = [vehicle.source_ids[vehicle.edge_sources[e]] for e in drive.edges]
+        unknown = [sid for sid, within in zip(ids, judged) if within and sid not in lines]
+        if unknown:
+            return fail(f"driven road {unknown[0]} is not among the mapped lines to check it against")
+        structure = [not within or lines[sid][0] for sid, within in zip(ids, judged)]
+        if why := (carried(points, vehicle, drive.edges, flags, structure, np.ones(len(flags), bool), "driven")
+                   or reported(points, flags, driven[0], "the drive")):
+            return fail(why)
     return out
 
 

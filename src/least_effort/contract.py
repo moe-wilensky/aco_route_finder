@@ -24,12 +24,15 @@ OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
 STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
 # Surface classes of mapped roads and trails (Network.edge_surface indexes this; factors in settings.SURFACE_FACTORS).
 SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
-BRIDGE, TUNNEL = 1, 2  # Network.edge_flags bits
-# VehicleNetwork.edge_flags bits beyond BRIDGE and TUNNEL: UNCERTAIN (the conservative policy does not use the
+# Edge flag bits of both networks. ASSUMED_BRIDGE: over water that stops a walker, on a drivable road without
+# evidence of a bridge (water.py).
+BRIDGE, TUNNEL, ASSUMED_BRIDGE = 1, 2, 32
+NETWORK_FLAGS = BRIDGE | TUNNEL | ASSUMED_BRIDGE
+# VehicleNetwork.edge_flags bits beyond those: UNCERTAIN (the conservative policy does not use the
 # edge), DIRECTION_ASSUMED (two-way for want of a matched OSM way), GATE_UNKNOWN (the zero-length edge through a
 # gate of unknown state; also UNCERTAIN).
 UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN = 4, 8, 16
-ROAD_FLAGS = BRIDGE | TUNNEL | UNCERTAIN | DIRECTION_ASSUMED | GATE_UNKNOWN
+ROAD_FLAGS = NETWORK_FLAGS | UNCERTAIN | DIRECTION_ASSUMED | GATE_UNKNOWN
 PARKING_UNCERTAIN, PARKING_CONFIRMED = 0, 1  # VehicleNetwork.stops' parking class
 
 
@@ -129,9 +132,9 @@ class Network:
 
     nodes: (V, 2) float64 positions in the grid's CRS; node_z: (V,) float64 feature heights (smoothed DEM
     profile, NaN where missing). edges: (E, 2) node indices, undirected (walked both ways), each lying in one
-    closed grid cell; edge_surface: class index into SURFACES; edge_flags: BRIDGE and/or TUNNEL bits;
+    closed grid cell; edge_surface: class index into SURFACES; edge_flags: BRIDGE, TUNNEL, ASSUMED_BRIDGE bits;
     edge_sources: index into source_ids (-1: none). connectors: (C, 3) int32 rows of (node, row, col), a
-    movement between a node where a line enters a cell and that cell's centre (none on bridges or tunnels).
+    movement between a node where a line enters a cell and that cell's centre (none on flagged edges).
     """
     nodes: np.ndarray
     edges: np.ndarray
@@ -164,7 +167,9 @@ class Network:
         surface = np.zeros(n) if self.edge_surface is None else self.edge_surface
         self.edge_surface = _integers(surface, "edge_surface (SURFACES indices)", 0, len(SURFACES)).astype(np.int8)
         flags = np.zeros(n) if self.edge_flags is None else self.edge_flags
-        self.edge_flags = _integers(flags, "edge_flags (BRIDGE | TUNNEL)", 0, (BRIDGE | TUNNEL) + 1).astype(np.uint8)
+        self.edge_flags = _integers(flags, "edge_flags (BRIDGE | TUNNEL | ASSUMED_BRIDGE)", 0, NETWORK_FLAGS + 1).astype(np.uint8)
+        if np.any(self.edge_flags & ~np.uint8(NETWORK_FLAGS)):
+            raise ValueError("edge_flags may hold BRIDGE, TUNNEL and ASSUMED_BRIDGE only")
         for name in ("edge_sources", "edge_surface", "edge_flags"):
             if len(getattr(self, name)) != n:
                 raise ValueError(f"{name} must have one entry per edge")
@@ -190,13 +195,34 @@ class Network:
 
 
 @dataclass
+class WaterLayers:
+    """Mapped water as its sources give it, projected to the grid's CRS (geodata.water_layers): shapely lakes and
+    rivers (polygons), streams (lines) with their `magnitudes` (NaN: not given), OpenStreetMap `bridges` (lines);
+    `names` per lake, river and stream (None: unnamed). What stops a walker follows from settings.Water."""
+    lakes: list = field(default_factory=list)
+    rivers: list = field(default_factory=list)
+    streams: list = field(default_factory=list)
+    magnitudes: list = field(default_factory=list)
+    bridges: list = field(default_factory=list)
+    names: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if len(self.magnitudes) != len(self.streams):
+            raise ValueError("magnitudes must have one entry per stream")
+        self.names = {kind: list(self.names.get(kind) or [None] * len(getattr(self, kind)))
+                      for kind in ("lakes", "rivers", "streams")}
+        if any(len(names) != len(getattr(self, kind)) for kind, names in self.names.items()):
+            raise ValueError("names must have one entry per lake, river and stream")
+
+
+@dataclass
 class VehicleNetwork:
     """Roads a car may use (built by `least_effort.vehicle.build`), not clipped to the walk grid.
 
     nodes: (V, 2) float64 in the grid's CRS. edges: (E, 2) int32 (from, to), directed: a two-way road has an
     edge each way. length_m: horizontal CRS metres (the grid's scale factor is recorded, not applied);
     edge_class and edge_surface index ROAD_CLASSES and ROAD_SURFACES (speeds and effort fractions are run-time
-    tables, DriveParams); edge_flags: BRIDGE, TUNNEL, UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN bits;
+    tables, DriveParams); edge_flags: BRIDGE, TUNNEL, ASSUMED_BRIDGE, UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN bits;
     edge_sources: index into source_ids (-1: none). stops: (S, 3) int32 rows of (vertex, pedestrian node,
     PARKING_CONFIRMED or PARKING_UNCERTAIN): where a driver may leave the car for the pedestrian network.
     parking: vertices of documented parking (vehicle.attach makes them confirmed stops). area: the road area
@@ -415,11 +441,12 @@ LEG_ON = ("terrain", "network", "road")
 class Leg:
     """A stretch of the journey. A walk leg is `on` the terrain (cell steps and the connectors to and from the
     network) or `on` the network (mapped roads and trails); neighbouring legs share their transfer point.
-    A network leg names its `sources` (source ids, in the order walked), `surfaces` (metres along the
-    ground by SURFACES class) and `water_crossings` (runs of edges over BARRIER cells without a bridge or
-    tunnel flag). A drive leg is `on` the road: its length is horizontal (VehicleNetwork.length_m), `time_min`
+    A network leg names its `sources` (source ids, in the order walked) and `surfaces` (metres along the
+    ground by SURFACES class). Network and drive legs give their `assumed_bridges`: a point (x, y) per run of
+    edges flagged ASSUMED_BRIDGE (the middle of its middle edge). A drive leg is `on` the road: its length is horizontal (VehicleNetwork.length_m), `time_min`
     its driving minutes, `road_ids` the source ids driven (in order), `surfaces` metres by ROAD_SURFACES class,
-    `uncertain` and `direction_assumed` the runs [i, j] of coordinates (i to j) on edges with those flags."""
+    `uncertain` and `direction_assumed` the runs [i, j] of coordinates (i to j) on edges with those flags,
+    `water_unchecked_m` the metres outside the walk grid or in its UNKNOWN cells: water crossings not judged."""
     kind: str  # "walk" or "drive"
     coordinates: list  # [(x, y), ...] in the grid's CRS
     effort_min: float
@@ -427,11 +454,12 @@ class Leg:
     on: str | None = None  # default: "terrain" for a walk, "road" for a drive
     sources: list = field(default_factory=list)
     surfaces: dict = field(default_factory=dict)
-    water_crossings: int = 0
+    assumed_bridges: list = field(default_factory=list)
     time_min: float | None = None
     road_ids: list = field(default_factory=list)
     uncertain: list = field(default_factory=list)
     direction_assumed: list = field(default_factory=list)
+    water_unchecked_m: float = 0.
 
     def __post_init__(self):
         if self.kind not in ("walk", "drive"):

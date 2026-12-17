@@ -128,3 +128,23 @@ def test_the_index_is_built_once_from_the_kept_extract(tmp_path):
     assert info["ways"] == 2 and info["polygon"][0][1] is False and len(session.calls) == 1
     assert pbf.exists()  # kept for later rebuilds
     assert osm_vehicle.ensure_index(settings, session) == osm_vehicle.manifest(settings) and len(session.calls) == 1
+
+
+def test_the_index_keeps_bridges_of_any_path_and_cliffs(tmp_path):
+    settings = Settings(tmp_path / "work")
+    nodes = [(i, X0 + 100 * i, Y0 - 100, {}) for i in range(1, 4)]
+    tags = {1: {"highway": "footway", "bridge": "boardwalk"}, 2: {"highway": "track", "bridge": "yes", "ford": "yes"},
+            3: {"railway": "rail", "bridge": "yes"}, 4: {"highway": "proposed", "bridge": "yes"},
+            5: {"highway": "path", "bridge": "no"}, 6: {"natural": "cliff"}, 7: {"natural": "water"}}
+    write_extract(tmp_path / "x.osm.pbf", nodes, [(way, [1, 2, 3], t) for way, t in tags.items()])
+    info = osm_vehicle.build_index(tmp_path / "x.osm.pbf", settings, square(*lonlat(X0, Y0)))
+    assert (info["bridges"], info["cliffs"], info["ways"]) == (2, 1, 1)
+    loaded = osm_vehicle.load(settings, box(), fetch=False)
+    assert (len(loaded["bridges"]), len(loaded["cliffs"])) == (2, 1)
+    assert loaded["cliffs"][0][0] == pytest.approx(list(lonlat(X0 + 100, Y0 - 100)), abs=1e-7)
+    assert loaded["ways"][0]["tags"] == tags[2]
+    lon, lat = lonlat(X0 + 5000, Y0)
+    away = osm_vehicle.load(settings, (lon, lat, lon + .01, lat + .01), fetch=False)
+    assert away["bridges"] == away["cliffs"] == []
+    missing = osm_vehicle.load(Settings(tmp_path / "other"), box(), fetch=False)
+    assert missing["bridges"] == missing["cliffs"] == []

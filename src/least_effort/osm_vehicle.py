@@ -7,7 +7,10 @@ same lock, refused past max_download_gb):
 - drivable ways (`DRIVABLE` highway values, not area=yes) with the tags `vehicle.transfer_osm` reads (`WAY_KEYS`)
   and the barrier nodes on them (`BARRIER_KEYS`);
 - documented parking: amenity=parking nodes and closed ways (their centroid), not access private or no.
-  Multipolygon relations are not read.
+  Multipolygon relations are not read;
+- bridges: ways of any highway value (footways too, not proposed ones) with a bridge tag, the evidence for the water
+  crossings of mapped lines (`water`);
+- cliffs: natural=cliff ways, barriers off the mapped lines.
 
 Ways go into every `TILE_DEG` tile their box touches, parking points into the tile holding them, under
 `<work_dir>/least-effort/osm/vehicle-v{INDEX_VERSION}/`; the manifest (with the extract's boundary polygon,
@@ -26,12 +29,15 @@ import os
 import time
 from pathlib import Path
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 TILE_DEG = .1
 DRIVABLE = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street",
             "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link", "service", "track",
             "road")
-WAY_KEYS = ("highway", "oneway", "junction", "access", "motor_vehicle", "4wd_only")
+# ford is kept but not used: a mapped ford on a road is treated like any other crossing (the user's decision, 2026-12-17).
+WAY_KEYS = ("highway", "oneway", "junction", "access", "motor_vehicle", "4wd_only", "bridge", "tunnel", "ford")
+PROPOSED = ("proposed", "construction")  # highway values of ways that are not there yet
+LINES = ("bridges", "cliffs")  # records kept as geometry only
 BARRIER_KEYS = ("barrier", "access", "motor_vehicle", "locked")
 PARKING_DENIED = {"private", "no"}
 
@@ -79,13 +85,21 @@ def _centroid(ring):
     return ox + cx / (3 * a), oy + cy / (3 * a)
 
 
+def _lines(tags):
+    """Which LINES a way belongs to."""
+    if tags.get("bridge", "no") != "no" and tags.get("highway", PROPOSED[0]) not in PROPOSED:
+        yield "bridges"
+    if tags.get("natural") == "cliff":
+        yield "cliffs"
+
+
 def _parking(tags):
     return tags.get("amenity") == "parking" and tags.get("access") not in PARKING_DENIED
 
 
 def build_index(pbf, settings, polygon, cancelled=lambda: False, progress=lambda info: None):
-    """Index an .osm.pbf (or .osm) file: drivable ways with their barrier nodes and parking points into tiles,
-    then the manifest. Returns the manifest."""
+    """Index an .osm.pbf (or .osm) file: drivable ways with their barrier nodes, parking points, bridges and cliffs
+    into tiles, then the manifest. Returns the manifest."""
     import osmium
 
     from aco_router import geodata
@@ -93,9 +107,10 @@ def build_index(pbf, settings, polygon, cancelled=lambda: False, progress=lambda
     out.mkdir(parents=True, exist_ok=True)
     barriers, tiled = {}, {}
     count = ways = parking = 0
+    lines = dict.fromkeys(LINES, 0)
 
     def tile(key):
-        return tiled.setdefault(key, {"ways": [], "parking": []})
+        return tiled.setdefault(key, {"ways": [], "parking": []} | {name: [] for name in LINES})
 
     def park(object_id, lon, lat):
         nonlocal parking
@@ -104,7 +119,7 @@ def build_index(pbf, settings, polygon, cancelled=lambda: False, progress=lambda
         parking += 1
 
     processor = (osmium.FileProcessor(str(pbf), osmium.osm.NODE | osmium.osm.WAY).with_locations()
-                 .with_filter(osmium.filter.KeyFilter("highway", "barrier", "amenity")))
+                 .with_filter(osmium.filter.KeyFilter("highway", "barrier", "amenity", "natural")))
     for obj in processor:
         count += 1
         if count % 100_000 == 0:
@@ -127,10 +142,14 @@ def build_index(pbf, settings, polygon, cancelled=lambda: False, progress=lambda
         geometry = [[round(n.lon, 7), round(n.lat, 7)] for n in refs]
         if _parking(tags) and refs[0].ref == refs[-1].ref and len(refs) >= 4:
             park(f"way/{obj.id}", *_centroid(geometry))
-        if tags.get("highway") not in DRIVABLE or tags.get("area") == "yes":
-            continue
         lons, lats = [g[0] for g in geometry], [g[1] for g in geometry]
         box = (min(lons), min(lats), max(lons), max(lats))
+        for name in _lines(tags):
+            for key in tiles(*box):
+                tile(key)[name].append({"id": obj.id, "geometry": geometry, "box": box})
+            lines[name] += 1
+        if tags.get("highway") not in DRIVABLE or tags.get("area") == "yes":
+            continue
         record = {"id": obj.id, "tags": {k: tags[k] for k in WAY_KEYS if k in tags}, "geometry": geometry, "box": box,
                   "barriers": [[n.ref] + barriers[n.ref] for n in refs if n.ref in barriers]}
         for key in tiles(*box):
@@ -143,7 +162,7 @@ def build_index(pbf, settings, polygon, cancelled=lambda: False, progress=lambda
     header = osmium.io.Reader(str(pbf), osmium.osm.NOTHING).header()
     from aco_router import osm
     info = {"version": INDEX_VERSION, "source": osm.EXTRACT_URL, "name": osm.EXTRACT_NAME, "polygon": polygon,
-            "ways": ways, "parking": parking, "tiles": len(tiled),
+            "ways": ways, "parking": parking, **lines, "tiles": len(tiled),
             "osm_timestamp": header.get("osmosis_replication_timestamp") or None, "built_at": time.time()}
     geodata.atomic_json(out / "manifest.json", info)
     return info
@@ -179,15 +198,15 @@ def ensure_index(settings, session=None, cancelled=lambda: False, progress=lambd
 
 def load(settings, bounds, session=None, *, fetch=True, cancelled=lambda: False, progress=lambda info: None):
     """The indexed records within WGS84 `bounds` (west, south, east, north): {status, reason, ways (id, tags,
-    geometry [[lon, lat]], barriers [[node id, lon, lat, tags]]), parking ([[lon, lat]]), osm_timestamp,
-    built_at}. Bounds reaching beyond the extract's boundary are no gap: journeys do not go there (`boundary`).
+    geometry [[lon, lat]], barriers [[node id, lon, lat, tags]]), parking ([[lon, lat]]), bridges and cliffs (a
+    [[lon, lat]] geometry each), osm_timestamp, built_at}. Bounds reaching beyond the extract's boundary are no gap: journeys do not go there (`boundary`).
     Without an index: built first when fetch and online (ensure_index), else unavailable."""
     import requests
 
     from aco_router import geodata, osm
     west, south, east, north = bounds
     result = {"status": "unavailable", "source": osm.EXTRACT_URL, "attribution": osm.ATTRIBUTION, "ways": [],
-              "parking": []}
+              "parking": [], **{name: [] for name in LINES}}
     info = manifest(settings)
     if info is None:
         session = session or geodata.default_session()
@@ -211,6 +230,7 @@ def load(settings, bounds, session=None, *, fetch=True, cancelled=lambda: False,
         except (OSError, ValueError, RuntimeError) as exc:
             return result | {"reason": str(exc)}
     ways, parking, seen = [], [], set()
+    lines = {name: {} for name in LINES}
     for x, y in tiles(west, south, east, north):
         if cancelled():
             return result | {"reason": "OpenStreetMap road loading interrupted"}
@@ -225,5 +245,11 @@ def load(settings, bounds, session=None, *, fetch=True, cancelled=lambda: False,
             seen.add(r["id"])
             ways.append({k: r[k] for k in ("id", "tags", "geometry", "barriers")})
         parking += [[lon, lat] for _, lon, lat in records["parking"] if west <= lon <= east and south <= lat <= north]
+        for name, kept in lines.items():
+            for r in records[name]:
+                a, b, c, d = r["box"]
+                if not (c < west or a > east or d < south or b > north):
+                    kept[r["id"]] = r["geometry"]
     return result | {"status": "available", "reason": None, "ways": ways, "parking": parking,
+                     **{name: list(kept.values()) for name, kept in lines.items()},
                      "osm_timestamp": info.get("osm_timestamp"), "built_at": info["built_at"]}

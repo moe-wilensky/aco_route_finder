@@ -9,8 +9,8 @@ import numpy as np
 
 from . import settings as settings_module
 from . import vehicle as vehicles
-from .contract import (BARRIER, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, ROAD_SURFACES, SURFACES,
-                       UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
+from .contract import (ASSUMED_BRIDGE, BRIDGE, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, ROAD_SURFACES, SURFACES,
+                       TUNNEL, UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
                        VehicleNetwork)
 from .geodata import KNOWN
 from .network import edge_cell
@@ -46,7 +46,8 @@ def checksum(grid: TerrainGrid):
 
 
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
-         network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, _guidance="elevation"):
+         network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, grid_info: dict | None = None,
+         _guidance="elevation"):
     """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the configured terrain grid and, when
     given, a pedestrian `network` built on this grid (`network_info`: geodata.prepare_network's info, whose
     `sources` and `complete` say whether every source was loaded; without it the network counts as complete).
@@ -64,6 +65,8 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
     improvement. stats.seeds_settled counts seed entries evaluated while this comparison was open.
     fixed_area: the grid is the area the walk may use (a drawn polygon or bounds), so a walk outside it is
     not wanted: `grid_edge` is not judged (None) and no walk leaving the grid is considered.
+    grid_info: geodata.prepare_grid's info (None: every obstacle source is taken as loaded): with `rivers_unsized`
+    no answer is final (`incomplete_coverage`), and cliffs that were not loaded give a warning.
     """
     search = search or Search()
     search.validate()
@@ -84,7 +87,10 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
              "trace": out["trace"], "seeds_settled": out["seeds_settled"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
     legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"])
-    status, coverage, warnings = _coverage(grid, network, network_info, out, _crossed(grid, states), fixed_area)
+    status, coverage, warnings = _coverage(grid, network, network_info, out, _crossed(grid, net, states, out["edges"]),
+                                           fixed_area, grid_info=grid_info)
+    _report_water(legs, network_info, [grid.centre(*map(int, cell)) for cell in (source, goal)], out["status"],
+                  coverage, warnings)
     return Result(status, grid.crs, legs=legs, stats=stats, coverage=coverage, warnings=warnings)
 
 
@@ -102,15 +108,55 @@ def _sources(data, info):
     return sources, missing
 
 
-def _crossed(grid, states):
-    for i, cell in enumerate(states):
-        if isinstance(cell, tuple):
+def _crossed(grid, net, states, edges):
+    """The cells a path passes, each once: its own, those a long step passes, and those its network edges lie in
+    (not on mapped bridges and in tunnels). edges: the network edge of each movement."""
+    cells = {}
+    for i, state in enumerate(states):
+        if isinstance(state, tuple):
             if grid.directions == 16 and i and isinstance(states[i-1], tuple):
-                yield from grid.interior(states[i-1], cell)
-            yield cell
+                cells |= dict.fromkeys(grid.interior(states[i-1], state))
+            cells[state] = None
+        elif i and isinstance(states[i-1], int) and not net.edge_flags[edges[i-1]] & (BRIDGE | TUNNEL):
+            cells[edge_cell(net, grid, int(edges[i-1]))] = None
+    return list(cells)
 
 
-def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving=None):
+BLOCKED_NEAR_M = 1000.  # blocked crossings this close to a walk (or, without one, to the line between its ends) are named
+BLOCKED_NAMED = 3  # at most this many in the warning; coverage lists every one
+
+
+def _report_water(legs, network_info, ends, outcome, coverage, warnings):
+    """Adds what water means for a walk or journey to its coverage and warnings, without changing its status:
+    assumed bridges, metres of driving whose crossings were not judged, and the mapped paths near it dropped at
+    water without a known bridge (coverage["blocked_crossings"], nearest first; only with a network's info)."""
+    water = (network_info or {}).get("water") or {}
+    for kind, on in (("drive", "The drive"), ("walk", "The walk")):
+        count = sum(len(leg.assumed_bridges) for leg in legs if leg.kind == kind)
+        if count:
+            warnings.append(f"{on} crosses water on {count} assumed bridge{'s' * (count > 1)}: a drivable road, but "
+                            + ("no bridge is mapped there." if water.get("bridges_loaded", True) else
+                               "OpenStreetMap's bridges were not loaded to confirm it."))
+    unchecked = sum(leg.water_unchecked_m for leg in legs)
+    if unchecked:
+        warnings.append(f"Bridges on {unchecked / 1000:.1f} km of the drive were not checked (no water layers there).")
+    blocked = water.get("blocked")
+    if blocked is None or outcome == "limit":
+        return
+    lines = [leg.coordinates for leg in legs if leg.kind == "walk"] or [ends]
+    points = np.array([record["point"] for record in blocked], float).reshape(-1, 2)
+    gaps = np.min([vehicles._distances(points, line) for line in lines], axis=0) if len(points) else np.zeros(0)
+    near = [blocked[i] | {"distance_m": float(gaps[i])} for i in np.argsort(gaps, kind="stable") if gaps[i] <= BLOCKED_NEAR_M]
+    coverage["blocked_crossings"] = near
+    if near:
+        named = "; ".join(f"{r['line']} at {r['name'] or 'an unnamed ' + r['water']}"
+                          + (f" (stream magnitude {r['magnitude']})" if r["magnitude"] is not None else "")
+                          for r in near[:BLOCKED_NAMED])
+        more = f" and {len(near) - BLOCKED_NAMED} more" if len(near) > BLOCKED_NAMED else ""
+        warnings.append(f"Mapped paths nearby cross water without a known bridge and were not used there: {named}{more}.")
+
+
+def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving=None, grid_info=None):
     """(status, coverage, warnings) of a native walk's outcome (or a journey comparison's). grid_edge: for a
     proven walk the native flag (an edge cell or a boundary vertex close enough that a walk leaving the grid
     might be cheaper), for an infeasible search its edge_join (both ends reach the grid's edge); None otherwise
@@ -134,7 +180,8 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving
         coverage |= {"vehicle_sources": driving["sources"], "road_edge": road_edge, "growth": None}
     warnings = []
     if missing and out["status"] != "limit":
-        warnings.append(f"Network sources not loaded ({', '.join(missing)}): mapped roads or trails may be missing.")
+        warnings.append(f"Network sources not loaded ({', '.join(missing)}): mapped roads, trails or bridges may be "
+                        "missing.")
     if driving is not None and driving["missing"] and out["status"] != "limit":
         missing = missing + driving["missing"]
         warnings.append(f"Vehicle sources not loaded ({', '.join(driving['missing'])}): roads a car may use, gates "
@@ -163,6 +210,13 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving
                             "cannot be ruled out: widen the area.")
         if edge or missing or road_edge:
             status = "incomplete_coverage"
+    if (grid_info or {}).get("rivers_unsized") and out["status"] != "limit":
+        status = "incomplete_coverage"
+        warnings.append("Rivers of unknown size are closed because the streams were not loaded: a walk across one "
+                        "cannot be ruled out.")
+    if (grid_info or {}).get("cliffs", "available") not in KNOWN and out["status"] != "limit":
+        warnings.append("Mapped cliffs were not loaded: the walk may cross one." if walked else
+                        "Mapped cliffs were not loaded.")
     return status, coverage, warnings
 
 
@@ -177,7 +231,6 @@ def _legs(grid, net, states, dist, cumulative, edges):
         leg = Leg("walk", [point(s) for s in states[first:k + 1]], float(dist[first] - dist[k]),
                   float(cumulative[k] - cumulative[first]), on[first])
         if leg.on == "network":
-            wet = False
             for j in range(first, k):
                 e = int(edges[j])
                 source = net.edge_sources[e]
@@ -185,9 +238,7 @@ def _legs(grid, net, states, dist, cumulative, edges):
                     leg.sources.append(net.source_ids[source])
                 name = SURFACES[net.edge_surface[e]]
                 leg.surfaces[name] = leg.surfaces.get(name, 0.) + float(cumulative[j + 1] - cumulative[j])
-                now = not net.edge_flags[e] and grid.mask[edge_cell(net, grid, e)] == BARRIER
-                leg.water_crossings += int(now and not wet)
-                wet = now
+            leg.assumed_bridges = _assumed_bridges(leg.coordinates, net.edge_flags[edges[first:k]])
         legs.append(leg)
         first = k
     return legs
@@ -242,7 +293,24 @@ def _runs(flags):
     return runs
 
 
-def _drive_leg(vehicle, drive_, edges, vertex):
+def _assumed_bridges(points, flags):
+    """A point per run of edges flagged ASSUMED_BRIDGE: the middle of its middle edge (edge i joins points i, i + 1)."""
+    middles = [(i + j) // 2 for i, j in _runs([int(f) & ASSUMED_BRIDGE != 0 for f in flags])]
+    return [((points[m][0] + points[m + 1][0]) / 2, (points[m][1] + points[m + 1][1]) / 2) for m in middles]
+
+
+def _water_unchecked_m(grid, vehicle, edges):
+    """Metres of a drive whose water crossings were not judged: edges outside the grid, or in its UNKNOWN cells."""
+    rows, cols = grid.shape
+    total = 0.
+    for e in edges:
+        r, c = grid.cell(*(vehicle.nodes[vehicle.edges[e]].mean(axis=0)))
+        if not (0 <= r < rows and 0 <= c < cols) or grid.mask[r, c] == UNKNOWN:
+            total += float(vehicle.length_m[e])
+    return total
+
+
+def _drive_leg(grid, vehicle, drive_, edges, vertex):
     """The drive leg to `vertex` along `edges` (from drive_.start)."""
     vertices = [drive_.start] + [int(vehicle.edges[e, 1]) for e in edges]
     roads, surfaces = [], {}
@@ -253,10 +321,13 @@ def _drive_leg(vehicle, drive_, edges, vertex):
         name = ROAD_SURFACES[vehicle.edge_surface[e]]
         surfaces[name] = surfaces.get(name, 0.) + float(vehicle.length_m[e])
     flags = [int(vehicle.edge_flags[e]) for e in edges]
-    return Leg("drive", [tuple(map(float, vehicle.nodes[v])) for v in vertices], float(drive_.cost[vertex]),
+    points = [tuple(map(float, vehicle.nodes[v])) for v in vertices]
+    return Leg("drive", points, float(drive_.cost[vertex]),
                float(drive_.metres[vertex]), "road", surfaces=surfaces, time_min=float(drive_.minutes[vertex]),
                road_ids=roads, uncertain=_runs([f & UNCERTAIN != 0 for f in flags]),
-               direction_assumed=_runs([f & DIRECTION_ASSUMED != 0 for f in flags]))
+               direction_assumed=_runs([f & DIRECTION_ASSUMED != 0 for f in flags]),
+               assumed_bridges=_assumed_bridges(points, flags),
+               water_unchecked_m=_water_unchecked_m(grid, vehicle, edges))
 
 
 def road_edge(vehicle, drive_, params: DriveParams, walk_per_m, goal_xy, cost):
@@ -358,7 +429,7 @@ def outside_stops(grid, vehicle, drive_, params: DriveParams, policy, walk_per_m
 def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, vehicle: VehicleNetwork | None, origin,
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
             vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
-            *, _guidance="elevation", kept=None):
+            *, grid_info: dict | None = None, _guidance="elevation", kept=None):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -387,7 +458,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     walking search, after driving. An improvement in the trace does not imply a proven result.
     search: limits shared by the drives and the walking search (time_limit_s is one deadline over all of them).
     network_info, vehicle_info: the networks' info (their sources' status; None: taken as complete).
-    fixed_area: as walk's."""
+    fixed_area, grid_info: as walk's."""
     search = search or Search()
     search.validate()
     drive_settings = drive_settings or settings_module.Drive()
@@ -525,7 +596,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             if row is not None:
                 v, node, klass = (int(x) for x in vehicle.stops[row])
                 path = d.path_to(v)
-                legs.append(_drive_leg(vehicle, d, path, v))
+                legs.append(_drive_leg(grid, vehicle, d, path, v))
                 stats["drive_edges"] = path
                 parking = {"point": list(map(float, vehicle.nodes[v])), "penalty_min": dparams.parking_min,
                            "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain", "stop": row,
@@ -546,7 +617,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             driving = {"sources": vehicle_sources, "missing": vehicle_missing,
                        "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["coverage_cost"]), "outside": found}
         stats["coverage_check"] = check
-        status, coverage, warnings = _coverage(grid, network, network_info, c, _crossed(grid, states), fixed_area, driving)
+        crossed = _crossed(grid, net, states, c["edges"]) if walked else []
+        status, coverage, warnings = _coverage(grid, network, network_info, c, crossed, fixed_area, driving, grid_info)
+        _report_water(legs, network_info, [origin, goal_xy], c["status"], coverage, warnings)
         coverage_s += time.monotonic() - coverage_start
         if k == 0:
             primary_coverage_s = time.monotonic() - started

@@ -14,6 +14,7 @@ by a thread); the run records the hardware. Caches under the config's work_dir a
   terrain-only walk's path and the baseline's route (rasterised by `cells_from_points`) and measures that
   walk's zigzag excess: its horizontal length over that of `validation.simplify`'s path.
 """
+import dataclasses
 import datetime
 import json
 import multiprocessing
@@ -263,7 +264,7 @@ def _walk_summary(result, replay):
     record = {"legs": len(legs), "network_legs": sum(leg.on == "network" for leg in legs),
               "transfers": max(len(legs) - 1, 0), "length_m": sum(leg.length_m for leg in legs),
               "network_m": sum(leg.length_m for leg in legs if leg.on == "network"), "surfaces_m": surfaces,
-              "water_crossings": sum(leg.water_crossings for leg in legs),
+              "assumed_bridges": sum(len(leg.assumed_bridges) for leg in legs),
               "sources": len({source for leg in legs for source in leg.sources}), "replay": None}
     if replay is not None:
         effort = result.effort_min
@@ -292,10 +293,11 @@ def measure_walk(payload, name):
     with PeakRSS() as rss:
         began = time.monotonic()
         print(f"[{name}] preparing the grid at {payload['resolution_m']:g} m", flush=True)
-        grid, info = geodata.prepare_grid(settings, payload["resolution_m"], layer_settings)
+        grid, info = geodata.prepare_grid(settings, payload["resolution_m"], layer_settings, water_settings=effort.water)
         if info["lidar_share"] == 0 and payload["no_lidar_resolution_m"] != payload["resolution_m"]:
             print(f"[{name}] no LiDAR: preparing the grid at {payload['no_lidar_resolution_m']:g} m", flush=True)
-            grid, info = geodata.prepare_grid(settings, payload["no_lidar_resolution_m"], layer_settings)
+            grid, info = geodata.prepare_grid(settings, payload["no_lidar_resolution_m"], layer_settings,
+                                              water_settings=effort.water)
         prepared = time.monotonic()
         network = net = None
         failed = {}  # mode -> traceback: a failing mode keeps the others' walks
@@ -306,7 +308,7 @@ def measure_walk(payload, name):
                 for rebuild in (True, False):  # cold: from the sources; warm: from the cache
                     at = time.monotonic()
                     net, net_info = geodata.prepare_network(settings, grid, info, effort.network, layer_settings,
-                                                            rebuild=rebuild)
+                                                            rebuild=rebuild, water_settings=effort.water)
                     timed.append(time.monotonic() - at)
                 network = {"info": net_info, "cold_s": timed[0], "warm_s": timed[1]}
             except Exception:
@@ -319,7 +321,7 @@ def measure_walk(payload, name):
             try:
                 with PeakRSS() as walk_rss:
                     at = time.monotonic()
-                    result = engine.walk(grid, params, *info["endpoints"], effort.search, fixed_area=info["fixed_area"],
+                    result = engine.walk(grid, params, *info["endpoints"], effort.search, fixed_area=info["fixed_area"], grid_info=info,
                                          **({"network": net, "network_info": network["info"]} if mode == "on" else {}))
                     walk_s = time.monotonic() - at
             except Exception:
@@ -329,14 +331,19 @@ def measure_walk(payload, name):
         wall_s = time.monotonic() - began
     print(f"[{name}] replaying and re-scoring", flush=True)
     scored = time.monotonic()
+    evidence = None
     for mode, walk in list(walks.items()):
         result = walk.pop("result")
         try:
             walked = result.stats["search_status"] == "optimal"
             replay = (validation.replay_walk(grid, net if mode == "on" else None, result.stats["states"], params)
                       if walked else None)
-            walk.update(result=results.to_json(result), geojson=results.to_geojson(result),
-                        summary=_walk_summary(result, replay))
+            summary = _walk_summary(result, replay)
+            if replay is not None and replay.feasible:
+                evidence = evidence or geodata.water_evidence(settings, grid, layer_settings)
+                water = validation.replay_water(*evidence, effort.water, grid, replay, result.legs, net)
+                summary["replay"]["water"] = dataclasses.asdict(water)
+            walk.update(result=results.to_json(result), geojson=results.to_geojson(result), summary=summary)
         except Exception:
             failed[mode] = traceback.format_exc()
             del walks[mode]
@@ -405,6 +412,27 @@ def rescore_journey(grid, params, dparams, baseline):
             "effort_min": drive["effort_min"] + parking + walk_effort, "feasible": feasible}
 
 
+_evidence = {}  # grid cache key -> geodata.water_evidence, of the last grid only
+
+
+def journey_water(context, effort, replayed, legs, ped, vehicle):
+    """validation.replay_water of one replayed journey of geodata.journey's context (None for an infeasible replay, and
+    for a context without layer_settings: a synthetic grid, with no layers behind it),
+    against the cached layers its grid was built from (read once per grid)."""
+    from . import geodata, validation
+    if not replayed.feasible or "layer_settings" not in context:
+        return None
+    grid = context["grid"]
+    key = context["grid_info"]["cache_key"]
+    if key not in _evidence:
+        area = context["layer_settings"]
+        _evidence.clear()
+        _evidence[key] = geodata.water_evidence(area, grid, roads=geodata.road_tiles(
+            area, grid.crs, geodata.grid_box(grid), fetch=False))
+    return dataclasses.asdict(validation.replay_water(*_evidence[key], effort.water, grid, replayed.walk, legs, ped,
+                                                      vehicle, replayed.drive))
+
+
 def measure_journey(payload, name):
     """geodata.journey for one case in this process, twice: the first run (fetching what is not cached) and
     again on warm caches (latency); each journey of the first replayed by validation.replay_journey; the
@@ -449,13 +477,14 @@ def measure_journey(payload, name):
             replay = {"feasible": replayed.feasible, "reason": replayed.reason,
                       "effort_min": replayed.effort_min if replayed.feasible else None,
                       "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)
-                      if replayed.feasible else None}
+                      if replayed.feasible else None,
+                      "water": journey_water(context, effort, replayed, one.legs, ped, vehicle)}
         drive = one.stats.get("drive") or {}
         records[journey_name] = {
             "status": one.status, "search_status": one.stats["search_status"],
             "effort_min": one.effort_min if proven else None, "totals": one.totals, "parking": one.parking,
             "legs": [{"kind": leg.kind, "on": leg.on, "length_m": leg.length_m, "effort_min": leg.effort_min,
-                      "road_ids": leg.road_ids} for leg in one.legs],
+                      "road_ids": leg.road_ids, "assumed_bridges": leg.assumed_bridges} for leg in one.legs],
             "coverage": {k: v for k, v in one.coverage.items() if k != "growth"}, "warnings": one.warnings,
             "expanded": one.stats["expanded"], "peak_bytes": one.stats["peak_bytes"], "search_s": one.stats["runtime_s"],
             "drive_s": drive.get("runtime_s"), "drive_labels": drive.get("labels"),
@@ -606,6 +635,7 @@ def _journey_record(case, payload, outcome, root):
     ge = lambda name: None if primary is None or effort.get(name) is None else effort[name] >= primary
     replays = [j["replay"] for j in journeys.values() if j["replay"] is not None]
     checks = {"replays_feasible": all(r["feasible"] for r in replays) if replays else None,
+              "water_feasible": all(r["water"] and r["water"]["feasible"] for r in replays) if replays else None,
               "max_replay_rel_diff": max((r["rel_diff"] for r in replays if r["rel_diff"] is not None), default=None),
               "walk_only_ge_primary": ge("walk_only"), "conservative_ge_primary": ge("conservative"),
               "warm_equal": all(j["warm_equal"] for j in journeys.values()) if journeys else None}

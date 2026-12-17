@@ -506,6 +506,18 @@ void test_coverage() {
     const Graph inside(shore_view, exit, with_roads);
     r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 16), shore.at(20, 26), {}, &inside);
     check(r.status == Status::kOptimal && !r.grid_edge, "a road ending inside the grid");
+    flags[1] = 32;  // an assumed bridge carries a walk like any edge; other bits are not the pedestrian network's
+    const Graph assumed(shore_view, exit, with_roads);
+    r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 16), shore.at(20, 26), {}, &assumed);
+    check(r.status == Status::kOptimal, "an assumed bridge is accepted");
+    flags[1] = 4;
+    bool refused = false;
+    try {
+        const Graph unknown(shore_view, exit, with_roads);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "unknown edge flags are refused");
 
     Limits few;
     few.max_expansions = 3;
