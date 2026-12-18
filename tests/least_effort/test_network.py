@@ -291,3 +291,17 @@ def test_build_is_deterministic():
     for name in ("nodes", "node_z", "edges", "connectors"):
         np.testing.assert_array_equal(getattr(one, name), getattr(two, name))
     assert np.isfinite(one.node_z).all()
+
+
+def test_an_exclusion_cuts_lines_at_its_outline_and_drops_the_part_inside():
+    import shapely
+    from least_effort.exclusions import Exclusions
+    zone = Exclusions([shapely.box(42, 0, 67, 120)])  # x 42..67: no cell boundary there
+    net = build([line([(5, 55), (115, 55)], source="a"), line([(50, 15), (60, 15)], source="b")], grid(),
+                30., exclusions=zone)
+    assert len(nodes_at(net, (42, 55))) == 1 and len(nodes_at(net, (67, 55))) == 1
+    mid = net.nodes[net.edges].mean(axis=1)
+    assert not zone.inside(mid).any()
+    assert "b" not in [net.source_ids[k] for k in set(net.edge_sources.tolist())]  # wholly inside
+    lengths = np.hypot(*(net.nodes[net.edges[:, 1]] - net.nodes[net.edges[:, 0]]).T)
+    assert lengths.sum() == pytest.approx(110 - 25)

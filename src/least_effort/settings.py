@@ -3,6 +3,7 @@
 Independent of `aco_router.settings`; unknown sections and keys are rejected.
 """
 import configparser
+import json
 import math
 from dataclasses import asdict, dataclass, field, fields
 
@@ -50,6 +51,29 @@ def parse_curve(value):
         return tuple((float(x), float(y)) for x, y in value)
     except (TypeError, ValueError):
         raise ValueError(f"not a curve of x:y pairs: {value!r}") from None
+
+
+def parse_rings(value):
+    """Polygons as WGS84 rings: JSON text (as in the ini) or a list of rings, each at least three finite [lon, lat]
+    pairs in range, not crossing itself; returns a tuple of tuples of float pairs."""
+    import shapely
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError(f"exclusions must be a JSON list of [lon, lat] rings: {value!r}") from None
+    try:
+        rings = tuple(tuple((float(lon), float(lat)) for lon, lat in ring) for ring in value)
+    except (TypeError, ValueError):
+        raise ValueError("exclusions must be a list of rings of [lon, lat] pairs") from None
+    for ring in rings:
+        if len(ring) < 3 or not all(math.isfinite(v) for point in ring for v in point):
+            raise ValueError("an exclusion must have at least three finite [lon, lat] pairs")
+        if not all(-180 <= lon <= 180 and -90 <= lat <= 90 for lon, lat in ring):
+            raise ValueError("an exclusion lies outside WGS84 longitude and latitude")
+        if not shapely.Polygon(ring).is_valid:
+            raise ValueError("an exclusion must not cross itself")
+    return rings
 
 
 @dataclass
@@ -185,10 +209,16 @@ class Area:
     # An auto area (endpoints plus a buffer; not a drawn polygon or bounds) doubles its buffer while a journey
     # might be cheaper outside the walk grid (coverage grid_edge), up to max_buffer_m.
     max_buffer_m: float = 20000.
+    # Areas the user excludes (WGS84 [lon, lat] rings, JSON in the ini): a walk stands on no cell whose centre lies
+    # inside one, and mapped paths and roads are cut at their outlines (the part inside dropped). An endpoint inside
+    # one walks straight out to its outline. Excluded ground is not considered: it never makes an answer
+    # incomplete (the user's decisions, 2026-12-17).
+    exclusions: tuple = ()
 
     def validate(self):
         if not 0 <= self.max_buffer_m < math.inf:
             raise ValueError("max_buffer_m must be finite and not negative")
+        self.exclusions = parse_rings(self.exclusions)
 
 
 @dataclass
@@ -220,6 +250,8 @@ def _parse(key, value):
         return value
     if key == "enabled":
         return parse_bool(value)
+    if key == "exclusions":
+        return parse_rings(value)
     return float(value)
 
 

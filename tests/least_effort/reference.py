@@ -38,8 +38,8 @@ def _successors(grid, state, by_node, by_cell):
     return [s for s in out if validation._inside(grid, s)] + sorted(by_cell[state])
 
 
-def _cost(grid, network, a, b, params):
-    return validation.replay_walk(grid, network, [a, b], params).effort_min
+def _cost(grid, network, a, b, params, approach_grid=None):
+    return validation.replay_walk(grid, network, [a, b], params, approach_grid).effort_min
 
 
 def walk(grid, params, source, goal, network=None):
@@ -128,7 +128,7 @@ def _open(grid, network, state):
     return validation.replay(grid, [state], None).feasible
 
 
-def reverse(grid, params, goal, network=None):
+def reverse(grid, params, goal, network=None, approach_grid=None):
     """Least effort to the goal (a cell, or a node index) from every state that can reach it (a full Dijkstra
     over reversed movements; movements are symmetric as candidates, each costed in its own direction)."""
     goal = goal if isinstance(goal, int) else tuple(goal)
@@ -145,7 +145,7 @@ def reverse(grid, params, goal, network=None):
         for prev in _successors(grid, state, by_node, by_cell):
             if prev in done:
                 continue
-            step = _cost(grid, network, prev, state, params)
+            step = _cost(grid, network, prev, state, params, approach_grid)
             if cost + step < dist.get(prev, math.inf):
                 dist[prev] = cost + step
                 heapq.heappush(heap, (cost + step, key(prev), prev))
@@ -185,7 +185,7 @@ def coverage(grid, params, source, goal, network=None, flat=False):
     return seeded_coverage(grid, params, [(tuple(source), 0.)], goal, network, flat)
 
 
-def seeded_coverage(grid, params, seeds, goal, network=None, flat=False):
+def seeded_coverage(grid, params, seeds, goal, network=None, flat=False, approach_grid=None):
     """J0's coverage flags of a journey comparison, from the definitions: None without a journey; False when it
     costs 0 (nothing beats it); else with cost = the least access + dist over the seeds [(state, access)],
     L(p, x) = effort.Bound (flat: horizontal distance x min_effort_per_m, as Phase 2) with the network's
@@ -194,7 +194,7 @@ def seeded_coverage(grid, params, seeds, goal, network=None, flat=False):
     dist[v] + L_k(w) < cost; grid_edge: v is a cell on the grid's edge with dist[v] + (L_k(v) - cell_m x
     min_effort_per_m) < cost, or a node on its boundary with dist[v] + L_k(v) < cost."""
     seeds = [((s if isinstance(s, int) else tuple(s)), a) for s, a in seeds]
-    dist = reverse(grid, params, goal, network)
+    dist = reverse(grid, params, goal, network, approach_grid)
     reached = [a + dist[s] for s, a in seeds if s in dist]
     if not reached:
         return {"elevation_gap": None, "grid_edge": None}
@@ -236,7 +236,7 @@ def edge_join(grid, params, source, goal, network=None):
     return any(_edge(grid, network, s) for s in region) and any(_edge(grid, network, s) for s in flood)
 
 
-def _flood(grid, params, source, network, sources=None):
+def _flood(grid, params, source, network, sources=None, approach_grid=None):
     """The states the source (or each of `sources`) reaches over open movements and those closed only by missing
     elevation."""
     starts = [s if isinstance(s, int) else tuple(s) for s in (sources if sources is not None else [source])]
@@ -248,7 +248,8 @@ def _flood(grid, params, source, network, sources=None):
         for other in _successors(grid, state, by_node, by_cell):
             if other in seen:
                 continue
-            if math.isfinite(_cost(grid, network, state, other, params)) or _void_move(grid, network, state, other):
+            if (math.isfinite(_cost(grid, network, state, other, params, approach_grid))
+                    or _void_move(grid, network, state, other)):
                 seen.add(other)
                 todo.append(other)
     return seen
@@ -304,21 +305,22 @@ def drive(vehicle, params, start, policy="primary"):
     return arrival
 
 
-def seeded_gap(grid, params, seeds, goal, network=None):
+def seeded_gap(grid, params, seeds, goal, network=None, approach_grid=None):
     """coverage_gap for a comparison's seeds [(state, access)]: whether one of them would reach the goal if what
     lacks elevation were passable."""
     goal = goal if isinstance(goal, int) else tuple(goal)
-    return goal in _flood(grid, params, None, network, [s for s, _ in seeds])
+    return goal in _flood(grid, params, None, network, [s for s, _ in seeds], approach_grid)
 
 
-def seeded_edge_join(grid, params, seeds, goal, network=None):
+def seeded_edge_join(grid, params, seeds, goal, network=None, approach_grid=None):
     """edge_join for a comparison's seeds: the goal's region and the seeds' flood both hold an edge state."""
-    region = reverse(grid, params, goal, network)
-    flood = _flood(grid, params, None, network, [s for s, _ in seeds])
+    region = reverse(grid, params, goal, network, approach_grid)
+    flood = _flood(grid, params, None, network, [s for s, _ in seeds], approach_grid)
     return any(_edge(grid, network, s) for s in region) and any(_edge(grid, network, s) for s in flood)
 
 
-def journey(grid, params, network, vehicle, drive_params, policy, origin, moves, start, goal, access=None):
+def journey(grid, params, network, vehicle, drive_params, policy, origin, moves, start, goal, access=None, *,
+            exit=None, open_grid=None, approach_grid=None):
     """J0's journey: a forward `heapq` Dijkstra from the origin point's ways out (`moves`: (state, path) pairs, each
     costed by validation.replay_prefix; the infeasible ones dropped) and, when `policy` is given (None: walk only)
     and `start` is a vertex, the car's start (driving, at `access`: the walk to it) over walking states (cells and
@@ -328,7 +330,9 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, moves,
     vertex moves to its node for drive_params.parking_min when the stop is eligible (conservative: confirmed
     parking only); a walk never drives. Returns (cost, record): record {"drive": edges, "stop": row or None,
     "walk": states, "path": the origin's path or None} of the first state settled at the goal (a cell or a node
-    index); (inf, None) when none is."""
+    index); (inf, None) when none is. Exclusions (A3): `grid` bars their cells; an origin inside one walks
+    straight to `exit` on `open_grid` (the grid without them) and its moves are costed there from `exit`;
+    approach_grid: where the destination's approach edges are judged (replay_walk's)."""
     import itertools
     from least_effort.contract import PARKING_CONFIRMED
     goal = goal if isinstance(goal, int) else tuple(goal)
@@ -357,11 +361,16 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, moves,
         best[state], parent[state] = (cost,) + extra, came_from
         heapq.heappush(heap, (cost, next(counter), state))
 
+    out_walk = 0.
+    if exit is not None and tuple(exit) != tuple(origin):
+        leaving = validation.replay_straight(open_grid, network, origin, exit, params)
+        out_walk = leaving.effort_min if leaving.feasible else math.inf
     for state, path in moves:
         state = state if isinstance(state, int) else tuple(state)
-        way = validation.replay_prefix(grid, network, origin, path, state, params)
-        if way.feasible:
-            push(("w", state), way.effort_min, (), (None, ("origin", list(path))))
+        way = validation.replay_prefix(grid if exit is None else open_grid, network,
+                                       origin if exit is None else exit, path, state, params)
+        if way.feasible and math.isfinite(out_walk):
+            push(("w", state), out_walk + way.effort_min, (), (None, ("origin", list(path))))
     if policy is not None and start is not None and access is not None:
         push(key(int(start), 0., 0.), access, (0., 0.), None)
     while heap:
@@ -388,7 +397,7 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, moves,
         if state[0] == "w":
             here = state[1]
             for nxt in _successors(grid, here, by_node, by_cell):
-                push(("w", nxt), cost + _cost(grid, network, here, nxt, params), (), (state, None))
+                push(("w", nxt), cost + _cost(grid, network, here, nxt, params, approach_grid), (), (state, None))
             continue
         v = state[1]
         _, minutes, metres = best[state]
@@ -429,7 +438,8 @@ def road_edge(vehicle, drive_params, params, policy, start, goal_xy, cost, netwo
     return False
 
 
-def outside_stops(grid, params, network, vehicle, drive_params, policy, start, goal, cost, access=0.):
+def outside_stops(grid, params, network, vehicle, drive_params, policy, start, goal, cost, access=0.,
+                  approach_grid=None):
     """J0's verdict on parking outside the walk grid: from J0's drive and J0's reverse dist, whether some edge
     u -> v of a road where a car may stop (not highway or arterial, bridge, tunnel or a gate's; conservative:
     not UNCERTAIN) lying outside the grid's box (its midpoint), its tail reached at D(u), and some edge state e
@@ -439,7 +449,7 @@ def outside_stops(grid, params, network, vehicle, drive_params, policy, start, g
     from least_effort.contract import BRIDGE, GATE_UNKNOWN, ROAD_CLASSES, TUNNEL, UNCERTAIN
     from least_effort.vehicle import NO_STOP_CLASSES
     per_m = effort.min_effort_per_m(params, network is not None)
-    dist = reverse(grid, params, goal, network)
+    dist = reverse(grid, params, goal, network, approach_grid)
     rows, cols = grid.shape
     states = []
     for v, d in dist.items():

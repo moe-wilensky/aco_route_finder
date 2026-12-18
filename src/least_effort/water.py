@@ -55,6 +55,21 @@ def _meets(tree, edges):
     return e[hit], g[hit]
 
 
+def cut_params(a, b, points, min_m):
+    """The sorted parameters t in (0, 1) along a -> b of `points` on it, none within min_m of an end or of the
+    one before (the builders' cuts at an outline)."""
+    d = b - a
+    length = float(np.hypot(*d))
+    if not length > 0 or not len(points):
+        return np.zeros(0)
+    kept, last = [], 0.
+    for value in np.unique(np.clip((points - a) @ d / length ** 2, 0., 1.)):
+        if (value - last) * length > min_m and (1 - value) * length > min_m:
+            kept.append(value)
+            last = value
+    return np.array(kept)
+
+
 class Water:
     """The layers (contract.WaterLayers) sorted by whether they stop a walker under `settings` (settings.Water)."""
 
@@ -115,17 +130,7 @@ class Water:
             crossing = shapely.intersection(edges[i], shapely.boundary(self.polygons[k]))
             found.setdefault(i, []).append(shapely.get_coordinates(crossing))
         for i, points in found.items():
-            d = b[i] - a[i]
-            length = float(np.hypot(*d))
-            if not length > 0:
-                continue
-            t = np.unique(np.clip((np.concatenate(points) - a[i]) @ d / length ** 2, 0., 1.))
-            kept, last = [], 0.
-            for value in t:
-                if (value - last) * length > min_m and (1 - value) * length > min_m:
-                    kept.append(value)
-                    last = value
-            out[i] = np.array(kept)
+            out[i] = cut_params(a[i], b[i], np.concatenate(points), min_m)
         return out
 
     def over(self, points):

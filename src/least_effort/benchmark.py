@@ -362,9 +362,19 @@ def _snapped(context, effort):
     driving)."""
     from . import endpoints
     from .contract import EffortParams
-    return endpoints.prepare(context["grid"], EffortParams.from_settings(effort), context["network"],
+    grid, barred, exclusions = context["grid"], None, context.get("exclusions")
+    if exclusions:
+        grid, barred = exclusions.apply(grid)
+    return endpoints.prepare(grid, EffortParams.from_settings(effort), context["network"],
                              context["vehicle"], context["origin"], context["destination"], effort.drive,
-                             effort.network.endpoint_join_m, context.get("origin_road_id"))
+                             effort.network.endpoint_join_m, context.get("origin_road_id"), exclusions, barred)
+
+
+def replay_exclusions(context, journey):
+    """validation.replay_journey's exclusions and exit for a journey of geodata.journey (A3): the exclusions'
+    region and the origin's way out."""
+    exclusions = context.get("exclusions")
+    return {"exclusions": exclusions.region if exclusions else None, "exit": journey.stats.get("origin_exit")}
 
 
 def rescore_journey(grid, params, dparams, baseline):
@@ -468,7 +478,8 @@ def measure_journey(payload, name):
                                                  one.stats["states"], one.stats.get("drive_edges"),
                                                  start if one.stats.get("drive_edges") is not None else None,
                                                  one.stats.get("stop"), origin=context["origin"], goal=goal,
-                                                 path=one.stats.get("origin_path"))
+                                                 path=one.stats.get("origin_path"),
+                                                 **replay_exclusions(context, one))
             replay = {"feasible": replayed.feasible, "reason": replayed.reason,
                       "effort_min": replayed.effort_min if replayed.feasible else None,
                       "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)

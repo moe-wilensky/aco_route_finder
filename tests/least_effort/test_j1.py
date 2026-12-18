@@ -37,7 +37,7 @@ def results():
     for name, make in JOURNEY_FIXTURES.items():
         c = make()
         primary = engine.journey(c.grid, params, c.ped, c.vehicle, c.origin, c.destination,
-                                 settings.search, drive_settings=c.drive)
+                                 settings.search, drive_settings=c.drive, exclusions=c.exclusions)
         for policy, result in ({"primary": primary} | primary.comparisons).items():
             yield f"journey/{name}/{policy}", result
 

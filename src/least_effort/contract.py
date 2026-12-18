@@ -486,12 +486,14 @@ class Result:
     growth rounds; None until areas grow).
 
     Journeys (engine.journey) also carry `parking` (where the drive ends: `point`, `penalty_min`, `parking`
-    "confirmed" or "uncertain", `stop` (VehicleNetwork.stops row), `vertex`, `node`; None without a drive),
+    "confirmed" or "uncertain", `evidence` (what that rests on: documented, roadside_confirmed_road or
+    roadside_uncertain_road), `stop` (VehicleNetwork.stops row), `vertex`, `node`; None without a drive),
     `totals` (`driving_min`, `driving_km`, `effort` {`driving`, `parking`, `walking`}, `walk_m`), `endpoints`
     (endpoints.prepare's record: origin and destination with their cells, `destination_joins`/`origin_joins` (per
     line within reach: `line`, `status`, `offset_m`), `drive_only_stop`, `vehicle_access` (road, disabled,
     no_vehicle_network, no_road, no_access), `car_tried`, `car_start`, `origin_offset_m`, `origin_road`,
-    `vehicle_note`) and, on the primary journey, `comparisons`
+    `vehicle_note`, `origin_exit`/`destination_exit` (an endpoint inside an exclusion: exit, distance_m, status))
+    and, on the primary journey, `comparisons`
     ({"walk_only": Result, "conservative": Result})."""
     status: str
     crs: str

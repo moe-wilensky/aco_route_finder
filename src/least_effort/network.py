@@ -409,9 +409,10 @@ def _judged(candidates, positions, grid, water, crossings):
 
 def _shore_cuts(candidates, positions, z, water):
     """(candidates, positions, z) with each candidate edge cut where it crosses the outline of water that stops a
-    walker (water.Water.cuts), the new nodes appended with heights linear along the edge (the profile is
-    unchanged), so that a bridge flag covers only the part over the water and the dry approach stays ordinary
-    line (A1's leftover, settled in A2)."""
+    walker (water.Water.cuts; or of an exclusion, exclusions.Exclusions.cuts), the new nodes appended with heights
+    linear along the edge (the profile is unchanged), so that a bridge flag covers only the part over the water and
+    the dry approach stays ordinary line (A1's leftover, settled in A2); the part inside an exclusion is dropped
+    after (A3)."""
     found = [k for k, candidate in enumerate(candidates) if candidate is not None]
     if not found:
         return candidates, positions, z
@@ -438,11 +439,13 @@ def _shore_cuts(candidates, positions, z, water):
     return out, np.vstack([positions, np.array(extra)]), np.concatenate([z, heights])
 
 
-def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=None, crossings=None):
+def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=None, crossings=None,
+          exclusions=None):
     """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
     outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped);
     water: the water.Water that judges the edges (None: no edge is judged); crossings: a dict filled with what it
-    found (_judged)."""
+    found (_judged); exclusions: exclusions.Exclusions: lines are cut at their outlines and the parts inside dropped
+    (A3)."""
     positions, blocked, sequences = topology(lines, grid, blocked_nodes=blocked_nodes)
 
     # Heights.
@@ -497,6 +500,15 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=
     first_cut = len(positions)
     if water is not None:
         candidates, positions, z = _shore_cuts(candidates, positions, z, water)
+    excluded_cut = len(positions)
+    if exclusions:
+        candidates, positions, z = _shore_cuts(candidates, positions, z, exclusions)
+        found = [k for k, candidate in enumerate(candidates) if candidate is not None]
+        mids = [(positions[candidates[k][1]] + positions[candidates[k][2]]) / 2 for k in found]
+        for k, inside in zip(found, exclusions.inside(mids).tolist()):
+            if inside:
+                candidates[k] = None
+    if water is not None:
         candidates = _judged(candidates, positions, grid, water, {} if crossings is None else crossings)
     previous = None
     for candidate in candidates:
@@ -516,7 +528,8 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=
         if flag:
             previous = None
             continue
-        if cell != previous and a < first_cut:  # no connector where a line was cut at a shore
+        # No connector where a line was cut at a shore; where it leaves an exclusion it gets one.
+        if cell != previous and (a < first_cut or a >= excluded_cut):
             centre = np.array(grid.centre(*cell))
             if math.hypot(*(positions[a] - centre)) >= CONNECTOR_MIN_SHARE * grid.cell_m:
                 connectors.append((a, *cell))

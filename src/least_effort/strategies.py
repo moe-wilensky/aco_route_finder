@@ -49,7 +49,8 @@ def outcomes(result, context, effort):
             r = validation.replay_journey(context["grid"], ped, vehicle, params, drive, engine.POLICY[name],
                                           stats["states"], edges, start if edges is not None else None,
                                           stats.get("stop"), origin=context["origin"], goal=goal,
-                                          path=stats.get("origin_path"))
+                                          path=stats.get("origin_path"),
+                                          **benchmark.replay_exclusions(context, one))
             water = benchmark.journey_water(context, effort, r, one.legs, ped, vehicle)
             replay = {"unknown_cells_on_path": r.walk.unknown_cells if r.walk else 0, "feasible": r.feasible, "reason": r.reason,
                       "effort_min": r.effort_min if r.feasible else None, "water": water,
@@ -214,13 +215,15 @@ def repeated(context, effort, guidance, origins):
         args = (grid, params, context["network"], context["vehicle"], point, context["destination"],
                 effort.search, drive, context["network_info"], context["vehicle_info"],
                 context["grid_info"]["fixed_area"], road)
+        same = {"grid_info": context["grid_info"], "join_m": effort.network.endpoint_join_m,
+                "exclusions": context.get("exclusions"), "_guidance": guidance}
         began = time.monotonic()
-        result = engine.journey(*args, grid_info=context["grid_info"], _guidance=guidance, kept=kept)
+        result = engine.journey(*args, **same, kept=kept)
         duration = time.monotonic() - began
         current = context | {"origin": point, "origin_road_id": road}
         model = replace(effort, drive=drive)
         actual = outcomes(result, current, model)
-        fresh = outcomes(engine.journey(*args, grid_info=context["grid_info"], _guidance=guidance), current, model)
+        fresh = outcomes(engine.journey(*args, **same), current, model)
         queries.append({"origin": point, "parking_min": drive.parking_min, "journey_s": duration,
                         "journeys": actual, "fresh_equal": matches(actual, fresh) and matches(fresh, actual)})
     return {"queries": queries[:-1], "changed_preference": queries[-1],

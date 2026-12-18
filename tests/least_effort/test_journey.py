@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pytest
 import reference
+import shapely
 from fixtures import COVERAGE_FIXTURES, FIXTURES, JOURNEY_FIXTURES, grid, journey_drive
 
 from least_effort import effort, endpoints, engine, validation
@@ -25,33 +26,55 @@ def native():
     pytest.importorskip("least_effort_native")
 
 
+def walking_grid(case):
+    """The grid the search walks on: the case's, with the cells its exclusions hold barred (A3)."""
+    return case.exclusions.apply(case.grid)[0] if case.exclusions else case.grid
+
+
 def snapped(case, drive=None, **kw):
     """endpoints.prepare as engine.journey runs it: the networks with the destination's node, joins and stops and
     the car's start, the goal (a node index or a cell), the origin's ways out and the car's start vertex."""
     drive = drive or case.drive
-    return endpoints.prepare(case.grid, params(), case.ped, case.vehicle, case.origin, case.destination, drive,
-                             Settings().network.endpoint_join_m, **kw)
+    if case.exclusions:
+        g, barred = case.exclusions.apply(case.grid)
+        kw |= {"exclusions": case.exclusions, "barred": barred}
+    return endpoints.prepare(walking_grid(case), params(), case.ped, case.vehicle, case.origin, case.destination,
+                             drive, Settings().network.endpoint_join_m, **kw)
+
+
+def leaving(case, prepared):
+    """(the point the origin's ways start from, the replay's effort of the walk out to it, the grid those walks are
+    judged on): the origin itself on the walking grid, or its exit and the grid without exclusions (A3)."""
+    out = (prepared.endpoints.get("origin_exit") or {}).get("exit")
+    if out is None:
+        return case.origin, 0., walking_grid(case)
+    if tuple(out) == tuple(case.origin):
+        return case.origin, 0., case.grid
+    walk = validation.replay_straight(case.grid, prepared.network, case.origin, tuple(out), params())
+    assert walk.feasible, walk.reason
+    return tuple(out), walk.effort_min, case.grid
 
 
 def j0_access(case, prepared):
     """J0's cost of the walk from the origin to the car's start (the replay's straight walk), None without one."""
     if prepared.start is None:
         return None
-    walk = validation.replay_access(case.grid, prepared.network, case.origin,
-                                    prepared.vehicle.nodes[prepared.start], params())
+    start, out, g = leaving(case, prepared)
+    walk = validation.replay_access(g, prepared.network, start, prepared.vehicle.nodes[prepared.start], params())
     assert walk.feasible, walk.reason
-    return walk.effort_min
+    return out + walk.effort_min
 
 
 def j0_seeds(case, prepared, dparams, policy):
     """The comparison's walking starts with their access: the origin's ways out costed by the replay, and the stops
     from J0's drive plus J0's walk to the car."""
     seeds = []
+    start, out, g = leaving(case, prepared)
     for seed in prepared.seeds:
-        walk = validation.replay_prefix(case.grid, prepared.network, case.origin, seed.path, seed.state, params())
+        walk = validation.replay_prefix(g, prepared.network, start, seed.path, seed.state, params())
         assert walk.feasible, walk.reason
-        assert walk.effort_min == pytest.approx(seed.access, rel=1e-12, abs=1e-12)
-        seeds.append((seed.state, walk.effort_min))
+        assert out + walk.effort_min == pytest.approx(seed.access, rel=1e-12, abs=1e-12)
+        seeds.append((seed.state, out + walk.effort_min))
     if policy is None or prepared.start is None:
         return seeds
     reached = reference.drive(prepared.vehicle, dparams, prepared.start, policy)
@@ -64,7 +87,7 @@ def j0_seeds(case, prepared, dparams, policy):
 
 def run(case, **kw):
     return engine.journey(case.grid, params(), case.ped, case.vehicle, case.origin, case.destination,
-                          drive_settings=kw.pop("drive", case.drive), **kw)
+                          drive_settings=kw.pop("drive", case.drive), exclusions=case.exclusions, **kw)
 
 
 @pytest.mark.parametrize("name", JOURNEY_FIXTURES)
@@ -82,22 +105,27 @@ def check_journey(case, **kwargs):
     assert set(result.comparisons) == {"walk_only", "conservative"}
     goal_xy = tuple(ped.nodes[goal]) if isinstance(goal, int) else case.grid.centre(*goal)
     moves = [(seed.state, seed.path) for seed in prepared.seeds]
+    walking = walking_grid(case)
+    out = (prepared.endpoints.get("origin_exit") or {}).get("exit")
+    j0_exclusions = {"exit": out, "open_grid": case.grid,
+                     "approach_grid": case.grid if prepared.endpoints.get("destination_exit") else None}
     for journey, one in [("primary", result)] + list(result.comparisons.items()):
         policy = engine.POLICY[journey]
         drives = policy is not None and start is not None
-        cost, record = reference.journey(case.grid, p, ped, vehicle, dparams, policy if drives else None,
-                                         case.origin, moves, start, goal, j0_access(case, prepared))
+        cost, record = reference.journey(walking, p, ped, vehicle, dparams, policy if drives else None,
+                                         case.origin, moves, start, goal, j0_access(case, prepared), **j0_exclusions)
         seeds = j0_seeds(case, prepared, dparams, policy if drives else None)
         access = j0_access(case, prepared)
         road_edge = reference.road_edge(vehicle, dparams, p, policy, start, goal_xy, cost, access=access) if drives else None
-        outside = drives and reference.outside_stops(case.grid, p, ped, vehicle, dparams, policy, start, goal, cost,
-                                                     access)
+        outside = drives and reference.outside_stops(walking, p, ped, vehicle, dparams, policy, start, goal, cost,
+                                                     access, approach_grid=j0_exclusions["approach_grid"])
         assert one.coverage["road_edge"] == road_edge, journey
         assert one.coverage["vehicle_sources"] == ("given" if drives else "off") and one.coverage["growth"] is None
         assert one.stats["journey"] == journey
         if not math.isfinite(cost):  # exhausted: J0's verdicts on the comparison's seeds
-            gap = reference.seeded_gap(case.grid, p, seeds, goal, ped)
-            join = not gap and reference.seeded_edge_join(case.grid, p, seeds, goal, ped)
+            gap = reference.seeded_gap(walking, p, seeds, goal, ped, approach_grid=j0_exclusions["approach_grid"])
+            join = not gap and reference.seeded_edge_join(walking, p, seeds, goal, ped,
+                                                          approach_grid=j0_exclusions["approach_grid"])
             assert one.stats["search_status"] == ("exhausted_incomplete_coverage" if gap else "exhausted_infeasible")
             assert one.legs == [] and one.coverage["elevation_gap"] is None
             assert one.coverage["grid_edge"] == (True if join or outside else None if gap else False), journey
@@ -109,9 +137,16 @@ def check_journey(case, **kwargs):
         assert one.stats["search_status"] == "optimal"
         stop = one.stats["stop"]
         assert (stop is None) == (one.parking is None) == (not [leg for leg in one.legs if leg.kind == "drive"])
+        if stop is not None:  # what the parking rests on (A3)
+            vertex, _, klass = (int(x) for x in vehicle.stops[stop])
+            assert one.parking["evidence"] == ("documented" if vertex in vehicle.parking.tolist() else
+                                               "roadside_confirmed_road" if klass == PARKING_CONFIRMED else
+                                               "roadside_uncertain_road")
         replay = validation.replay_journey(case.grid, ped, vehicle, p, dparams, policy, one.stats["states"],
                                            one.stats.get("drive_edges"), start, stop, origin=case.origin, goal=goal,
-                                           path=one.stats["origin_path"])
+                                           path=one.stats["origin_path"],
+                                           exclusions=case.exclusions.region if case.exclusions else None,
+                                           exit=one.stats["origin_exit"])
         assert replay.feasible, replay.reason
         assert replay.effort_min == pytest.approx(one.effort_min, rel=1e-9, abs=1e-12)
         # The legs run from the requested origin to the requested destination, the walk to the car first.
@@ -126,7 +161,7 @@ def check_journey(case, **kwargs):
             assert [leg.kind for leg in one.legs][:2] == (["walk", "drive"] if prepared.access.length_m > 0 else
                                                           ["drive", "walk"][:len(one.legs)])
         # Coverage from the definitions: the seeds with J0's access, the elevation-aware bound, parking outside.
-        flags = reference.seeded_coverage(case.grid, p, seeds, goal, ped)
+        flags = reference.seeded_coverage(walking, p, seeds, goal, ped, approach_grid=j0_exclusions["approach_grid"])
         flags["grid_edge"] = flags["grid_edge"] or bool(outside)
         assert {k: one.coverage[k] for k in flags} == flags, journey
         unknown = one.coverage["unknown_cells_on_path"]
@@ -137,6 +172,46 @@ def check_journey(case, **kwargs):
             want = case.expect[journey]
             assert (drove == []) if want is None else (want in drove[0]), (journey, drove)
     expect = case.expect
+    if expect.get("excluded"):  # A3: no cell, path or road inside an exclusion; the walk out is reported
+        region = case.exclusions.region
+        for journey, one in [("primary", result)] + list(result.comparisons.items()):
+            centres = [case.grid.centre(*cell) for cell in one.stats["cells"]]
+            assert not any(shapely.contains_xy(region, *xy) for xy in centres), journey
+        barred = case.exclusions.apply(case.grid)[1]
+        ways = []  # the walks out and in: the only lines that run inside
+        for end in ("origin", "destination"):
+            point = getattr(case, end)
+            inside = bool(shapely.contains_xy(region, *point))
+            leaves = inside or bool(barred[case.grid.cell(*point)])  # its cell alone barred: leaves from there
+            assert (result.endpoints[f"{end}_exit"] is not None) is leaves
+            assert any(f"The {end} lies inside an excluded area" in w for w in result.warnings) is inside
+            if leaves:
+                out = result.endpoints[f"{end}_exit"]["exit"]
+                assert shapely.distance(shapely.boundary(region), shapely.Point(out)) < 1e-9 or not inside
+                ways.append(shapely.LineString([point, out]))
+            if end == "origin" and result.stats["search_status"] == "optimal":
+                assert (result.stats["origin_exit"] is not None) is leaves
+        for journey, one in [("primary", result)] + list(result.comparisons.items()):
+            for leg in one.legs:
+                for a, b in zip(leg.coordinates, leg.coordinates[1:]):
+                    line = shapely.LineString([a, b])
+                    stays_out = shapely.length(shapely.intersection(  # along the outline is not inside
+                        shapely.difference(line, shapely.buffer(shapely.boundary(region), 1e-6)), region)) <= 1e-6
+                    assert stays_out or any(shapely.distance(way, shapely.Point(a)) <= .01 and  # LINE_M
+                                            shapely.distance(way, shapely.Point(b)) <= .01 for way in ways), (
+                        journey, leg.kind, a, b)
+        if not case.drive.enabled:  # the walk the exclusions forbid: the replay refuses it
+            free = engine.journey(case.grid, params(), case.ped, case.vehicle, case.origin, case.destination,
+                                  drive_settings=case.drive)
+            free_net = endpoints.prepare(case.grid, p, case.ped, case.vehicle, case.origin, case.destination,
+                                         case.drive, Settings().network.endpoint_join_m).network
+            refused = validation.replay_journey(case.grid, free_net, vehicle, p, dparams, None, free.stats["states"],
+                                                origin=case.origin, goal=free.stats["states"][-1],
+                                                path=free.stats["origin_path"], exclusions=region)
+            assert not refused.feasible, refused
+    if "origin_joins" in expect:
+        assert [j["line"] for j in result.endpoints["origin_joins"] if j["status"] == "joined"] == expect[
+            "origin_joins"]
     if "origin_road" in expect:
         assert result.endpoints["origin_road"] == expect["origin_road"]
     if "vehicle_access" in expect:
@@ -144,6 +219,8 @@ def check_journey(case, **kwargs):
     if "destination_joins" in expect:
         assert [j["line"] for j in result.endpoints["destination_joins"] if j["status"] == "joined"] == expect[
             "destination_joins"]
+    if "evidence" in expect:
+        assert result.parking["evidence"] == expect["evidence"]
     if "parking_point" in expect:
         assert result.parking["point"] == pytest.approx(expect["parking_point"])
     if "drive_only" in expect:
@@ -446,3 +523,64 @@ def test_uniform16_journey_matches_j0(name):
     case.grid.directions = 16
     case.expect = {}  # stop selection can change with the graph
     check_journey(case)
+
+
+def test_the_replay_refuses_a_journey_through_an_exclusion_or_a_false_way_out():
+    native()
+    import shapely
+    case = JOURNEY_FIXTURES["competing"]()  # the primary drives road A by y = -1600
+    p, dparams = params(), DriveParams.from_drive(case.drive)
+    result = run(case)
+    prepared = snapped(case)
+    at = dict(origin=case.origin, goal=result.stats["states"][-1], path=result.stats["origin_path"])
+    args = (case.grid, prepared.network, prepared.vehicle, p, dparams, "primary", result.stats["states"],
+            result.stats["drive_edges"], prepared.start, result.stats["stop"])
+    assert validation.replay_journey(*args, **at).feasible
+    over_a = shapely.box(0, -1700, 400, -1500)
+    assert "runs inside an exclusion" in validation.replay_journey(*args, **at, exclusions=over_a).reason
+    around = shapely.box(0, -200, 40, -100)  # holds the origin (15, -145): its exit must be given, and be nearest
+    assert "no exit is given" in validation.replay_journey(*args, **at, exclusions=around).reason
+    assert "nearest point" in validation.replay_journey(*args, **at, exclusions=around, exit=(40., -145.)).reason
+    assert "outline" in validation.replay_journey(*args, **at, exclusions=around, exit=(20., -145.)).reason
+
+
+def test_an_origin_that_cannot_walk_out_of_its_exclusion_is_refused():
+    native()
+    from fixtures import journey_case
+    mask = np.zeros((15, 120), np.uint8)
+    mask[:, 35] = 1  # a river between the origin and the exclusion's nearest edge (x = 350)
+    case = journey_case([], origin=(372., -60.), destination=(605., -75.), spur=False, enabled=False, mask=mask,
+                        exclusions=[(350, -150, 450, -20)])
+    with pytest.raises(ValueError, match="cannot walk straight out"):
+        run(case)
+    blocked = journey_case([], origin=(205., -75.), destination=(362., -100.), spur=False, enabled=False, mask=mask,
+                           exclusions=[(350, -150, 450, -20)])  # the destination's way in crosses the river
+    result = run(blocked)
+    assert result.status == "infeasible"
+    assert any("cannot walk straight out" in w for w in result.warnings)
+
+
+def test_an_origin_whose_nearest_exclusion_edge_lies_outside_the_grid_is_refused():
+    from fixtures import journey_case
+    case = journey_case([], origin=(372., -140.), destination=(605., -75.), spur=False, enabled=False,
+                        exclusions=[(200, -200, 900, -20)])  # its nearest edge, y = -200, lies past the grid's
+    with pytest.raises(ValueError, match="outside the grid"):
+        run(case)
+
+
+def test_the_replay_judges_the_destinations_approach_walks_against_the_exclusions():
+    native()
+    from fixtures import journey_case
+    case = journey_case([], origin=(205., -75.), destination=(437., -100.), spur=False, enabled=False,
+                        exclusions=[(350, -150, 450, -20)])  # the destination walks in from x = 450, 13 m east
+    result = run(case)
+    prepared = snapped(case)
+    p, dparams = params(), DriveParams.from_drive(case.drive)
+    args = (case.grid, prepared.network, prepared.vehicle, p, dparams, None, result.stats["states"])
+    at = dict(origin=case.origin, goal=prepared.goal, path=result.stats["origin_path"], exit=None)
+    assert validation.replay_journey(*args, **at, exclusions=case.exclusions.region).feasible
+    # A lip east of the edge holding no cell centre, over the last metres of every join to the walk in's start
+    # (450, -100) from the cells east of it: refused.
+    lip = shapely.union(case.exclusions.region, shapely.box(450, -103, 454, -97))
+    refused = validation.replay_journey(*args, **at, exclusions=lip)
+    assert not refused.feasible and "runs inside an exclusion" in refused.reason

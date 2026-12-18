@@ -616,3 +616,63 @@ def test_a_fixed_area_never_grows_its_grid(tmp_path):
     result, context = geodata.journey(fixed, effort, 10, fetch=False)
     assert [r["buffer_m"] for r in context["rounds"]] == [None]
     assert result.comparisons["walk_only"].coverage["grid_edge"] is None and result.coverage["area"] == "fixed"
+
+
+def test_a_journey_keeps_out_of_the_users_exclusions(tmp_path):
+    pytest.importorskip("least_effort_native")
+    import shapely
+    from fixtures import X0, Y0, lonlat
+    from least_effort import benchmark, engine, validation
+    from least_effort.contract import DriveParams, EffortParams
+    area = _journey_area(tmp_path)
+    effort = _growing()
+    effort.area.max_buffer_m, effort.drive.max_road_margin_m = 200., 1000.  # one round
+    before, _ = geodata.journey(area.settings, effort, 10, fetch=False)
+    assert before.legs[1].road_ids == ["dra:1"]  # R1 north round the lake, by y = Y0 - 120
+    box = (X0 + 520, Y0 - 140, X0 + 560, Y0 - 100)  # over R1 there
+    corners = [lonlat(x, y) for x, y in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3]))]
+    effort.area.exclusions = (tuple(corners),)
+    result, context = geodata.journey(area.settings, effort, 10, fetch=False)
+    assert context["rounds"][0]["cache_hit"] == {"grid": True, "network": False, "vehicle": False}
+    region = context["exclusions"].region
+    vehicle, ped = context["vehicle"], context["network"]
+    assert not shapely.contains_xy(region, *vehicle.nodes[vehicle.edges].mean(axis=1).T).any()
+    assert not shapely.contains_xy(region, *ped.nodes[ped.edges].mean(axis=1).T).any()
+    params, dparams = EffortParams.from_settings(effort), DriveParams.from_drive(effort.drive)
+    prepared = benchmark._snapped(context, effort)
+    for name, one in ({"primary": result} | result.comparisons).items():
+        cells = [context["grid"].centre(*c) for c in one.stats["cells"]]
+        assert not any(shapely.contains_xy(region, *xy) for xy in cells), name
+        if one.stats["search_status"] != "optimal":
+            continue
+        edges = one.stats.get("drive_edges")
+        replay = validation.replay_journey(context["grid"], prepared.network, prepared.vehicle, params, dparams,
+                                           engine.POLICY[name], one.stats["states"], edges,
+                                           prepared.start if edges is not None else None, one.stats.get("stop"),
+                                           origin=context["origin"], goal=prepared.goal,
+                                           path=one.stats.get("origin_path"),
+                                           **benchmark.replay_exclusions(context, one))
+        assert replay.feasible, (name, replay.reason)
+        assert replay.effort_min == pytest.approx(one.effort_min, rel=1e-9)
+    assert result.effort_min > before.effort_min
+
+
+def test_a_reduced_journey_keeps_the_cells_of_an_exclusion_fine_so_an_origin_inside_walks_out(tmp_path):
+    pytest.importorskip("least_effort_native")
+    from fixtures import X0, Y0, lonlat
+    from least_effort.contract import INACTIVE
+    area = _journey_area(tmp_path)
+    area.settings = replace(area.settings, buffer_m=100.)
+    _grown_water(area, 100.)
+    effort = _growing()
+    effort.area.max_buffer_m, effort.drive.max_road_margin_m = 100., 1000.  # one round
+    box = (X0 + 230, Y0 - 280, X0 + 275, Y0 - 240)  # round the origin (X0 + 255, Y0 - 255), its north edge 15 m off
+    effort.area.exclusions = (tuple(lonlat(x, y) for x, y in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]),
+                                                             (box[0], box[3]))),)
+    result, context = geodata.journey(area.settings, effort, 2.5, fetch=False, terrain="summary8")
+    grid = context["grid"]
+    inside = context["exclusions"].cells(grid)
+    assert inside.any() and not (grid.movement[inside] == INACTIVE).any()
+    assert result.endpoints["origin_exit"]["status"] == "ok"
+    assert result.endpoints["origin_exit"]["distance_m"] == pytest.approx(15., abs=.5)
+    assert math.isfinite(result.effort_min)

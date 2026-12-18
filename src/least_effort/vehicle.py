@@ -356,12 +356,14 @@ def _locate(positions, sequence, point):
     return (k, float(t[k])) if gap[k] <= networks.JOIN_M else None
 
 
-def build(lines, area, grid, ped, osm=None, settings=None, water=None):
+def build(lines, area, grid, ped, osm=None, settings=None, water=None, exclusions=None):
     """The VehicleNetwork of `lines` (RoadLine) over `area` (xmin, ymin, xmax, ymax: the road area, the walk
     grid's box and more) with cell-boundary vertices inside `grid`, OSM attributes from `osm` (OsmData, None:
     none, every road two-way and DIRECTION_ASSUMED), and stops matched to the pedestrian network `ped` built
     on `grid` (None: no stops). Documented parking becomes vertices listed in `parking` (see attach). water: the
-    water.Water that judges the edges inside the grid (None: none is judged). Returns (vehicle, info)."""
+    water.Water that judges the edges inside the grid (None: none is judged). exclusions: exclusions.Exclusions:
+    roads are cut at their outlines and the parts inside dropped, with their gates and parking (A3). Returns
+    (vehicle, info)."""
     settings = settings or Drive()
     transfers, counts = transfer_osm(lines, osm, settings) if osm is not None else ([Transfer() for _ in lines], {})
     kept = [(line, t) for line, t in zip(lines, transfers) if t.access != "denied"]
@@ -417,6 +419,15 @@ def build(lines, area, grid, ped, osm=None, settings=None, water=None):
     positions = np.array(positions, np.float64).reshape(-1, 2)
     if water is not None:
         pieces, positions = _shore_cuts(pieces, positions, water)
+    barred = set()
+    if exclusions:
+        pieces, positions = _shore_cuts(pieces, positions, exclusions)
+        pairs = [(a, b) for _, piece in pieces for a, b in zip(piece, piece[1:])]
+        pairs += [(a, b) for a, b, _ in gate_edges]
+        if pairs:
+            ends = np.array(pairs)
+            inside = exclusions.inside((positions[ends[:, 0]] + positions[ends[:, 1]]) / 2)
+            barred = {pair for pair, out in zip(pairs, inside.tolist()) if out}
 
     # Directed edges.
     source_ids, source_index = [], {}
@@ -445,13 +456,15 @@ def build(lines, area, grid, ped, osm=None, settings=None, water=None):
         flag, direction = base_flags(line), by_line[id(line)].direction or "both"
         for a, b in zip(piece, piece[1:]):
             length = float(np.hypot(*(positions[b] - positions[a])))
-            if length < networks.MERGE_M:
+            if length < networks.MERGE_M or (a, b) in barred:
                 continue
             if direction in ("both", "forward"):
                 emit(a, b, line, flag, length)
             if direction in ("both", "backward"):
                 emit(b, a, line, flag, length)
     for a, b, line in gate_edges:
+        if (a, b) in barred:
+            continue
         flag = base_flags(line) | UNCERTAIN | GATE_UNKNOWN
         emit(a, b, line, flag, 0.)
         emit(b, a, line, flag, 0.)

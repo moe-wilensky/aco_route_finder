@@ -32,7 +32,7 @@ replay_water checks the walked and driven line against the raw water layers. It 
 again on points sampled along the line and shares no code with it.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import effort
 from .contract import (APPROACH, ASSUMED_BRIDGE, BARRIER, BRIDGE, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED,
@@ -249,13 +249,14 @@ class WalkReplay:
     """A path of cells and network nodes replayed: effort_min and length_m over every movement, legs (Replay,
     one per run of movements on the terrain or the network, as engine.walk splits them). On an infeasible
     path effort_min is infinite, legs is empty and failed_step indexes the movement from states[k] to
-    states[k + 1]."""
+    states[k + 1]. edges: every network edge walked, in order (a terrain leg's approach edges included)."""
     feasible: bool
     states: list
     effort_min: float = 0.
     length_m: float = 0.
     unknown_cells: int = 0
     legs: list = field(default_factory=list)
+    edges: list = field(default_factory=list)
     reason: str | None = None
     failed_step: int | None = None
 
@@ -279,9 +280,9 @@ def _node_z(network, v):
     return None if math.isnan(z) else z
 
 
-def _edge_move(grid, network, u, v, params):
+def _edge_move(grid, network, u, v, params, approach_grid=None):
     """The cheapest feasible edge u -> v (lowest index on ties) as a movement record with its `edge`, or why
-    none is."""
+    none is. approach_grid: the grid approach edges are judged on (default `grid`)."""
     import numpy as np
     ends = network.edges
     candidates = np.flatnonzero(((ends[:, 0] == u) & (ends[:, 1] == v)) | ((ends[:, 0] == v) & (ends[:, 1] == u)))
@@ -290,7 +291,7 @@ def _edge_move(grid, network, u, v, params):
     best, why = None, None
     for e in candidates.tolist():
         if network.edge_flags[e] & APPROACH:
-            move = _approach_move(grid, network, e, u, v, params)
+            move = _approach_move(grid if approach_grid is None else approach_grid, network, e, u, v, params)
             if isinstance(move, str):
                 why = why or move
             elif best is None or move["effort_min"] < best["effort_min"]:
@@ -588,8 +589,10 @@ def _edge_unknown(grid, network, e):
     return (row, col) if grid.mask[row, col] == UNKNOWN else None
 
 
-def replay_walk(grid, network, states, params):
+def replay_walk(grid, network, states, params, approach_grid=None):
     """Replay a path of states, each a cell (row, col) or a node index of `network` (None: cells only).
+    approach_grid: the grid the destination's approach edges are judged on (default `grid`; a destination inside
+    an exclusion: the grid without it).
 
     Movements: cell -> cell as replay; node -> node along the cheapest feasible edge joining them (both
     heights known, grade within the limits, the edge's surface factor, no cross slope); node <-> cell (a
@@ -624,7 +627,7 @@ def replay_walk(grid, network, states, params):
         elif any(cells):
             move = _connector_move(grid, network, b if cells[1] else a, a if cells[1] else b, cells[1], params)
         else:
-            move = _edge_move(grid, network, a, b, params)
+            move = _edge_move(grid, network, a, b, params, approach_grid)
         if isinstance(move, str):
             return fail(k, move)
         on = "terrain" if any(cells) or move.get("approach") else "network"
@@ -634,6 +637,8 @@ def replay_walk(grid, network, states, params):
             unknown.append(unknown_at(a))
         leg.cells.append(b)
         _add(leg, move)
+        if "edge" in move:
+            out.edges.append(move["edge"])
         unknown[-1] |= unknown_at(b) | move.get("unknown", set())
         if on == "network":
             e = move["edge"]
@@ -1105,20 +1110,100 @@ class JourneyReplay:
     origin: StraightReplay | None = None  # the walk from the origin to the car, or to the walk's first state
 
 
+def _excluded(grid, exclusions):
+    """(grid with every cell whose centre an exclusion holds made BARRIER, those cells): judged here with shapely
+    directly, not with the builder's exclusions module."""
+    import numpy as np
+    import shapely
+    rows, cols = grid.shape
+    x = grid.origin_x + (np.arange(cols) + .5) * grid.cell_m
+    y = grid.origin_y - (np.arange(rows) + .5) * grid.cell_m
+    inside = shapely.contains_xy(exclusions, *np.meshgrid(x, y))
+    mask = np.where(inside, BARRIER, grid.mask).astype(np.uint8)
+    movement = None if grid.movement_mask is None else np.where(inside, BARRIER, grid.movement_mask)
+    return replace(grid, mask=mask, movement_mask=movement), inside
+
+
+def _keep_out(exclusions):
+    """(the exclusions, their outline widened by STILL_RISE_M either side), both prepared, for _within."""
+    import shapely
+    rim = shapely.buffer(shapely.boundary(exclusions), STILL_RISE_M)
+    for geometry in (exclusions, rim):
+        shapely.prepare(geometry)
+    return exclusions, rim
+
+
+def _within(keep_out, a, b):
+    """Whether the segment a-b runs inside an exclusion: more than STILL_RISE_M of it in it and off its outline
+    (a line along the outline, or ending on it, a hair off by rounding, is not inside). keep_out: _keep_out's."""
+    import shapely
+    region, rim = keep_out
+    line = shapely.LineString([tuple(map(float, a)), tuple(map(float, b))])
+    if not shapely.intersects(region, line):
+        return False
+    return float(shapely.length(shapely.intersection(shapely.difference(line, rim), region))) > STILL_RISE_M
+
+
+def _inside_at(exclusions, grid, inside, point):
+    """Whether an endpoint lies inside an exclusion: in it, or its cell's centre is and that cell was standable."""
+    import shapely
+    cell = grid.cell(*point)
+    return bool(shapely.contains_xy(exclusions, *point)) or bool(
+        inside[cell] and grid.movement[cell] not in (BARRIER, INACTIVE))
+
+
 def replay_journey(grid, network, vehicle, params, drive_params, policy, states, drive_edges=None, start=None,
-                   stop=None, origin=None, goal=None, path=None):
+                   stop=None, origin=None, goal=None, path=None, exclusions=None, exit=None):
     """Replay a journey: with `origin` (the requested point) the walk from it to the car's start (replay_access;
     the start must lie on a road without a bridge or tunnel flag), the drive along `drive_edges` from vertex
     `start` (replay_drive under `policy`), the transfer at row `stop` of vehicle.stops (its vertex where the drive
     ends, its node the walk's first state, both at one point within TRANSFER_M; under the conservative policy its
     parking must be confirmed), charged drive_params.parking_min, then the walk of `states` (replay_walk).
     drive_edges None: a walk only, which with `origin` starts with the origin's way to its first state along
-    `path` (replay_prefix). The walk must end at `goal` (a cell or a node index) when given."""
+    `path` (replay_prefix). The walk must end at `goal` (a cell or a node index) when given.
+
+    exclusions (a shapely geometry in the grid's CRS, A3; `grid` is then the grid without them): no cell whose centre
+    they hold is stood on, and no mapped path or road walked or driven runs inside them, except that an endpoint
+    inside one (or on a cell one bars) walks straight to `exit` (origin; on the outline) or from the outline
+    (destination: its approach edges) and its own walks may cross those cells."""
     out = JourneyReplay(feasible=True)
 
     def fail(reason):
         out.feasible, out.reason, out.effort_min = False, reason, math.inf
         return out
+
+    open_grid = grid  # where an endpoint inside an exclusion walks
+    leaving = None
+    if exclusions is not None:
+        import shapely
+        grid, inside = _excluded(grid, exclusions)
+        keep_out = _keep_out(exclusions)
+        origin_in = origin is not None and _inside_at(exclusions, open_grid, inside, origin)
+        if origin is not None and origin_in != (exit is not None):
+            return fail(f"the origin {'lies' if origin_in else 'does not lie'} inside an exclusion but "
+                        f"{'no' if origin_in else 'an'} exit is given")
+        if exit is not None and origin is None:
+            return fail("an exit needs the origin")
+        if exit is not None and math.hypot(exit[0] - origin[0], exit[1] - origin[1]) > 0:
+            outline = shapely.boundary(exclusions)
+            if shapely.distance(outline, shapely.Point(*exit)) > 1e-6:
+                return fail(f"the origin's exit {tuple(exit)} does not lie on an exclusion's outline")
+            if math.dist(origin, exit) > shapely.distance(outline, shapely.Point(*origin)) + 1e-6:
+                return fail(f"the origin's exit {tuple(exit)} is not the outline's nearest point")
+            leaving = replay_straight(open_grid, network, origin, exit, params)
+            if not leaving.feasible:
+                return fail(f"walk out of the exclusion: {leaving.reason}")
+        last = _state(goal if goal is not None else states[-1]) if states else None
+        point = (grid.centre(*last) if isinstance(last, tuple) else network.nodes[last]) if last is not None else None
+        goal_in = point is not None and _inside_at(exclusions, open_grid, inside, point)
+        # The destination's walk in: from the outline's nearest point (none when only its cell is barred).
+        way_in = None
+        if goal_in and shapely.contains_xy(exclusions, *point):
+            near = shapely.get_coordinates(shapely.shortest_line(shapely.boundary(exclusions),
+                                                                 shapely.Point(*point)))[0]
+            way_in = shapely.LineString([tuple(map(float, near)), tuple(map(float, point))])
+    walk_grid = grid if exclusions is None or origin is None or exit is None else open_grid
+    start_from = origin if exit is None else tuple(exit)
 
     states = list(states)
     if not states:
@@ -1126,7 +1211,7 @@ def replay_journey(grid, network, vehicle, params, drive_params, policy, states,
     if goal is not None and _state(states[-1]) != _state(goal):
         return fail(f"the walk ends at {states[-1]}, not at the goal {goal}")
     if drive_edges is None and origin is not None:
-        out.origin = replay_prefix(grid, network, origin, path or [], states[0], params)
+        out.origin = replay_prefix(walk_grid, network, start_from, path or [], states[0], params)
         if not out.origin.feasible:
             return fail(f"walk from the origin: {out.origin.reason}")
     if drive_edges is not None and start is None:
@@ -1137,12 +1222,18 @@ def replay_journey(grid, network, vehicle, params, drive_params, policy, states,
             at = (vehicle.edges == int(start)).any(axis=1)
             if not (at & (vehicle.edge_flags & (BRIDGE | TUNNEL | ASSUMED_BRIDGE) == 0)).any():
                 return fail(f"walk to the car: its start {int(start)} is on no road without a bridge or tunnel")
-            out.origin = replay_access(grid, network, origin, tuple(map(float, vehicle.nodes[int(start)])), params)
+            out.origin = replay_access(walk_grid, network, start_from, tuple(map(float, vehicle.nodes[int(start)])),
+                                       params)
             if not out.origin.feasible:
                 return fail(f"walk to the car: {out.origin.reason}")
         out.drive = replay_drive(vehicle, drive_edges, drive_params, policy, start)
         if not out.drive.feasible:
             return fail(f"drive: {out.drive.reason}")
+        if exclusions is not None:
+            for e in drive_edges:
+                a, b = vehicle.nodes[vehicle.edges[int(e)]]
+                if _within(keep_out, a, b):
+                    return fail(f"drive: road edge {int(e)} runs inside an exclusion")
         end = out.drive.vertices[-1] if out.drive.vertices else int(start)
         if stop is None or not 0 <= stop < len(vehicle.stops):
             return fail(f"stop {stop} is not in the vehicle network")
@@ -1156,9 +1247,31 @@ def replay_journey(grid, network, vehicle, params, drive_params, policy, states,
         if policy == "conservative" and parking != PARKING_CONFIRMED:
             return fail(f"stop {stop}: its parking is not confirmed, which the conservative policy needs")
         out.parking_min = float(drive_params.parking_min)
-    out.walk = replay_walk(grid, network, states, params)
+    if exclusions is not None and out.origin is not None:  # after the walk out, the origin's walks stay out
+        for _, points, _ in out.origin.pieces:
+            if _within(keep_out, *points):
+                return fail(f"walk from the origin: {points} runs inside an exclusion")
+    if leaving is not None and out.origin is not None:  # the walk out first
+        joined = _summed([])
+        joined.effort_min = leaving.effort_min + out.origin.effort_min
+        joined.length_m = leaving.length_m + out.origin.length_m
+        joined.unknown_cells = leaving.unknown_cells + out.origin.unknown_cells
+        joined.pieces = leaving.pieces + out.origin.pieces
+        out.origin = joined
+    out.walk = replay_walk(grid, network, states, params,
+                           open_grid if exclusions is not None and goal_in else None)
     if not out.walk.feasible:
         return fail(f"walk: {out.walk.reason}")
+    if exclusions is not None:  # no edge runs inside one but those of the destination's walk in
+        for e in out.walk.edges:
+            a, b = network.nodes[network.edges[e]]
+            if not _within(keep_out, a, b):
+                continue
+            # The walk in may start on a mapped line within LINE_M of the outline point.
+            if not (network.edge_flags[e] & APPROACH and way_in is not None
+                    and shapely.distance(way_in, shapely.Point(*a)) <= LINE_M
+                    and shapely.distance(way_in, shapely.Point(*b)) <= LINE_M):
+                return fail(f"walk: edge {e} runs inside an exclusion")
     out.effort_min = ((out.origin.effort_min if out.origin else 0.) + (out.drive.effort_min if out.drive else 0.)
                       + out.parking_min + out.walk.effort_min)
     return out

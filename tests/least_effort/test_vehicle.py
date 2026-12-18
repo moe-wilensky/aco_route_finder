@@ -436,3 +436,19 @@ def test_insert_point_splits_one_edge_and_keeps_the_walk():
     with pytest.raises(ValueError):
         network.insert_point(walk, (14, -5), "dra:y")
     assert isinstance(out, Network)
+
+
+def test_an_exclusion_cuts_roads_at_its_outline_and_no_drive_enters_it():
+    native()
+    import shapely
+    from fixtures import road_line
+    from least_effort.exclusions import Exclusions
+    zone = Exclusions([shapely.box(400, -50, 600, 50)])
+    lines = [road_line("dra:A", [(0, 0), (1000, 0)]), road_line("dra:B", [(450, 10), (550, 10)])]
+    built, _ = vehicle.build(lines, (-1e4, -1e4, 1e4, 1e4), _far(), None, None, exclusions=zone)
+    vertex_at(built, (400, 0)), vertex_at(built, (600, 0))  # both ends of the cut exist
+    mid = built.nodes[built.edges].mean(axis=1)
+    assert not zone.inside(mid).any() and len(built.edges) == 4  # (0..400) and (600..1000), both ways
+    assert "dra:B" not in [built.source_ids[k] for k in set(built.edge_sources.tolist())]
+    drive = engine.drive(built, drive_params(), vertex_at(built, (0, 0)), "primary", Settings().search)
+    assert not np.isfinite(drive.cost[vertex_at(built, (1000, 0))])

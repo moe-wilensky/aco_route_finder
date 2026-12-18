@@ -42,6 +42,10 @@ def test_unknown_sections_and_keys_are_rejected():
     {"search": {"max_expansions": 1e30}},
     {"effort": {"off_network_factor": "nan"}},
     {"search": {"time_limit_s": "inf"}},
+    {"area": {"exclusions": "[[[-117.5, 49.7], [-117.4, 49.7]]]"}},  # two corners
+    {"area": {"exclusions": "[[[-117.5, 49.7], [-117.4, 49.7], [-117.4, 95]]]"}},  # latitude out of range
+    {"area": {"exclusions": "[[[0, 0], [1, 1], [1, 0], [0, 1]]]"}},  # crosses itself
+    {"area": {"exclusions": "not json"}},
 ])
 def test_invalid_values_are_rejected(values):
     with pytest.raises(ValueError):
@@ -74,3 +78,11 @@ def test_search_strategy(tmp_path):
     assert Settings.from_ini(path).to_dict()["search"]["strategy"] == "reverse_dijkstra"
     with pytest.raises(ValueError, match="strategy"):
         Settings.from_dict({"search": {"strategy": "unknown"}})
+
+
+def test_exclusions_read_as_wgs84_rings_from_ini_text_and_lists():
+    ring = [[-117.5, 49.7], [-117.4, 49.7], [-117.4, 49.8]]
+    text = Settings.from_dict({"area": {"exclusions": "[[[-117.5, 49.7], [-117.4, 49.7], [-117.4, 49.8]]]"}})
+    given = Settings.from_dict({"area": {"exclusions": [ring]}})
+    assert text.area.exclusions == given.area.exclusions == (tuple(map(tuple, ring)),)
+    assert Settings().area.exclusions == ()

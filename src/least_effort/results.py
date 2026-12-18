@@ -65,6 +65,7 @@ def to_geojson(result: Result):
             lon, lat = _transform(one).transform(*one.parking["point"])
             features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
                              "properties": tag | {"kind": "parking", "parking": one.parking["parking"],
+                                                  "evidence": one.parking["evidence"],
                                                   "penalty_min": one.parking["penalty_min"]}})
     properties = {"status": result.status, "effort_min": _effort(result), "coverage": result.coverage,
                   "warnings": result.warnings}

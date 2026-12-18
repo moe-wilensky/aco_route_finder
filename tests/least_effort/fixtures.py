@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import shapely
 
 from least_effort import network as networks
+from least_effort.exclusions import Exclusions
 from least_effort.contract import BARRIER, SURFACES, UNKNOWN, TerrainGrid
 
 CELL = 10.
@@ -765,6 +767,7 @@ class JourneyCase:
     destination: tuple
     drive: Drive
     expect: dict  # what the case is about: e.g. {"primary": "dra:B"} (a road the primary drive takes)
+    exclusions: object = None  # exclusions.Exclusions the networks were built with (A3)
 
 
 def journey_drive(**values):
@@ -784,10 +787,11 @@ SPUR_M = 5.
 
 
 def journey_case(roads, destination=GOAL, z=None, origin=ORIGIN, area=AREA, osm=None, expect=None, mask=None,
-                 start=S, spur=True, **drive):
+                 start=S, spur=True, exclusions=(), **drive):
     """roads: (source, points, road_class, surface, kind) on a field of z (default flat 15 x 120) and mask. spur: a
     ramp dra:ramp from SPUR_M beside the origin (towards `start`) to `start`, where the roads begin outside the
-    grid: the car's start lies in the grid, so the walk to it can be checked, and walkers never use the ramp."""
+    grid: the car's start lies in the grid, so the walk to it can be checked, and walkers never use the ramp.
+    exclusions: boxes (xmin, ymin, xmax, ymax) or rings [(x, y), ...] the user excludes (A3)."""
     g = grid(np.zeros((15, 120)) if z is None else z, mask)
     if spur:
         o, s = np.asarray(origin, float), np.asarray(start, float)
@@ -799,10 +803,12 @@ def journey_case(roads, destination=GOAL, z=None, origin=ORIGIN, area=AREA, osm=
         ped_kind = networks.classify_dra(kind, cls, surface)
         if ped_kind is not None:
             walk.append(networks.Line(source, np.asarray(points, float), ped_kind[0], bridge=ped_kind[1]))
-    ped = networks.build(walk, g, SMOOTHING_M)
-    built, _ = vehicles.build(lines, area, g, ped, osm)
+    excluded = Exclusions([shapely.Polygon(e) if isinstance(e[0], (tuple, list)) else shapely.box(*e)
+                           for e in exclusions]) if exclusions else None
+    ped = networks.build(walk, g, SMOOTHING_M, exclusions=excluded)
+    built, _ = vehicles.build(lines, area, g, ped, osm, exclusions=excluded)
     built, ped = vehicles.attach(built, ped)
-    return JourneyCase(g, ped, built, origin, destination, journey_drive(**drive), expect or {})
+    return JourneyCase(g, ped, built, origin, destination, journey_drive(**drive), expect or {}, excluded)
 
 
 def paved(source, points):
@@ -998,6 +1004,76 @@ def steep_destination():
                        {"primary": None, "not_from": (7, 10)})
 
 
+def parking_evidence(documented=True):
+    """A road from the start to (1105, -100), 45 m south of the goal; the car parks where it enters the goal's
+    cells at (1105, -110), where documented parking is mapped (OSM), or without it on a rough resource road
+    (uncertain): what the parking rests on (A3)."""
+    road = (paved("dra:R", [S, (1105, -160), (1105, -100)]) if documented else
+            ("dra:R", [S, (1105, -160), (1105, -100)], "resource", "rough", "road"))
+    osm = vehicles.OsmData(parking=[(1105., -110.)]) if documented else None
+    return journey_case([road], osm=osm, expect={"primary": "dra:R", "evidence": (
+        "documented" if documented else "roadside_uncertain_road")})
+
+
+def excluded_road():
+    """competing_journeys with road A excluded where it runs along y = -1600: every drive takes B."""
+    return journey_case(
+        [paved("dra:A", [S, (-1000, -160), (-1000, -1600), (1055, -1600), (1055, -100)]),
+         ("dra:B", [S, (600, -160), (600, -1200), (1155, -1200), (1155, -100)], "resource", "loose", "road")],
+        exclusions=[(0, -1700, 400, -1500)], expect={"primary": "dra:B", "excluded": True})
+
+
+def excluded_field(origin=(205., -75.), destination=(605., -75.)):
+    """No road; a 100 m wide exclusion (x 350..450, y -150..-20) between the origin and the destination: the walk
+    goes round it at its north end. An endpoint inside it walks straight out to its outline first."""
+    return journey_case([], origin=origin, destination=destination, spur=False, enabled=False,
+                        exclusions=[(350, -150, 450, -20)], expect={"primary": None, "excluded": True})
+
+
+def excluded_shortcut():
+    """The origin 1 m inside a 40 m wide exclusion (x 300..340, y -140..-10); a road 5 m past its far side: walking
+    out west and straight back through the exclusion to the road is not allowed (the car would start there); the
+    walk goes round it."""
+    return journey_case([paved("dra:E", [(345, -140), (345, -20), (1105, -20)])], origin=(301., -75.), spur=False,
+                        exclusions=[(300, -140, 340, -10)], expect={"excluded": True})
+
+
+def excluded_beside_closed():
+    """A trail along y = -75 from the origin; the cell east of it already a barrier, its centre (305, -75) inside an
+    exclusion (x 303..340) that the origin (301, -75) is not in: the origin needs no way out."""
+    mask = np.zeros((15, 120), np.uint8)
+    mask[7, 30] = BARRIER
+    return journey_case([paved("dra:T", [(200., -75.), (400., -75.)])], origin=(301., -75.), spur=False,
+                        enabled=False, mask=mask, exclusions=[(303, -100, 340, -50)], expect={"excluded": True})
+
+
+def excluded_slanted():
+    """An exclusion whose east edge runs slanted from (300, -150) to (323, 0); a trail from inside it crosses that
+    edge at y = -75 and runs east; the origin 1 m inside, 4 m along the edge from the crossing: it walks out to the
+    edge and along it to the trail's cut node, which lies on the outline (an exact inside test refused this join:
+    the cut node and the exit are each a hair off the outline)."""
+    dx, y0 = 23., -75.
+    x0 = 300 + dx * (y0 + 150) / 150
+    normal = np.array([150., -dx]) / math.hypot(150, dx)
+    tangent = np.array([dx, 150.]) / math.hypot(150, dx)
+    origin = tuple(map(float, np.array([x0, y0]) - 4 * tangent - normal))
+    return journey_case([("osm:way:1", [(x0 - 40, y0), (x0 + 400, y0 - 30)], "local", "paved", "road")],
+                        origin=origin, spur=False, enabled=False,
+                        exclusions=[[(150, -150), (300, -150), (300 + dx, 0), (150, 0)]],
+                        expect={"excluded": True, "origin_joins": ["osm:way:1"]})
+
+
+def excluded_origin_drives(cell_only=False):
+    """competing_journeys' roads with the origin inside an exclusion (x 0..40, y -148..-130), 3 m from its edge;
+    the ramp's foot is 2 m beyond: the car starts where the origin walks out to. cell_only: the origin at (12, -145),
+    the exclusion (x 14..40) holds its cell's centre (15, -145) but not the origin, which leaves from where it is."""
+    box = (14, -148, 40, -130) if cell_only else (0, -148, 40, -130)
+    return journey_case([paved("dra:A", [S, (-1000, -160), (-1000, -1600), (1055, -1600), (1055, -100)]),
+                         ("dra:B", [S, (600, -160), (600, -1200), (1155, -1200), (1155, -100)], "resource", "loose",
+                          "road")], origin=(12., -145.) if cell_only else ORIGIN, exclusions=[box],
+                        expect={"primary": "dra:A", "excluded": True})
+
+
 JOURNEY_FIXTURES = {
     "competing": competing_journeys, "competing_cap": lambda: competing_journeys(6.),
     "junction_budget": junction_journey, "junction_uncapped": lambda: junction_journey(0.),
@@ -1010,4 +1086,11 @@ JOURNEY_FIXTURES = {
     "riverbank": riverbank, "riverbank_no_access": lambda: riverbank(near=False), "cliff_road": cliff_road,
     "parallel_roads": parallel_roads, "same_cell": same_cell, "drive_only_on_road": drive_only_on_road,
     "drive_only_highway": lambda: drive_only_on_road("highway"), "steep_destination": steep_destination,
+    "parking_documented": parking_evidence, "parking_uncertain": lambda: parking_evidence(False),
+    "excluded_road": excluded_road, "excluded_field": excluded_field,
+    "origin_excluded": lambda: excluded_field(origin=(372., -60.)),
+    "destination_excluded": lambda: excluded_field(destination=(437., -100.)),
+    "excluded_shortcut": excluded_shortcut, "excluded_beside_closed": excluded_beside_closed,
+    "excluded_slanted": excluded_slanted, "origin_excluded_drives": excluded_origin_drives,
+    "origin_cell_excluded": lambda: excluded_origin_drives(True),
 }

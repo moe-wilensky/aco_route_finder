@@ -19,18 +19,23 @@ are crossed and counted. A destination's joins are judged in the direction walke
 
 The destination becomes the goal state of the search: its cell when it lies on the cell's centre and on no line
 (lines it joins are then chained to the cell), else a node of the pedestrian network with a connector to its cell
-and APPROACH edges to the lines it joins (a point inserted on each). Where such a point lies on a road a car may stop on, the road gets a vertex and a stop
-there; the journey ends with the drive only when the destination itself is on such a stop. The origin's ways out
-are seeds of the search (`Seed`: a state and the effort to reach it), so the walking graph does not change with the
-origin (a kept search stays valid). The car starts where a straight walk from the origin reaches a road within
-origin_snap_m: every road edge in order of distance, the first that can be walked to (none on a bridge or tunnel or
-through a gate, and none from an origin standing on one).
+and APPROACH edges to the lines it joins (a point inserted on each). Where such a point lies on a road a car
+may stop on, the road gets a vertex and a stop there; the journey ends with the drive only when the destination
+itself is on such a stop. The origin's ways out are seeds of the search (`Seed`: a state and the effort to reach
+it), so the walking graph does not change with the origin (a kept search stays valid). The car starts where a
+straight walk from the origin reaches a road within origin_snap_m: every road edge in order of distance, the first
+that can be walked to (none on a bridge or tunnel or through a gate, and none from an origin standing on one).
+
+Exclusions (A3, `exclusions.Exclusions`; the grid given already bars their cells): an endpoint inside one, or on a
+cell one bars, first walks straight to the nearest point of the outline (`endpoints["origin_exit"]`,
+`["destination_exit"]`: exit, distance_m, status; `Seed.exit`); everything above then starts there, and only its own
+walks may cross the barred cells (`open_cells`). A way out that is not walkable is refused (status `refused: ...`).
 
 `validation.replay_prefix`, `replay_access` and `replay_straight` check these walks again and share no code with
 this module.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -72,12 +77,13 @@ def _touching(grid, x, y):
     return [(r, c) for r in rows for c in cols]
 
 
-def _closed(grid, cell):
-    """Why no walk stands on the cell (None: open)."""
+def _closed(grid, cell, open_cells=None):
+    """Why no walk stands on the cell (None: open). open_cells: cells an exclusion bars that this walk may cross
+    (an endpoint's way out of an exclusion)."""
     rows, cols = grid.shape
     if not (0 <= cell[0] < rows and 0 <= cell[1] < cols):
         return "outside the grid"
-    if grid.movement[cell] == BARRIER:
+    if grid.movement[cell] == BARRIER and not (open_cells is not None and open_cells[cell]):
         return "barrier"
     if grid.movement[cell] == INACTIVE:
         return "left out of the reduced grid"
@@ -86,7 +92,7 @@ def _closed(grid, cell):
     return None
 
 
-def _corner(grid, end, mid):
+def _corner(grid, end, mid, open_cells=None):
     """At a piece's end on a grid corner, the two cells beside the piece's own there (as at an 8-neighbour
     diagonal) must not be barriers; why one is, else None. A piece along a grid line passes no corner."""
     if not (_on_line(end[0], grid.origin_x, grid.cell_m) and _on_line(end[1], grid.origin_y, grid.cell_m)):
@@ -95,15 +101,20 @@ def _corner(grid, end, mid):
         return None
     row, col = grid.cell(*mid)
     for cell in ((row, col + (1 if end[0] > mid[0] else -1)), (row + (1 if end[1] < mid[1] else -1), col)):
-        if 0 <= cell[0] < grid.shape[0] and 0 <= cell[1] < grid.shape[1] and grid.movement[cell] == BARRIER:
+        if (0 <= cell[0] < grid.shape[0] and 0 <= cell[1] < grid.shape[1] and grid.movement[cell] == BARRIER
+                and not (open_cells is not None and open_cells[cell])):
             return f"corner beside the barrier at cell {cell}"
     return None
 
 
-def approach(grid, a, b, params, za=None, zb=None):
+def approach(grid, a, b, params, za=None, zb=None, open_cells=None, keep_out=None):
     """The straight walk a -> b ((x, y) in the grid's CRS) as a Straight, or why it is refused (a string).
-    za, zb: the ends' heights (None: the DEM's, bilinear between cell centres)."""
+    za, zb: the ends' heights (None: the DEM's, bilinear between cell centres). open_cells: cells an exclusion bars
+    that the walk may cross (an endpoint inside an exclusion: exclusions.Exclusions.apply's `barred`). keep_out:
+    exclusions.Exclusions whose inside the walk may not enter (every endpoint walk but the walks out and in, A3)."""
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    if keep_out and _enters(keep_out, a, b):
+        return "runs inside an excluded area"
     points = [a, *networks._crossings(a, b, grid), b]
     heights = [float(_bilinear(grid, *p)[0]) for p in points]
     if za is not None:
@@ -114,10 +125,10 @@ def approach(grid, a, b, params, za=None, zb=None):
     for k, (p, q) in enumerate(zip(points, points[1:])):
         mid = (p + q) / 2
         for cell in _touching(grid, *mid):
-            if why := _closed(grid, cell):
+            if why := _closed(grid, cell, open_cells):
                 return f"{why} at cell {cell}"
         for end in (p, q):
-            if why := _corner(grid, end, mid):
+            if why := _corner(grid, end, mid, open_cells):
                 return why
         horizontal = float(np.hypot(*(q - p)))
         rise = heights[k + 1] - heights[k]
@@ -196,12 +207,14 @@ def _kind(structure):
 class Seed:
     """A way out of the origin: the search state it reaches (a cell (row, col) or a node index), the effort to
     reach it (minutes), `path` (the points after the origin before the state's: [] a straight walk to it, [foot] a
-    straight walk to a line's point and along the line), the walk's legs and the cells it crosses."""
+    straight walk to a line's point and along the line), the walk's legs and the cells it crosses. `exit`: where an
+    origin inside an exclusion walks out to first (path then starts there), else None."""
     state: object
     access: float
     path: list
     legs: list = field(default_factory=list)
     cells: list = field(default_factory=list)
+    exit: tuple | None = None
 
 
 @dataclass
@@ -296,14 +309,49 @@ def _chain(net, walk, first, last):
     return _extend(net, walk.points[1:-1], walk.heights[1:-1], list(zip(chain, chain[1:])), connectors)
 
 
-def _destination(grid, params, ped, vehicle, destination, join_m):
-    """(goal, goal_xy, network, vehicle, joins, cell_joins, drive_only_stop): the destination as the goal (its cell
-    when it lies on the cell's centre and on no line, else a node) with its connector, the walks from the
-    neighbouring cells' centres, approach edges and stops."""
-    cell = grid.cell(*destination)
-    centre = grid.centre(*cell)
-    feet = _feet(ped, destination, join_m)
+def _off_grid(grid, point):
+    """Why an exclusion's outline point cannot be walked to: it lies outside the grid (None: inside)."""
+    row, col = grid.cell(*point)
+    rows, cols = grid.shape
+    return None if 0 <= row < rows and 0 <= col < cols else "the area's edge there lies outside the grid"
+
+
+def _enters(exclusions, a, b):
+    """Whether the segment a -> b runs inside an exclusion (more than ZERO_RISE_M of it; its outline is not inside)."""
+    t = np.concatenate([[0.], exclusions.cuts(a[None], b[None])[0], [1.]])
+    mids = a + np.outer((t[1:] + t[:-1]) / 2, b - a)
+    long = (t[1:] - t[:-1]) * float(np.hypot(*(b - a))) > ZERO_RISE_M
+    return bool((exclusions.inside(mids) & long).any())
+
+
+def _destination(grid, params, ped, vehicle, destination, join_m, exclusions=None, barred=None):
+    """(goal, goal_xy, network, vehicle, joins, cell_joins, drive_only_stop, exit): the destination as the goal (its
+    cell when it lies on the cell's centre and on no line, else a node) with its connector, the walks from the
+    neighbouring cells' centres, approach edges and stops. A destination inside an exclusion (or on a cell one bars)
+    is a node reached by the straight walk from the nearest point of the outline, where the joins are made instead
+    (`exit`: that point, its distance and the walk's status); its walks may cross the cells exclusions bar."""
     net = ped if ped is not None else Network.empty()
+    out = exclusions.exit(destination, bool(barred[grid.cell(*destination)])) if exclusions else None
+    open_cells = barred if out is not None else None
+    keep_out = exclusions or None  # every walk but the one in from the outline stays out of them
+    leaving, record = None, None
+    if out is not None and math.dist(out, destination) > 0:  # walked out first, from `out`
+        zd = float(_bilinear(grid, *destination)[0])
+        leaving = _off_grid(grid, out) or approach(grid, out, destination, params, point_height(grid, ped, out), zd,
+                                                   open_cells)
+        record = {"exit": list(out), "distance_m": math.dist(out, destination),
+                  "status": f"refused: {leaving}" if isinstance(leaving, str) else "ok"}
+        net, final = _extend(net, [destination], [zd]), len(net.nodes)
+        if isinstance(leaving, str):
+            return final, destination, net, vehicle, [], [], None, record
+        point = out
+    else:
+        point = destination
+        if out is not None:  # only its cell is barred
+            record = {"exit": list(out), "distance_m": 0., "status": "ok"}
+    cell = grid.cell(*point)
+    centre = grid.centre(*cell)
+    feet = _feet(ped, point, join_m)
     joins, stop = [], None
     if feet and feet[0].distance_m <= networks.JOIN_M:  # on a line
         on, feet = feet[0], feet[1:]
@@ -311,45 +359,52 @@ def _destination(grid, params, ped, vehicle, destination, join_m):
         structure = 0 if _dry(net, goal) else on.structure
         joins.append({"line": on.source_id, "status": f"on {_kind(structure)}" if structure else "on the line",
                       "offset_m": on.distance_m})
+        if structure and leaving is not None:  # no straight walk leaves a bridge or tunnel
+            record["status"] = f"refused: the outline there is on {_kind(structure)}"
+            return final, destination, net, vehicle, joins, [], None, record
         if structure:  # reached along it only
             joins += [{"line": f.source_id, "status": f"not joined: on {_kind(structure)}",
                        "offset_m": f.distance_m} for f in feet]
-            return goal, tuple(map(float, net.nodes[goal])), net, vehicle, joins, [], None
+            return goal, tuple(map(float, net.nodes[goal])), net, vehicle, joins, [], None, record
         vehicle, _, stop = stop_at(vehicle, net.nodes[goal], goal, on.source_id)
         here, z = tuple(map(float, net.nodes[goal])), float(net.node_z[goal])
-    elif math.dist(destination, centre) <= CORNER_M:
+    elif math.dist(point, centre) <= CORNER_M and leaving is None:
         goal, here, z = cell, centre, float(grid.elevation[cell])
     else:
-        here, z = tuple(map(float, destination)), float(_bilinear(grid, *destination)[0])
+        here, z = tuple(map(float, point)), float(_bilinear(grid, *point)[0])
         net, goal = _extend(net, [here], [z]), len(net.nodes)
     cell_joins = []
     if isinstance(goal, int):
         if math.dist(here, centre) > 0 and _closed(grid, cell) is None:
             net = _extend(net, connectors=[(goal, *cell)])
         for nb in _neighbours(grid, cell):  # walked towards the destination
-            walk = approach(grid, grid.centre(*nb), here, params, float(grid.elevation[nb]), z)
+            walk = approach(grid, grid.centre(*nb), here, params, float(grid.elevation[nb]), z, open_cells,
+                            keep_out)
             cell_joins.append({"cell": list(nb), "status": f"not joined: {walk}" if isinstance(walk, str) else "joined"})
             if not isinstance(walk, str):
                 net = _chain(net, walk, nb, goal)
     for foot in feet:
-        record = {"line": foot.source_id, "offset_m": foot.distance_m}
-        joins.append(record)
+        record_ = {"line": foot.source_id, "offset_m": foot.distance_m}
+        joins.append(record_)
         if foot.structure:
-            record["status"] = f"not joined: {_kind(foot.structure)}"
+            record_["status"] = f"not joined: {_kind(foot.structure)}"
             continue
         joined, q = _split(net, foot)
         if q != goal:  # a junction the destination stands on needs no walk
-            walk = approach(grid, joined.nodes[q], here, params, joined.node_z[q], z)  # walked towards it
+            walk = approach(grid, joined.nodes[q], here, params, joined.node_z[q], z, open_cells,
+                            keep_out)  # towards it
             if isinstance(walk, str):
-                record["status"] = f"not joined: {walk}"
+                record_["status"] = f"not joined: {walk}"
                 continue
             joined = _chain(joined, walk, q, goal)
         net = joined
-        record["status"] = "joined"
+        record_["status"] = "joined"
         vehicle, _, _ = stop_at(vehicle, net.nodes[q], q, foot.source_id)
+    if leaving is not None:  # the point the joins reach, then the walk in to the destination
+        return final, destination, _chain(net, leaving, goal, final), vehicle, joins, cell_joins, None, record
     if ped is None and not len(net.nodes):
         net = None
-    return goal, here, net, vehicle, joins, cell_joins, stop
+    return goal, here, net, vehicle, joins, cell_joins, stop, record
 
 
 def _along(net, foot, end, params):
@@ -369,9 +424,34 @@ def _terrain_leg(walk, start, end):
     return Leg("walk", [tuple(map(float, start)), tuple(map(float, end))], walk.effort_min, walk.length_m, "terrain")
 
 
-def _origin(grid, params, net, origin, goal, goal_xy, join_m):
-    """(seeds, joins, cell_joins): the origin's ways out (Seed)."""
+def _origin(grid, params, net, origin, goal, goal_xy, join_m, exclusions=None, barred=None, open_cells=None,
+            keep_out=None):
+    """(seeds, joins, cell_joins, exit): the origin's ways out (Seed). An origin inside an exclusion (or on a cell one
+    bars) leaves by the straight walk to the nearest point of the outline and from there as any origin (`exit`: that
+    point, its distance and the walk's status); its walks may cross the cells exclusions bar (open_cells) but,
+    after the walk out, not enter an exclusion (keep_out)."""
+    keep_out = keep_out or exclusions or None
     cell = grid.cell(*origin)
+    out = exclusions.exit(origin, bool(barred[cell])) if exclusions else None
+    if out is not None and math.dist(out, origin) > 0:
+        walk = _off_grid(grid, out) or approach(grid, origin, out, params, float(_bilinear(grid, *origin)[0]),
+                                                point_height(grid, net, out), barred)
+        _, structure = _standing(net, _feet(net, out, networks.JOIN_M))
+        if structure and not isinstance(walk, str):  # no straight walk reaches a bridge or tunnel
+            walk = f"the outline there is on {_kind(structure)}"
+        exit_record = {"exit": list(out), "distance_m": math.dist(out, origin),
+                       "status": f"refused: {walk}" if isinstance(walk, str) else "ok"}
+        if isinstance(walk, str):
+            return [], [], [], exit_record
+        seeds, joins, cell_joins, _ = _origin(grid, params, net, out, goal, goal_xy, join_m, open_cells=barred,
+                                              keep_out=keep_out)
+        leg = _terrain_leg(walk, origin, out)
+        seeds = [replace(seed, access=walk.effort_min + seed.access, legs=[leg, *seed.legs], exit=out,
+                         cells=[*walk.unknown, *seed.cells]) for seed in seeds]
+        return seeds, joins, cell_joins, exit_record
+    exit_record = None
+    if out is not None:  # only its cell is barred: it leaves from where it is
+        open_cells, exit_record = barred, {"exit": list(out), "distance_m": 0., "status": "ok"}
     feet = _feet(net, origin, join_m)
     on, structure = _standing(net, feet)  # on a bridge or in a tunnel: along it only
     z = on.height if on is not None else float(_bilinear(grid, *origin)[0])
@@ -383,7 +463,7 @@ def _origin(grid, params, net, origin, goal, goal_xy, join_m):
             seeds.append(Seed(cell, 0., [], [], [cell]))
         for target in ([] if itself else [cell, *_neighbours(grid, cell)]):
             centre = grid.centre(*target)
-            walk = approach(grid, origin, centre, params, z, float(grid.elevation[target]))
+            walk = approach(grid, origin, centre, params, z, float(grid.elevation[target]), open_cells, keep_out)
             if target != cell:
                 cell_joins.append({"cell": list(target),
                                    "status": f"not joined: {walk}" if isinstance(walk, str) else "joined"})
@@ -392,7 +472,7 @@ def _origin(grid, params, net, origin, goal, goal_xy, join_m):
         goal_on_structure = isinstance(goal, int) and _on_structure(net, goal)  # reached along it only
         if goal_xy is not None and math.dist(origin, goal_xy) <= join_m and not goal_on_structure:
             gz = float(net.node_z[goal]) if isinstance(goal, int) else float(grid.elevation[goal])
-            walk = approach(grid, origin, goal_xy, params, z, gz)
+            walk = approach(grid, origin, goal_xy, params, z, gz, open_cells, keep_out)
             if not isinstance(walk, str):
                 legs = [_terrain_leg(walk, origin, goal_xy)] if walk.length_m > 0 else []
                 seeds.append(Seed(goal, walk.effort_min, [], legs, walk.unknown))
@@ -408,7 +488,7 @@ def _origin(grid, params, net, origin, goal, goal_xy, join_m):
             continue
         legs, cells, cost = [], [], 0.
         if not here:
-            walk = approach(grid, origin, foot.point, params, z, foot.height)
+            walk = approach(grid, origin, foot.point, params, z, foot.height, open_cells, keep_out)
             if isinstance(walk, str):
                 record["status"] = f"not joined: {walk}"
                 continue
@@ -430,12 +510,15 @@ def _origin(grid, params, net, origin, goal, goal_xy, join_m):
                              surfaces={SURFACES[net.edge_surface[e]]: along[1]}, assumed_bridges=assumed)]
             unknown = [] if net.edge_flags[e] & (BRIDGE | TUNNEL) or grid.mask[mid] != UNKNOWN else [mid]
             seeds.append(Seed(end, cost + along[0], [tuple(map(float, foot.point))], legs + extra, cells + unknown))
-    return seeds, joins, cell_joins
+    if exit_record is not None:
+        seeds = [replace(seed, exit=out) for seed in seeds]
+    return seeds, joins, cell_joins, exit_record
 
 
-def _car(grid, params, vehicle, net, origin, snap_m, road_id):
+def _car(grid, params, vehicle, net, origin, snap_m, road_id, open_cells=None, keep_out=None):
     """(vehicle, start, access walk, record): the car starts on the nearest road (edge by edge, nearest first)
-    within snap_m that a straight walk from the origin reaches; none on a bridge or tunnel."""
+    within snap_m that a straight walk from the origin reaches; none on a bridge or tunnel. open_cells: as for
+    approach (an origin inside an exclusion: `origin` is then where it walks out to); keep_out: as for approach."""
     z = point_height(grid, net, origin)
     tried, feet = [], []
     on, structure = _standing(net, _feet(net, origin, networks.JOIN_M))
@@ -454,7 +537,7 @@ def _car(grid, params, vehicle, net, origin, snap_m, road_id):
             continue
         out, start = vehicles.split(vehicle, near.edge, near.foot)  # a road vertex within JOIN_M stands for the foot
         car = out.nodes[start]
-        walk = approach(grid, origin, car, params, z, point_height(grid, net, car))
+        walk = approach(grid, origin, car, params, z, point_height(grid, net, car), open_cells, keep_out)
         if isinstance(walk, str):
             record["status"] = f"not reachable: {walk}"
             continue
@@ -463,9 +546,11 @@ def _car(grid, params, vehicle, net, origin, snap_m, road_id):
     return vehicle, None, None, None, tried
 
 
-def prepare(grid, params, ped, vehicle, origin, destination, drive_settings, join_m, origin_road_id=None):
+def prepare(grid, params, ped, vehicle, origin, destination, drive_settings, join_m, origin_road_id=None,
+            exclusions=None, barred=None):
     """Prepared: the destination made the goal with its joins and stops, the origin's ways out and the car's start
-    (see the module's docstring). Raises ValueError for an endpoint outside the grid."""
+    (see the module's docstring). Raises ValueError for an endpoint outside the grid. exclusions, barred: an
+    exclusions.Exclusions and the cells it bars (Exclusions.apply; `grid` is the grid it returned)."""
     rows, cols = grid.shape
     origin, destination = tuple(map(float, origin)), tuple(map(float, destination))
     cells = {}
@@ -474,26 +559,49 @@ def prepare(grid, params, ped, vehicle, origin, destination, drive_settings, joi
         if not (0 <= cell[0] < rows and 0 <= cell[1] < cols):
             raise ValueError(f"the {name} {point} lies outside the grid")
         cells[name] = cell
-    goal, goal_xy, net, vehicle, joins, cell_joins, stop = _destination(grid, params, ped, vehicle, destination,
-                                                                        join_m)
-    seeds, origin_joins, origin_cells = _origin(grid, params, net, origin, goal, goal_xy, join_m)
+    exclusions = exclusions if exclusions else None
+    goal, goal_xy, net, vehicle, joins, cell_joins, stop, goal_exit = _destination(
+        grid, params, ped, vehicle, destination, join_m, exclusions, barred)
+    seeds, origin_joins, origin_cells, origin_exit = _origin(grid, params, net, origin, goal, goal_xy, join_m,
+                                                             exclusions, barred)
     record = {"origin": list(origin), "origin_cell": list(cells["origin"]), "destination": list(destination),
               "destination_cell": list(cells["destination"]), "destination_joins": joins,
               "destination_cell_joins": cell_joins, "origin_joins": origin_joins, "origin_cell_joins": origin_cells,
-              "drive_only_stop": stop}
+              "drive_only_stop": stop, "origin_exit": origin_exit, "destination_exit": goal_exit}
+    # An origin inside an exclusion: the car is sought from where it walks out to.
+    leaving, car_from, open_cells = None, origin, None
+    if exclusions is not None:
+        out = exclusions.exit(origin, bool(barred[cells["origin"]]))
+        open_cells = barred if out is not None else None
+        if origin_exit is not None and origin_exit["distance_m"] > 0:
+            leaving = _off_grid(grid, out) or approach(grid, origin, out, params, float(_bilinear(grid, *origin)[0]),
+                                                       point_height(grid, net, out), barred)
+        if out is not None:
+            car_from = out
     start, access, access_min, access_cells = None, None, 0., []
     if not drive_settings.enabled:
         state = "disabled"
     elif vehicle is None or not len(vehicle.edges):
         state = "no_vehicle_network"
     else:
-        vehicle, start, walk, near, tried = _car(grid, params, vehicle, net, origin, drive_settings.origin_snap_m,
-                                                 origin_road_id)
+        if isinstance(leaving, str):
+            start, tried = None, [{"road": None, "distance_m": 0., "status": f"not used: the origin cannot walk out "
+                                   f"of the exclusion ({leaving})"}]
+        else:
+            vehicle, start, walk, near, tried = _car(grid, params, vehicle, net, car_from,
+                                                     drive_settings.origin_snap_m, origin_road_id, open_cells,
+                                                     exclusions or None)
         record["car_tried"] = tried
         if start is not None:
             state = "road"
-            access = _terrain_leg(walk, origin, vehicle.nodes[start])
+            car = tuple(map(float, vehicle.nodes[start]))
+            access = _terrain_leg(walk, car_from, car)
             access_min, access_cells = walk.effort_min, walk.unknown
+            if leaving is not None:  # the walk out of the exclusion first
+                access = Leg("walk", [origin, *access.coordinates], leaving.effort_min + walk.effort_min,
+                             leaving.length_m + walk.length_m, "terrain")
+                access_min = leaving.effort_min + walk.effort_min
+                access_cells = [*leaving.unknown, *[c for c in walk.unknown if c not in leaving.unknown]]
             record |= {"car_start": list(map(float, vehicle.nodes[start])), "origin_offset_m": near.distance_m,
                        "origin_road": near.source_id}
         elif tried:

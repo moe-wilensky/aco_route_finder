@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 
 from .contract import BARRIER, OPEN, UNKNOWN, TerrainGrid, WaterLayers
+from .exclusions import Exclusions
 from .settings import Water as WaterSettings
 
 REDUCED_BUDGET_BYTES = 16 * 2**30  # planning budget of a reduced journey's fine backing grid, at 64 B a cell
@@ -316,13 +317,14 @@ def water_evidence(settings, grid, layer_settings=None, roads=None):
 
 
 def prepare_network(settings, grid, grid_info, network_settings, layer_settings=None, rebuild=False, roads=None,
-                    water_settings=None):
+                    water_settings=None, exclusions=None):
     """(Network, info) of the mapped roads and trails on a grid from prepare_grid (grid_info: its info).
 
     Sources are read for layer_settings' area (default: settings'), as prepare_grid reads water; roads: the
     Digital Road Atlas layer to use instead of the cached one for that area (journeys: road_tiles over the grid).
     rebuild: build from the sources even when the network is cached (the cached copy is replaced).
-    water_settings: settings.Water (default: its defaults), as given to prepare_grid. info: `network.info` counts
+    water_settings: settings.Water (default: its defaults), as given to prepare_grid. exclusions:
+    exclusions.Exclusions in the grid's CRS (lines cut at their outlines, A3). info: `network.info` counts
     plus `sources` (`dra`, `osm`: status, reason, retrieved_at / osm_timestamp, features, used; `osm_bridges`
     only when they are missing and a line was dropped at water they might have opened), `complete` (every source in
     it loaded), `water` (what the lines' water crossings are: network._judged; `bridges_loaded`), `grade_smoothing_m`,
@@ -346,7 +348,8 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
     key = geodata.cache_key([grid_info["cache_key"], geodata.search_bounds(area)[2], settings.search_polygon, _layer_key(roads),
                              [trails.get("status"), trails.get("reason"), trails.get("retrieved_at"),
                               trails.get("osm_timestamp"), osm.INDEX_VERSION], smoothing, NETWORK_VERSION,
-                             dataclasses.asdict(water_settings)])  # grid_info's key holds the layers and the index
+                             dataclasses.asdict(water_settings)]  # grid_info's key holds the layers and the index
+                            + ([exclusions.rings] if exclusions else []))
     root = Path(settings.work_dir) / "least-effort" / "network" / key
     hit = not rebuild and (root / "network.npz").exists() and (root / "info.json").exists()
     if hit:
@@ -356,7 +359,7 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
                        _beyond(settings, grid.crs, grid_box(grid)))
     found = {}
     built = network.build(lines, grid, smoothing, trails.get("blocked_nodes") or (), outside,
-                          Water(water_layers(area, grid.crs, grid_box(grid)), water_settings), found)
+                          Water(water_layers(area, grid.crs, grid_box(grid)), water_settings), found, exclusions)
     for name in sources:
         sources[name]["used"] = used[name]
     found["bridges_loaded"] = osm_vehicle.manifest(settings) is not None
@@ -561,14 +564,15 @@ def _osm_data(records, crs):
 
 
 def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_settings, area, fetch=True, session=None,
-                            rebuild=False, *, tiles=None, layer_settings=None, water_settings=None):
+                            rebuild=False, *, tiles=None, layer_settings=None, water_settings=None, exclusions=None):
     """(VehicleNetwork, ped, info) over the road `area` ((xmin, ymin, xmax, ymax) in the grid's CRS) for a grid
     from prepare_grid and its pedestrian network from prepare_network (ped_info: its info): Digital Road Atlas
     tiles (road_tiles) and the OpenStreetMap vehicle index (osm_vehicle.load; built first when fetch and online),
     vehicle.build, cached as .npz under <work_dir>/least-effort/vehicle/<key>/ (keyed by the grid, the
     pedestrian network, the area, every road tile, the OSM index, osm_match_m, parking_match_m and
     VEHICLE_VERSION), then vehicle.attach (documented parking into `ped`, which is returned with it).
-    layer_settings, water_settings: as given to prepare_network (the pedestrian network's key holds them).
+    layer_settings, water_settings, exclusions: as given to prepare_network (the pedestrian network's key holds
+    them).
 
     info: vehicle.info counts plus `sources` (`dra`: status, reason, tiles, tiles_missing, features, used;
     `osm`: status, reason, osm_timestamp, ways, barriers, parking), `complete` (both loaded), `matches`
@@ -598,7 +602,7 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
                              [records["status"], records.get("reason"), records.get("built_at"),
                               records.get("osm_timestamp"), osm_vehicle.INDEX_VERSION],
                              drive_settings.osm_match_m, drive_settings.parking_match_m, VEHICLE_VERSION]
-                            + ([rings] if rings else []))
+                            + ([rings] if rings else []) + ([exclusions.rings] if exclusions else []))
     root = Path(settings.work_dir) / "least-effort" / "vehicle" / key
     hit = not rebuild and (root / "vehicle.npz").exists() and (root / "info.json").exists()
     if hit:
@@ -607,7 +611,7 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
         lines = _road_lines(roads, grid.crs, rings)
         osm = _osm_data(records, grid.crs) if records["status"] in KNOWN else None
         water = Water(water_layers(layer_settings or settings, grid.crs, grid_box(grid)), water_settings)
-        built, counts = vehicle.build(lines, area, grid, ped, osm, drive_settings, water)
+        built, counts = vehicle.build(lines, area, grid, ped, osm, drive_settings, water, exclusions)
         sources["dra"]["used"] = len(lines)
         info = vehicle.info(built) | {"sources": sources, "complete": all(v["status"] in KNOWN for v in sources.values()),
                                       "matches": counts, "area": list(area), "cache_key": key,
@@ -754,6 +758,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                 grid = replace(grid, directions=directions)
             spacing = grid.cell_m
             origin, destination = to_grid_xy(grid, lonlat)
+            exclusions = Exclusions.from_rings(effort.area.exclusions, grid.crs) if effort.area.exclusions else None
             progress("preparing the pedestrian network")
             roads = road_tiles(current, grid.crs, grid_box(grid), fetch, session)
             if tiles is not None:
@@ -762,20 +767,23 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                 tiles["osm_walk"] = _indexed_tiles(osm.index_dir(water), osm._tiles(*aco.search_bounds(water)[2]))
                 walk_tiles = tiles.copy()
             ped, ped_info = prepare_network(current, grid, info, effort.network, water, roads=roads, rebuild=rebuild,
-                                            water_settings=effort.water)
+                                            water_settings=effort.water, exclusions=exclusions)
             # Always attach the new area's parking to the original, unsplit graph.
             base_ped = ped if not (fetch or terrain) else None
         area = road_area(grid, margin, origin, reach)
         progress(f"preparing the vehicle network (road margin {margin:g} m)")
         vehicle, ped, vehicle_info = prepare_vehicle_network(current, grid, info, ped, ped_info, effort.drive, area,
                                                              fetch, session, rebuild=rebuild, tiles=tiles,
-                                                             layer_settings=water, water_settings=effort.water)
+                                                             layer_settings=water, water_settings=effort.water,
+                                                             exclusions=exclusions)
         reduction = None
         if terrain:
             from .adaptive import reduce_grid
             extra = to_grid_xy(grid, [[lon, lat] for lat, lon in repeat_origins]) if repeat_origins else []
             protected = [grid.cell(*pt) for pt in (origin, destination, *extra)]
             protected.extend(map(tuple, ped.connectors[:, 1:]))
+            if exclusions:  # kept fine, so an endpoint inside one can walk out over its cells (A3)
+                protected.extend(map(tuple, np.argwhere(exclusions.cells(grid))))
             classes = None
             if vegetation:
                 from .vegetation import classes as cover_classes
@@ -791,7 +799,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
-                                join_m=effort.network.endpoint_join_m, _guidance=_guidance)
+                                join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
@@ -810,14 +818,14 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
             observe(rounds[-1], result, {"tiles": tiles, "grid": grid, "grid_info": info, "network": ped,
                     "network_info": ped_info, "vehicle": vehicle, "vehicle_info": vehicle_info,
                     "origin": origin, "destination": destination, "origin_road_id": origin_road_id,
-                    "layer_settings": water}, began)
+                    "layer_settings": water, "exclusions": exclusions}, began)
         if kept and proven(kept["result"]) and not proven(result):
             stopped = (f"the grown round's primary journey ended {result.stats['search_status']}: "
                        "the round before is kept")
             break
         kept = {"result": result, "round": rounds[-1], "grid": grid, "info": info, "ped": ped, "ped_info": ped_info,
                 "vehicle": vehicle, "vehicle_info": vehicle_info, "origin": origin, "destination": destination,
-                "layer_settings": water}
+                "layer_settings": water, "exclusions": exclusions}
         grow_grid = (not fixed and buffer < effort.area.max_buffer_m
                      and any(f["grid_edge"] for f in flags.values()))
         wider = min(max(2 * margin, ROAD_TILE_M), effort.drive.max_road_margin_m)
@@ -843,7 +851,8 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     context = {"grid": kept["grid"], "grid_info": kept["info"], "network": kept["ped"],
                "network_info": kept["ped_info"], "vehicle": kept["vehicle"], "vehicle_info": kept["vehicle_info"],
                "origin": kept["origin"], "destination": kept["destination"], "origin_road_id": origin_road_id,
-               "layer_settings": kept["layer_settings"], "rounds": rounds, "stopped": stopped}
+               "layer_settings": kept["layer_settings"], "exclusions": kept["exclusions"], "rounds": rounds,
+               "stopped": stopped}
     return result, context
 
 
