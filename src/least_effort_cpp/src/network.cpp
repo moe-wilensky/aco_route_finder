@@ -50,8 +50,9 @@ Graph::Graph(const GridView& grid, const NetworkView& network, const EffortParam
     for (std::size_t e = 0; e < E; ++e) {
         const std::size_t a = network.edges[2 * e], b = network.edges[2 * e + 1];
         const double horizontal = std::hypot(x(b) - x(a), y(b) - y(a));
-        const double forward = network_edge_effort(params, horizontal, z(a), z(b), network.edge_surface[e]);
-        const double backward = network_edge_effort(params, horizontal, z(b), z(a), network.edge_surface[e]);
+        const bool approach = network.edge_flags[e] & kApproach;
+        const double forward = network_edge_effort(params, horizontal, z(a), z(b), network.edge_surface[e], approach);
+        const double backward = network_edge_effort(params, horizontal, z(b), z(a), network.edge_surface[e], approach);
         const double length = std::hypot(horizontal, z(b) - z(a));
         for (const auto& [from, to, out, in] : {std::tuple{a, b, forward, backward}, std::tuple{b, a, backward, forward}}) {
             const auto k = static_cast<std::size_t>(fill[from]++);

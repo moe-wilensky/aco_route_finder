@@ -51,9 +51,10 @@ double step_length(const GridView& grid, long row, long col, int dir);
 // the horizontal length is not positive or the grade breaks a limit.
 double straight_effort(const EffortParams& params, double horizontal_m, double rise_m, double surface);
 // A network edge walked from height z_from to z_to over `horizontal_m` (the tread is taken as benched:
-// no cross slope); infinite when a height is missing or the grade breaks a limit.
+// no cross slope); infinite when a height is missing or the grade breaks a limit. approach: an endpoint's
+// straight walk off the network (kApproach), at the off-network surface factor.
 double network_edge_effort(const EffortParams& params, double horizontal_m, double z_from, double z_to,
-                           int surface_class);
+                           int surface_class, bool approach = false);
 // A connector between the network point (x, y, z) and the centre of cell (row, col), walked towards the
 // cell when to_cell, else towards the point; off-network surface, no cross slope. Infinite when the cell
 // is not standable, a height is missing, the point sits on the centre or the grade breaks a limit.

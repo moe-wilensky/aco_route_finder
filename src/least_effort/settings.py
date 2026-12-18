@@ -114,10 +114,14 @@ class Search:
 class Network:
     # Window (m, along the line) of the moving average that smooths a road's or trail's DEM profile; 0: none.
     grade_smoothing_m: float = 30.
+    # The requested origin and destination each join their cell, every mapped line within this distance (m) and,
+    # this close, each other, by a checked straight walk (the user's decision, 2026-12-17).
+    endpoint_join_m: float = 10.
 
     def validate(self):
-        if not 0 <= self.grade_smoothing_m < math.inf:
-            raise ValueError("grade_smoothing_m must not be negative")
+        for name in ("grade_smoothing_m", "endpoint_join_m"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and not negative")
 
 
 PAVED_KMH = {"highway": 90., "arterial": 70., "collector": 60., "local": 50., "ramp": 50., "lane": 30.,
@@ -132,10 +136,9 @@ class Drive:
     """Driving (calibration hypotheses). Speeds (km/h) per road class for each surface; effort is a fraction of
     the travel time by surface; parking_min is charged at every driving finish."""
     enabled: bool = True
-    # The car starts on the nearest drivable road within origin_snap_m of the origin (else no driving); a
-    # destination within destination_snap_m of a mapped line is moved onto it.
+    # The car starts on the nearest drivable road within origin_snap_m of the origin that a checked straight walk
+    # from the origin reaches (else no driving).
     origin_snap_m: float = 50.
-    destination_snap_m: float = 10.
     # Hard caps on the drive; 0: none.
     max_drive_km: float = 60.
     max_drive_min: float = 0.
@@ -158,7 +161,7 @@ class Drive:
 
     def validate(self):
         self.enabled = parse_bool(self.enabled)
-        for name in ("origin_snap_m", "destination_snap_m", "max_drive_km", "max_drive_min", "parking_min",
+        for name in ("origin_snap_m", "max_drive_km", "max_drive_min", "parking_min",
                      "osm_match_m", "parking_match_m", "road_margin_m", "max_road_margin_m"):
             if not 0 <= getattr(self, name) < math.inf:
                 raise ValueError(f"{name} must be finite and not negative")

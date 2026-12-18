@@ -21,6 +21,13 @@ Lengths are along the ground (3D); grades are rise / horizontal run.
 replay_walk adds the network (see its docstring). It reads the network's nodes, heights and edges but
 not its connector list: a movement between a node and a cell is judged from the geometry alone.
 
+replay_straight, replay_prefix and replay_access check the straight walks that join the requested endpoints to
+their cells, mapped lines, each other and the car (completion plan A2), and replay_walk the approach edges that
+carry the destination's: off-network walking split where the line crosses cell boundaries, each piece in or along
+cells that are inside the grid, not barriers, not left out and with elevation, no grid corner passed beside a
+barrier, grades within the limits; heights the DEM's between cell centres, a point on a mapped line the line's.
+They share no code with `least_effort.endpoints`.
+
 replay_water checks the walked and driven line against the raw water layers. It states the rules of `least_effort.water`
 again on points sampled along the line and shares no code with it.
 """
@@ -28,8 +35,8 @@ import math
 from dataclasses import dataclass, field
 
 from . import effort
-from .contract import (ASSUMED_BRIDGE, BARRIER, BRIDGE, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED, POLICIES, SURFACES,
-                       TUNNEL, UNCERTAIN, UNKNOWN)
+from .contract import (APPROACH, ASSUMED_BRIDGE, BARRIER, BRIDGE, DIRECTION_ASSUMED, INACTIVE, PARKING_CONFIRMED,
+                       POLICIES, SURFACES, TUNNEL, UNCERTAIN, UNKNOWN)
 
 NEIGHBOURS = {(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1)} - {(0, 0)}
 
@@ -282,6 +289,13 @@ def _edge_move(grid, network, u, v, params):
         return f"no edge joins nodes {u} and {v}"
     best, why = None, None
     for e in candidates.tolist():
+        if network.edge_flags[e] & APPROACH:
+            move = _approach_move(grid, network, e, u, v, params)
+            if isinstance(move, str):
+                why = why or move
+            elif best is None or move["effort_min"] < best["effort_min"]:
+                best = move
+            continue
         za, zb = _node_z(network, u), _node_z(network, v)
         horizontal = math.hypot(*(network.nodes[v] - network.nodes[u]))
         if za is None or zb is None:
@@ -311,8 +325,10 @@ def _connector_move(grid, network, cell, v, to_cell, params):
     x, y = (float(c) for c in network.nodes[v])
     if not _in_cell(grid, x, y, cell):
         return f"node {v} does not lie in cell {cell}"
-    touching = np.flatnonzero((network.edges == v).any(axis=1) & (network.edge_flags == 0)).tolist()
-    if not any(all(_in_cell(grid, *network.nodes[n], cell) for n in network.edges[e]) for e in touching):
+    at = (network.edges == v).any(axis=1)
+    touching = np.flatnonzero(at & (network.edge_flags == 0)).tolist()
+    endpoint = not at.any() or bool((at & (network.edge_flags & APPROACH != 0)).any())  # an endpoint's node
+    if not endpoint and not any(all(_in_cell(grid, *network.nodes[n], cell) for n in network.edges[e]) for e in touching):
         return f"node {v} has no edge without a bridge or tunnel flag in cell {cell}"
     if blocked := _blocked(grid, cell):
         return f"cell {cell}: {blocked}"
@@ -329,6 +345,236 @@ def _connector_move(grid, network, cell, v, to_cell, params):
     if not effort.grade_feasible(rise / horizontal, params):
         return f"connector {a} -> {b}: grade {rise / horizontal:.1%} breaks the limit"
     return _movement(a, b, horizontal, rise, 0., params.off_network_factor, params)
+
+
+LINE_M = .01  # a point this close to a mapped line lies on it
+STILL_RISE_M = 1e-6  # a straight walk without horizontal length may change height by this rounding, no more
+GRID_LINE_M = 1e-6  # a point this close to a grid line lies on it
+
+
+def _line_point(network, point):
+    """(edge, height, structure) of the mapped line (not an approach edge) passing within LINE_M of the point
+    nearest it, its height linear along the edge, structure True when every such edge is a bridge, tunnel or
+    assumed bridge; None off the lines."""
+    import numpy as np
+    if network is None or not len(network.edges):
+        return None
+    p = np.asarray(point, np.float64)
+    a, b = network.nodes[network.edges[:, 0]], network.nodes[network.edges[:, 1]]
+    d = b - a
+    span = np.einsum("ij,ij->i", d, d)
+    t = np.clip(np.einsum("ij,ij->i", p - a, d) / np.where(span > 0, span, 1.), 0., 1.)
+    gap = np.hypot(*(a + t[:, None] * d - p).T)
+    gap[network.edge_flags & APPROACH != 0] = np.inf
+    near = np.flatnonzero(gap <= LINE_M)
+    if not len(near):
+        return None
+    e = int(near[np.argmin(gap[near])])
+    z0, z1 = network.node_z[network.edges[e]]
+    structure = bool((network.edge_flags[near] & (BRIDGE | TUNNEL | ASSUMED_BRIDGE) != 0).all())
+    return e, float(z0 + t[e] * (z1 - z0)), structure
+
+
+def _point_z(grid, network, point):
+    """A requested point's height: the mapped line's where it lies on one, else the DEM's."""
+    on = _line_point(network, point)
+    return on[1] if on is not None else _bilinear(grid, *point)[0]
+
+
+def _grid_line(value, origin, cell_m):
+    u = (value - origin) / cell_m
+    return abs(u - round(u)) * cell_m <= GRID_LINE_M
+
+
+def _straight(grid, a, b, za, zb, params):
+    """The straight off-network walk a -> b (heights za, zb at its ends, the DEM's between) as a movement record
+    with the UNKNOWN cells it passes (`unknown`) and its pieces (`parts`), or why it is infeasible. The line is cut
+    where it crosses a cell boundary; the cells holding each piece's midpoint (two along a cell side) must be
+    inside the grid, standable and not left out, and at a grid corner the piece passes the two cells beside its own
+    must not be barriers."""
+    ax, ay = (float(v) for v in a)
+    bx, by = (float(v) for v in b)
+    cuts = {0., 1.}
+    for lo, hi, origin, sign in ((ax, bx, grid.origin_x, 1.), (ay, by, grid.origin_y, -1.)):
+        u0, u1 = sign * (lo - origin) / grid.cell_m, sign * (hi - origin) / grid.cell_m
+        if u0 != u1:
+            for k in range(math.floor(min(u0, u1)) + 1, math.ceil(max(u0, u1))):
+                cuts.add((k - u0) / (u1 - u0))
+    length = math.hypot(bx - ax, by - ay)
+    ts = sorted(cuts)
+    kept = [0.]
+    for t in ts[1:-1]:
+        if (t - kept[-1]) * length >= 1e-6 and (1 - t) * length >= 1e-6:
+            kept.append(t)
+    kept.append(1.)
+    points = [(ax + t * (bx - ax), ay + t * (by - ay)) for t in kept]
+    heights = [za] + [_bilinear(grid, *q)[0] for q in points[1:-1]] + [zb]
+    out = {"parts": [], "unknown": set()}
+    rows, cols = grid.shape
+    for k in range(len(points) - 1):
+        (px, py), (qx, qy) = points[k], points[k + 1]
+        mx, my = (px + qx) / 2, (py + qy) / 2
+        u, v = (mx - grid.origin_x) / grid.cell_m, (grid.origin_y - my) / grid.cell_m
+        on_x, on_y = _grid_line(mx, grid.origin_x, grid.cell_m), _grid_line(my, grid.origin_y, grid.cell_m)
+        cs = [round(u) - 1, round(u)] if on_x else [math.floor(u)]
+        rs = [round(v) - 1, round(v)] if on_y else [math.floor(v)]
+        for cell in [(r, c) for r in rs for c in cs]:
+            if not _inside(grid, cell):
+                return f"the straight walk leaves the grid (cell {cell})"
+            if why := _blocked(grid, cell):
+                return f"the straight walk crosses cell {cell}: {why}"
+            if grid.mask[cell] == UNKNOWN:
+                out["unknown"].add(cell)
+        if not on_x and not on_y:
+            own = (math.floor(v), math.floor(u))
+            for ex, ey in ((px, py), (qx, qy)):
+                if _grid_line(ex, grid.origin_x, grid.cell_m) and _grid_line(ey, grid.origin_y, grid.cell_m):
+                    for cell in ((own[0], own[1] + (1 if ex > mx else -1)), (own[0] + (1 if ey < my else -1), own[1])):
+                        if _inside(grid, cell) and grid.movement[cell] == BARRIER:
+                            return f"the straight walk passes a corner beside the barrier at cell {cell}"
+        horizontal = math.hypot(qx - px, qy - py)
+        rise = heights[k + 1] - heights[k]
+        if math.isnan(rise):
+            return "the straight walk reaches a point without elevation"
+        if not horizontal > 0:
+            if abs(rise) > STILL_RISE_M:
+                return f"the straight walk changes height by {rise:.2f} m without moving"
+            continue
+        if not effort.grade_feasible(rise / horizontal, params):
+            return f"the straight walk's grade {rise / horizontal:.1%} breaks the limit"
+        out["parts"].append(_movement((px, py), (qx, qy), horizontal, rise, 0., params.off_network_factor, params))
+    return out
+
+
+@dataclass
+class StraightReplay:
+    """A straight walk (or the origin's way to its first state) replayed."""
+    feasible: bool
+    effort_min: float = 0.
+    length_m: float = 0.
+    unknown_cells: int = 0
+    reason: str | None = None
+    pieces: list = field(default_factory=list)  # (on, points, edge or None): the straight walk, the line followed
+
+
+def _summed(moves):
+    out = StraightReplay(True)
+    unknown = set()
+    for move in moves:
+        unknown |= move.get("unknown", set())
+        for part in move.get("parts", [move]):
+            out.effort_min += part["effort_min"]
+            out.length_m += math.hypot(part["horizontal_m"], part["rise_m"])
+    out.unknown_cells = len(unknown)
+    return out
+
+
+def _off_structure(network, a, b):
+    """Why the straight walk a -> b may not start: a point standing on a bridge or in a tunnel leaves along it."""
+    if math.hypot(b[0] - a[0], b[1] - a[1]) <= LINE_M:
+        return None
+    for point in (a, b):
+        on = _line_point(network, point)
+        if on is not None and on[2]:
+            return f"{tuple(map(float, point))} lies on a bridge or in a tunnel"
+    return None
+
+
+def replay_straight(grid, network, a, b, params):
+    """The straight walk between two points (each at its mapped line's height when on one, else the DEM's)."""
+    if why := _off_structure(network, a, b):
+        return StraightReplay(False, math.inf, reason=why)
+    move = _straight(grid, a, b, _point_z(grid, network, a), _point_z(grid, network, b), params)
+    if isinstance(move, str):
+        return StraightReplay(False, math.inf, reason=move)
+    out = _summed([move])
+    out.pieces = [("terrain", [tuple(map(float, a)), tuple(map(float, b))], None)]
+    return out
+
+
+def replay_access(grid, network, origin, car, params):
+    """The walk from the origin to the car's start: a straight walk (replay_straight)."""
+    return replay_straight(grid, network, origin, car, params)
+
+
+def replay_prefix(grid, network, origin, path, state, params):
+    """The origin's way to the walk's first state: path [] a straight walk to the state's point (a cell's centre
+    at its elevation, a node at its height); path [point] a straight walk to that point of a mapped line, then along
+    the line's edge at node `state` passing there (its surface factor, the line's heights, no cross slope)."""
+    state = _state(state)
+    if isinstance(state, tuple):
+        if not _inside(grid, state) or _blocked(grid, state):
+            return StraightReplay(False, math.inf, reason=f"cell {state} is not standable")
+        target, zt = grid.centre(*state), float(grid.elevation[state])
+    else:
+        target, zt = tuple(map(float, network.nodes[state])), float(network.node_z[state])
+    za = _point_z(grid, network, origin)
+    if not path:
+        if why := _off_structure(network, origin, target):
+            return StraightReplay(False, math.inf, reason=why)
+        move = _straight(grid, origin, target, za, zt, params)
+        if isinstance(move, str):
+            return StraightReplay(False, math.inf, reason=move)
+        out = _summed([move])
+        out.pieces = [("terrain", [tuple(map(float, origin)), tuple(map(float, target))], None)]
+        return out
+    (foot,) = path
+    import numpy as np
+    edges = np.flatnonzero((network.edges == state).any(axis=1) & (network.edge_flags & APPROACH == 0))
+    best = None
+    for e in edges.tolist():
+        a, b = network.nodes[network.edges[e, 0]], network.nodes[network.edges[e, 1]]
+        d = b - a
+        t = min(max(float(np.dot(np.asarray(foot) - a, d) / max(np.dot(d, d), 1e-300)), 0.), 1.)
+        if math.hypot(*(a + t * d - np.asarray(foot))) > LINE_M:
+            continue
+        z0, z1 = network.node_z[network.edges[e]]
+        zf = float(z0 + t * (z1 - z0))
+        moves, pieces = [], []
+        foot_xy = tuple(map(float, foot))
+        if math.hypot(foot[0] - origin[0], foot[1] - origin[1]) > LINE_M:
+            if network.edge_flags[e] & (BRIDGE | TUNNEL | ASSUMED_BRIDGE):
+                continue  # no straight walk joins a bridge or tunnel
+            if _off_structure(network, origin, foot):
+                continue
+            move = _straight(grid, origin, foot, za, zf, params)
+            if isinstance(move, str):
+                best = best or move
+                continue
+            moves.append(move)
+            pieces.append(("terrain", [tuple(map(float, origin)), foot_xy], None))
+        horizontal = math.hypot(target[0] - foot[0], target[1] - foot[1])
+        if horizontal > LINE_M:
+            rise = zt - zf
+            if math.isnan(rise) or not effort.grade_feasible(rise / horizontal, params):
+                continue
+            moves.append(_movement(foot, target, horizontal, rise, 0., float(params.surface_factors[network.edge_surface[e]]),
+                                   params))
+            pieces.append(("network", [foot_xy, target], e))
+        replay = _summed(moves)
+        replay.pieces = pieces
+        if not isinstance(best, StraightReplay) or replay.effort_min < best.effort_min:
+            best = replay
+    if isinstance(best, StraightReplay):
+        return best
+    return StraightReplay(False, math.inf, reason=best or f"no line at node {state} passes {tuple(foot)}")
+
+
+def _approach_move(grid, network, e, u, v, params):
+    """An approach edge u -> v: a straight walk whose ends lie at their heights (a node on a mapped line the
+    line's, else the DEM's)."""
+    import numpy as np
+    for node in (u, v):
+        on_line = ((network.edges == node).any(axis=1) & (network.edge_flags & APPROACH == 0)).any()
+        if not on_line:
+            want = _bilinear(grid, *network.nodes[node])[0]
+            z = float(network.node_z[node])
+            if not (math.isnan(want) and math.isnan(z)) and not abs(z - want) <= 1e-9 * (1 + abs(want)):
+                return f"approach edge {e}: node {node}'s height {z} is not the DEM's {want}"
+    move = _straight(grid, network.nodes[u], network.nodes[v], float(network.node_z[u]), float(network.node_z[v]), params)
+    if isinstance(move, str):
+        return f"approach edge {e}: {move}"
+    return move | {"edge": e, "approach": True, "from": u, "to": v}
 
 
 def _edge_unknown(grid, network, e):
@@ -381,7 +627,7 @@ def replay_walk(grid, network, states, params):
             move = _edge_move(grid, network, a, b, params)
         if isinstance(move, str):
             return fail(k, move)
-        on = "terrain" if any(cells) else "network"
+        on = "terrain" if any(cells) or move.get("approach") else "network"
         if leg is None or leg.on != on:
             leg = Replay(feasible=True, cells=[a], on=on)
             out.legs.append(leg)
@@ -489,10 +735,12 @@ class _RawWater:
                 else self.np.full(len(x), math.inf))
 
 
-def replay_water(layers, lines, rules, grid, walk, legs, network=None, vehicle=None, drive=None):
+def replay_water(layers, lines, rules, grid, walk, legs, network=None, vehicle=None, drive=None, origin=None):
     """Check a replayed route against mapped water: layers (contract.WaterLayers) and lines ({source id: (mapped as a
     bridge or tunnel, drivable)}) as the sources give them (geodata.water_evidence), rules a settings.Water; walk a
-    feasible WalkReplay on `grid` and `network`, drive a DriveReplay on `vehicle`, legs the result's.
+    feasible WalkReplay on `grid` and `network`, drive a DriveReplay on `vehicle`, legs the result's; origin the
+    replayed walk from the origin (JourneyReplay.origin: to the car, or to the walk's first state, whose pieces join
+    the walk's legs on the same ground).
 
     Open ground may not touch water that stops a walker. A network edge may lie over it on a line mapped as a
     bridge or tunnel, within shore_m of the outline (streams excepted), within bridge_match_m of a mapped bridge, or
@@ -551,19 +799,32 @@ def replay_water(layers, lines, rules, grid, walk, legs, network=None, vehicle=N
         return None
 
     walks = [leg for leg in legs if leg.kind == "walk"]
-    if len(walks) != len(walk.legs):
-        return fail(f"{len(walks)} walking legs reported, {len(walk.legs)} replayed")
-    for i, (replayed, leg) in enumerate(zip(walk.legs, walks)):
-        points = [grid.centre(*s) if isinstance(s, tuple) else tuple(map(float, network.nodes[s])) for s in replayed.cells]
-        if replayed.on == "terrain":
+    point = lambda s: grid.centre(*s) if isinstance(s, tuple) else tuple(map(float, network.nodes[s]))
+    sequence = [(r.on, [point(s) for s in r.cells], list(r.edges)) for r in walk.legs]
+    pieces = [(on, points, [] if e is None else [e]) for on, points, e in (origin.pieces if origin else [])
+              if math.dist(points[0], points[-1]) > 0]
+    if drive is not None and any(leg.kind == "drive" for leg in legs):
+        sequence = pieces + sequence  # the walk to the car, then (after the drive) the walk
+    else:
+        merged = []
+        for on, points, edges in pieces + sequence:
+            if merged and merged[-1][0] == on:
+                merged[-1] = (on, merged[-1][1] + points[1:], merged[-1][2] + edges)
+            else:
+                merged.append((on, points, edges))
+        sequence = merged
+    if len(walks) != len(sequence):
+        return fail(f"{len(walks)} walking legs reported, {len(sequence)} replayed")
+    for i, ((on, points, edges), leg) in enumerate(zip(sequence, walks)):
+        if on == "terrain":
             wet = raw.wet(points)
             wet = wet[wet[:, 1] > .01]
             if len(wet):
                 return fail(f"walking leg {i} crosses water on open ground at {tuple(wet[0, 2:])}")
             continue
-        kinds = [lines[network.source_ids[network.edge_sources[e]]] for e in replayed.edges]
-        flags = network.edge_flags[replayed.edges]
-        if why := (carried(points, network, replayed.edges, flags, [k[0] for k in kinds], [k[1] for k in kinds], f"walking leg {i},")
+        kinds = [lines[network.source_ids[network.edge_sources[e]]] for e in edges]
+        flags = network.edge_flags[edges]
+        if why := (carried(points, network, edges, flags, [k[0] for k in kinds], [k[1] for k in kinds], f"walking leg {i},")
                    or reported(points, flags, leg, f"walking leg {i}")):
             return fail(why)
     driven = [leg for leg in legs if leg.kind == "drive"]
@@ -841,16 +1102,18 @@ class JourneyReplay:
     parking_min: float = 0.
     walk: WalkReplay | None = None
     reason: str | None = None
+    origin: StraightReplay | None = None  # the walk from the origin to the car, or to the walk's first state
 
 
 def replay_journey(grid, network, vehicle, params, drive_params, policy, states, drive_edges=None, start=None,
-                   stop=None, origin=None, goal=None):
-    """Replay a journey: the drive along `drive_edges` from vertex `start` (replay_drive under `policy`), the
-    transfer at row `stop` of vehicle.stops (its vertex where the drive ends, its node the walk's first state,
-    both at one point within TRANSFER_M; under the conservative policy its parking must be confirmed), charged
-    drive_params.parking_min, then the walk of `states` (replay_walk). drive_edges None: a walk only, which
-    must start at `origin` (a cell) when given. The walk must end at `goal` (a cell or a node index) when
-    given."""
+                   stop=None, origin=None, goal=None, path=None):
+    """Replay a journey: with `origin` (the requested point) the walk from it to the car's start (replay_access;
+    the start must lie on a road without a bridge or tunnel flag), the drive along `drive_edges` from vertex
+    `start` (replay_drive under `policy`), the transfer at row `stop` of vehicle.stops (its vertex where the drive
+    ends, its node the walk's first state, both at one point within TRANSFER_M; under the conservative policy its
+    parking must be confirmed), charged drive_params.parking_min, then the walk of `states` (replay_walk).
+    drive_edges None: a walk only, which with `origin` starts with the origin's way to its first state along
+    `path` (replay_prefix). The walk must end at `goal` (a cell or a node index) when given."""
     out = JourneyReplay(feasible=True)
 
     def fail(reason):
@@ -862,11 +1125,21 @@ def replay_journey(grid, network, vehicle, params, drive_params, policy, states,
         return fail("the journey has no walk")
     if goal is not None and _state(states[-1]) != _state(goal):
         return fail(f"the walk ends at {states[-1]}, not at the goal {goal}")
-    if drive_edges is None and origin is not None and _state(states[0]) != _state(origin):
-        return fail(f"the walk starts at {states[0]}, not at the origin {origin}")
+    if drive_edges is None and origin is not None:
+        out.origin = replay_prefix(grid, network, origin, path or [], states[0], params)
+        if not out.origin.feasible:
+            return fail(f"walk from the origin: {out.origin.reason}")
     if drive_edges is not None and start is None:
         return fail("a drive needs its start vertex")
     if drive_edges is not None:
+        if origin is not None:
+            import numpy as np
+            at = (vehicle.edges == int(start)).any(axis=1)
+            if not (at & (vehicle.edge_flags & (BRIDGE | TUNNEL | ASSUMED_BRIDGE) == 0)).any():
+                return fail(f"walk to the car: its start {int(start)} is on no road without a bridge or tunnel")
+            out.origin = replay_access(grid, network, origin, tuple(map(float, vehicle.nodes[int(start)])), params)
+            if not out.origin.feasible:
+                return fail(f"walk to the car: {out.origin.reason}")
         out.drive = replay_drive(vehicle, drive_edges, drive_params, policy, start)
         if not out.drive.feasible:
             return fail(f"drive: {out.drive.reason}")
@@ -886,5 +1159,6 @@ def replay_journey(grid, network, vehicle, params, drive_params, policy, states,
     out.walk = replay_walk(grid, network, states, params)
     if not out.walk.feasible:
         return fail(f"walk: {out.walk.reason}")
-    out.effort_min = (out.drive.effort_min if out.drive else 0.) + out.parking_min + out.walk.effort_min
+    out.effort_min = ((out.origin.effort_min if out.origin else 0.) + (out.drive.effort_min if out.drive else 0.)
+                      + out.parking_min + out.walk.effort_min)
     return out

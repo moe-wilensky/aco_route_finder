@@ -101,6 +101,33 @@ class Water:
                            shapely.STRtree(self.crossable), near)
         return self._trees
 
+    def cuts(self, a, b, min_m=0.):
+        """Per edge a[i]-b[i] ((n, 2) arrays) the sorted parameters t in (0, 1) where it crosses the outline of a
+        lake or river that stops a walker, none within min_m of an end or of the cut before: the builders cut the
+        lines there so that a bridge flag covers only the part over the water (the user's decision, 2026-12-17)."""
+        out = [np.zeros(0) for _ in range(len(a))]
+        if not len(a) or not len(self.polygons):
+            return out
+        edges = shapely.linestrings(np.stack([a, b], axis=1))
+        e, g = _meets(self._index()[0], edges)
+        found = {}
+        for i, k in zip(e.tolist(), g.tolist()):
+            crossing = shapely.intersection(edges[i], shapely.boundary(self.polygons[k]))
+            found.setdefault(i, []).append(shapely.get_coordinates(crossing))
+        for i, points in found.items():
+            d = b[i] - a[i]
+            length = float(np.hypot(*d))
+            if not length > 0:
+                continue
+            t = np.unique(np.clip((np.concatenate(points) - a[i]) @ d / length ** 2, 0., 1.))
+            kept, last = [], 0.
+            for value in t:
+                if (value - last) * length > min_m and (1 - value) * length > min_m:
+                    kept.append(value)
+                    last = value
+            out[i] = np.array(kept)
+        return out
+
     def over(self, points):
         """Whether each of the (n, 2) points lies in a lake or river that stops a walker, deeper in than shore_m."""
         out = np.zeros(len(points), bool)

@@ -42,7 +42,7 @@ from .settings import Water as WaterSettings
 REDUCED_BUDGET_BYTES = 16 * 2**30  # planning budget of a reduced journey's fine backing grid, at 64 B a cell
 TERRAIN_VERSION = 3
 # Bump when network.build or the classification changes, so cached networks are rebuilt.
-NETWORK_VERSION = 4
+NETWORK_VERSION = 5  # 5: lines cut where they cross the outline of water that stops a walker (A2)
 WATER = ("lakes", "rivers", "streams")
 KNOWN = ("available", "stale")  # stale: cached copy kept after a failed refresh
 
@@ -374,7 +374,7 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
 # --- Journeys (3c): roads by tile, the vehicle network, area growth ---
 
 # Bump when vehicle.build or the vehicle classification changes, so cached vehicle networks are rebuilt.
-VEHICLE_VERSION = 5
+VEHICLE_VERSION = 6  # 6: roads cut at the outline of water that stops a walker (A2)
 ROAD_TILE_M = 10_000.  # aco_router.geodata.road_tiles' tiles in the search CRS (the same cached layers)
 ROAD_SPLIT_DEPTH = 4  # a tile past the WFS feature limit is split in four, this many times at most
 
@@ -677,7 +677,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     nothing uncovered. Endpoints outside it raise ValueError. Without an index (its sources are then missing
     anyway) the boundary is unknown and nothing is cut.
 
-    origin_road_id: the DRA line (dra:<id>) the car starts on (vehicle.snap_origin).
+    origin_road_id: the DRA line (dra:<id>) the car starts on (endpoints.prepare).
 
     Returns (result, context): context holds the reported round's grid, grid_info, network, network_info,
     vehicle, vehicle_info, origin and destination (grid CRS), layer_settings (whose area's water layers it used),
@@ -791,7 +791,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
-                                _guidance=_guidance)
+                                join_m=effort.network.endpoint_join_m, _guidance=_guidance)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],

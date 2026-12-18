@@ -22,13 +22,15 @@ max_expansions = 0
 [network]
 # moving-average window (m along the line) smoothing a road's or trail's DEM profile; 0: none
 grade_smoothing_m = 30
+# the requested origin and destination each join their cell, every mapped line within this distance (m) and, this
+# close, each other, by a checked straight walk
+endpoint_join_m = 10
 
 [drive]
 enabled = true
-# the car starts on the nearest drivable road within origin_snap_m of the origin, else no driving;
-# a destination within destination_snap_m of a mapped line is moved onto it
+# the car starts on the nearest drivable road within origin_snap_m of the origin that a checked straight walk
+# from the origin reaches, else no driving
 origin_snap_m = 50
-destination_snap_m = 10
 # hard caps on the drive; 0: none
 max_drive_km = 60
 max_drive_min = 0

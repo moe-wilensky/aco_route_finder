@@ -35,7 +35,8 @@ def close(a, b):
 
 def outcomes(result, context, effort):
     """Replay outside measured intervals using the same endpoint snapping as the journey gate."""
-    ped, vehicle, goal, start, origin = benchmark._snapped(context, effort.drive)
+    prepared = benchmark._snapped(context, effort)
+    ped, vehicle, goal, start = prepared.network, prepared.vehicle, prepared.goal, prepared.start
     params = EffortParams.from_settings(effort)
     drive = DriveParams.from_drive(effort.drive)
     records = {}
@@ -47,7 +48,8 @@ def outcomes(result, context, effort):
             edges = stats.get("drive_edges")
             r = validation.replay_journey(context["grid"], ped, vehicle, params, drive, engine.POLICY[name],
                                           stats["states"], edges, start if edges is not None else None,
-                                          stats.get("stop"), origin=origin, goal=goal)
+                                          stats.get("stop"), origin=context["origin"], goal=goal,
+                                          path=stats.get("origin_path"))
             water = benchmark.journey_water(context, effort, r, one.legs, ped, vehicle)
             replay = {"unknown_cells_on_path": r.walk.unknown_cells if r.walk else 0, "feasible": r.feasible, "reason": r.reason,
                       "effort_min": r.effort_min if r.feasible else None, "water": water,

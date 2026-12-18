@@ -140,8 +140,9 @@ double straight_effort(const EffortParams& params, double horizontal_m, double r
 }
 
 double network_edge_effort(const EffortParams& params, double horizontal_m, double z_from, double z_to,
-                           int surface_class) {
-    return straight_effort(params, horizontal_m, z_to - z_from, params.surface_factors.at(surface_class));
+                           int surface_class, bool approach) {
+    return straight_effort(params, horizontal_m, z_to - z_from,
+                           approach ? params.surface : params.surface_factors.at(surface_class));
 }
 
 double connector_effort(const GridView& grid, const EffortParams& params, long row, long col, double x, double y,

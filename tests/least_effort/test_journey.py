@@ -10,7 +10,7 @@ import pytest
 import reference
 from fixtures import COVERAGE_FIXTURES, FIXTURES, JOURNEY_FIXTURES, grid, journey_drive
 
-from least_effort import effort, engine, validation
+from least_effort import effort, endpoints, engine, validation
 from least_effort import vehicle as vehicles
 from least_effort.contract import PARKING_CONFIRMED, PARKING_UNCERTAIN, UNKNOWN, DriveParams, EffortParams
 from least_effort.results import to_geojson, to_gpx, to_json
@@ -25,33 +25,40 @@ def native():
     pytest.importorskip("least_effort_native")
 
 
-def snapped(case, drive=None):
-    """(ped, vehicle, goal, start) as engine.journey snaps them (goal: a node index or a cell; start: None
-    without driving)."""
+def snapped(case, drive=None, **kw):
+    """endpoints.prepare as engine.journey runs it: the networks with the destination's node, joins and stops and
+    the car's start, the goal (a node index or a cell), the origin's ways out and the car's start vertex."""
     drive = drive or case.drive
-    ped, vehicle = case.ped, case.vehicle
-    snap = vehicles.snap_destination(ped, case.destination, drive.destination_snap_m, vehicle)
-    if snap is not None:
-        ped, vehicle, goal = snap.ped, snap.vehicle, snap.node
-    else:
-        goal = case.grid.cell(*case.destination)
-    start = None
-    if drive.enabled:
-        car = vehicles.snap_origin(vehicle, case.origin, drive.origin_snap_m)
-        if car is not None:
-            vehicle, start = car.vehicle, car.vertex
-    return ped, vehicle, goal, start
+    return endpoints.prepare(case.grid, params(), case.ped, case.vehicle, case.origin, case.destination, drive,
+                             Settings().network.endpoint_join_m, **kw)
 
 
-def j0_seeds(case, vehicle, dparams, policy, start):
-    """The comparison's walking starts with their access, from J0's drive."""
-    seeds = [(case.grid.cell(*case.origin), 0.)]
-    if policy is None or start is None:
+def j0_access(case, prepared):
+    """J0's cost of the walk from the origin to the car's start (the replay's straight walk), None without one."""
+    if prepared.start is None:
+        return None
+    walk = validation.replay_access(case.grid, prepared.network, case.origin,
+                                    prepared.vehicle.nodes[prepared.start], params())
+    assert walk.feasible, walk.reason
+    return walk.effort_min
+
+
+def j0_seeds(case, prepared, dparams, policy):
+    """The comparison's walking starts with their access: the origin's ways out costed by the replay, and the stops
+    from J0's drive plus J0's walk to the car."""
+    seeds = []
+    for seed in prepared.seeds:
+        walk = validation.replay_prefix(case.grid, prepared.network, case.origin, seed.path, seed.state, params())
+        assert walk.feasible, walk.reason
+        assert walk.effort_min == pytest.approx(seed.access, rel=1e-12, abs=1e-12)
+        seeds.append((seed.state, walk.effort_min))
+    if policy is None or prepared.start is None:
         return seeds
-    reached = reference.drive(vehicle, dparams, start, policy)
-    for v, node, parking in vehicle.stops.tolist():
+    reached = reference.drive(prepared.vehicle, dparams, prepared.start, policy)
+    access = j0_access(case, prepared)
+    for v, node, parking in prepared.vehicle.stops.tolist():
         if v in reached and (policy != "conservative" or parking == PARKING_CONFIRMED):
-            seeds.append((int(node), reached[v][0] + dparams.parking_min))
+            seeds.append((int(node), access + reached[v][0] + dparams.parking_min))
     return seeds
 
 
@@ -69,18 +76,22 @@ def test_every_journey_equals_j0_replays_and_judges_its_coverage_as_j0(name):
 def check_journey(case, **kwargs):
     p = params()
     dparams = DriveParams.from_drive(case.drive)
-    ped, vehicle, goal, start = snapped(case)
+    prepared = snapped(case)
+    ped, vehicle, goal, start = prepared.network, prepared.vehicle, prepared.goal, prepared.start
     result = run(case, **kwargs)
     assert set(result.comparisons) == {"walk_only", "conservative"}
     goal_xy = tuple(ped.nodes[goal]) if isinstance(goal, int) else case.grid.centre(*goal)
+    moves = [(seed.state, seed.path) for seed in prepared.seeds]
     for journey, one in [("primary", result)] + list(result.comparisons.items()):
         policy = engine.POLICY[journey]
         drives = policy is not None and start is not None
         cost, record = reference.journey(case.grid, p, ped, vehicle, dparams, policy if drives else None,
-                                         case.grid.cell(*case.origin), start, goal)
-        seeds = j0_seeds(case, vehicle, dparams, policy if drives else None, start)
-        road_edge = reference.road_edge(vehicle, dparams, p, policy, start, goal_xy, cost) if drives else None
-        outside = drives and reference.outside_stops(case.grid, p, ped, vehicle, dparams, policy, start, goal, cost)
+                                         case.origin, moves, start, goal, j0_access(case, prepared))
+        seeds = j0_seeds(case, prepared, dparams, policy if drives else None)
+        access = j0_access(case, prepared)
+        road_edge = reference.road_edge(vehicle, dparams, p, policy, start, goal_xy, cost, access=access) if drives else None
+        outside = drives and reference.outside_stops(case.grid, p, ped, vehicle, dparams, policy, start, goal, cost,
+                                                     access)
         assert one.coverage["road_edge"] == road_edge, journey
         assert one.coverage["vehicle_sources"] == ("given" if drives else "off") and one.coverage["growth"] is None
         assert one.stats["journey"] == journey
@@ -99,10 +110,21 @@ def check_journey(case, **kwargs):
         stop = one.stats["stop"]
         assert (stop is None) == (one.parking is None) == (not [leg for leg in one.legs if leg.kind == "drive"])
         replay = validation.replay_journey(case.grid, ped, vehicle, p, dparams, policy, one.stats["states"],
-                                           one.stats.get("drive_edges"), start, stop,
-                                           origin=case.grid.cell(*case.origin), goal=goal)
+                                           one.stats.get("drive_edges"), start, stop, origin=case.origin, goal=goal,
+                                           path=one.stats["origin_path"])
         assert replay.feasible, replay.reason
         assert replay.effort_min == pytest.approx(one.effort_min, rel=1e-9, abs=1e-12)
+        # The legs run from the requested origin to the requested destination, the walk to the car first.
+        if one.legs:
+            assert one.legs[0].coordinates[0] == pytest.approx(case.origin)
+            assert one.legs[-1].coordinates[-1] == pytest.approx(case.destination)
+        else:
+            assert case.origin == case.destination
+        assert sum(leg.effort_min for leg in one.legs) + (one.parking or {}).get("penalty_min", 0) == pytest.approx(
+            one.effort_min, rel=1e-9, abs=1e-12)
+        if stop is not None:  # the walk to the car first, unless the origin is on the road
+            assert [leg.kind for leg in one.legs][:2] == (["walk", "drive"] if prepared.access.length_m > 0 else
+                                                          ["drive", "walk"][:len(one.legs)])
         # Coverage from the definitions: the seeds with J0's access, the elevation-aware bound, parking outside.
         flags = reference.seeded_coverage(case.grid, p, seeds, goal, ped)
         flags["grid_edge"] = flags["grid_edge"] or bool(outside)
@@ -114,14 +136,35 @@ def check_journey(case, **kwargs):
             drove = [leg.road_ids for leg in one.legs if leg.kind == "drive"]
             want = case.expect[journey]
             assert (drove == []) if want is None else (want in drove[0]), (journey, drove)
+    expect = case.expect
+    if "origin_road" in expect:
+        assert result.endpoints["origin_road"] == expect["origin_road"]
+    if "vehicle_access" in expect:
+        assert result.endpoints["vehicle_access"] == expect["vehicle_access"]
+    if "destination_joins" in expect:
+        assert [j["line"] for j in result.endpoints["destination_joins"] if j["status"] == "joined"] == expect[
+            "destination_joins"]
+    if "parking_point" in expect:
+        assert result.parking["point"] == pytest.approx(expect["parking_point"])
+    if "drive_only" in expect:
+        assert (result.legs[-1].kind == "drive") is expect["drive_only"]
+        assert (result.endpoints["drive_only_stop"] is not None) is expect["drive_only"]
+    if expect.get("straight"):
+        (leg,) = result.legs
+        assert leg.on == "terrain" and leg.coordinates == [case.origin, case.destination]
+        assert result.effort_min == pytest.approx(math.dist(case.origin, case.destination) * p.off_network_factor
+                                                  / p.reference_pace_m_per_min)
+    if "not_from" in expect:  # the last cell the walk stands on before the destination's node
+        cells = [tuple(state) for state in result.stats["states"] if isinstance(state, (list, tuple))]
+        assert result.status != "infeasible" and cells[-1] != expect["not_from"]
     if "elevation_gap" in case.expect:
         assert result.coverage["elevation_gap"] is case.expect["elevation_gap"] and len(j0_seeds(
-            case, vehicle, dparams, "primary", start)) > 2
+            case, prepared, dparams, "primary")) > 2
     if "outside" in case.expect:
         assert reference.outside_stops(case.grid, p, ped, vehicle, dparams, "primary", start, goal,
-                                       result.effort_min) is case.expect["outside"]
+                                       result.effort_min, j0_access(case, prepared)) is case.expect["outside"]
         assert result.coverage["grid_edge"] is True
-        inside = reference.seeded_coverage(case.grid, p, j0_seeds(case, vehicle, dparams, "primary", start), goal, ped)
+        inside = reference.seeded_coverage(case.grid, p, j0_seeds(case, prepared, dparams, "primary"), goal, ped)
         assert not inside["grid_edge"]  # only parking outside sets it
     if "road_edge" in case.expect:
         assert result.coverage["road_edge"] is case.expect["road_edge"]
@@ -132,12 +175,14 @@ def check_journey(case, **kwargs):
 def test_legs_parking_and_totals_add_up():
     native()
     result = run(JOURNEY_FIXTURES["junction_budget"]())
-    drive, *walks = result.legs
-    assert (drive.kind, drive.on, drive.road_ids) == ("drive", "road", ["dra:B", "dra:JP"])
+    access, drive, *walks = result.legs
+    assert (access.kind, access.on, access.coordinates) == ("walk", "terrain", [(15., -145.), (15., -150.)])
+    assert access.length_m == pytest.approx(5.) and access.effort_min == pytest.approx(5. * 1.5 / 80)
+    assert (drive.kind, drive.on, drive.road_ids) == ("drive", "road", ["dra:ramp", "dra:B", "dra:JP"])
     on_jp = result.parking["point"][1] + 1100.  # JP from J (y = -1100) to the stop, on the grid (y > -150)
-    assert on_jp > 950 and drive.surfaces == {"loose": pytest.approx(2030.), "paved": pytest.approx(on_jp)}
-    assert drive.length_m == pytest.approx(2030. + on_jp)
-    assert drive.time_min == pytest.approx(2.03 / 40 * 60 + on_jp / 1000 / 50 * 60)
+    assert on_jp > 950 and drive.surfaces == {"loose": pytest.approx(2030.), "paved": pytest.approx(10. + on_jp)}
+    assert drive.length_m == pytest.approx(10. + 2030. + on_jp)
+    assert drive.time_min == pytest.approx(.01 / 50 * 60 + 2.03 / 40 * 60 + on_jp / 1000 / 50 * 60)
     assert drive.direction_assumed == [[0, len(drive.coordinates) - 1]] and drive.uncertain == []  # no OSM ways
     assert result.parking["point"] == list(drive.coordinates[-1]) == list(walks[0].coordinates[0])
     assert (result.parking["penalty_min"], result.parking["parking"]) == (5., "confirmed")
@@ -145,22 +190,30 @@ def test_legs_parking_and_totals_add_up():
     assert totals["driving_min"] == pytest.approx(drive.time_min)
     assert totals["driving_km"] == pytest.approx(drive.length_m / 1000)
     assert totals["effort"]["driving"] == pytest.approx(drive.effort_min) and totals["effort"]["parking"] == 5.
-    assert totals["effort"]["walking"] == pytest.approx(sum(leg.effort_min for leg in walks))
+    assert totals["effort"]["walking"] == pytest.approx(sum(leg.effort_min for leg in [access, *walks]))
     assert sum(totals["effort"].values()) == pytest.approx(result.effort_min)
-    assert totals["walk_m"] == pytest.approx(sum(leg.length_m for leg in walks))
-    assert result.endpoints["car_start"] == [15., -160.] and result.endpoints["vehicle_access"] == "road"
+    assert totals["walk_m"] == pytest.approx(sum(leg.length_m for leg in [access, *walks]))
+    assert result.endpoints["car_start"] == [15., -150.] and result.endpoints["vehicle_access"] == "road"
+    assert result.endpoints["origin_offset_m"] == pytest.approx(5.)
 
 
-def test_a_destination_beside_a_road_finishes_with_the_drive():
+def test_a_destination_beside_a_road_is_walked_to_from_where_the_car_parks():
+    """Before A2 the destination 4 m off the road was moved onto it and the journey ended with the drive; now the
+    car parks where the destination joins the road and the 4 m are walked. On the road, the drive finishes."""
     native()
     result = run(JOURNEY_FIXTURES["drive_only"]())
-    assert [leg.kind for leg in result.legs] == ["drive"] and result.totals["walk_m"] == 0
-    assert result.endpoints["destination_snapped"] and result.endpoints["destination_offset_m"] == pytest.approx(4.)
-    assert result.endpoints["destination_point"] == [1105., -84.] == result.parking["point"]
-    assert result.effort_min == pytest.approx(result.legs[0].effort_min + 5.)
+    assert [leg.kind for leg in result.legs] == ["walk", "drive", "walk"] and result.legs[-1].length_m == pytest.approx(4.)
+    assert result.parking["point"] == [1105., -84.] and result.endpoints["drive_only_stop"] is None
+    (join,) = result.endpoints["destination_joins"]
+    assert (join["line"], join["status"], join["offset_m"]) == ("dra:R", "joined", pytest.approx(4.))
+    on = run(JOURNEY_FIXTURES["drive_only_on_road"]())
+    assert [leg.kind for leg in on.legs] == ["walk", "drive"] and on.parking["point"] == [1105., -84.]
+    assert on.effort_min == pytest.approx(on.legs[0].effort_min + on.legs[1].effort_min + 5.)
     off = run(JOURNEY_FIXTURES["drive_only_off_line"]())
-    assert not off.endpoints["destination_snapped"] and off.legs[-1].kind == "walk"
-    assert off.endpoints["destination_cell"] == [8, 112] and off.legs[-1].coordinates[-1] == (1125., -85.)
+    assert off.endpoints["destination_joins"] == [] and off.legs[-1].kind == "walk"
+    assert off.endpoints["destination_cell"] == [8, 112] and off.legs[-1].coordinates[-1] == (1120., -80.)
+    highway = run(JOURNEY_FIXTURES["drive_only_highway"]())
+    assert highway.parking is None and highway.endpoints["drive_only_stop"] is None
 
 
 def test_walking_wins_when_parking_costs_more_and_without_a_road_or_driving():
@@ -199,31 +252,43 @@ def test_the_policies_drive_different_roads():
     native()
     case = JOURNEY_FIXTURES["policies"]()
     result = run(case)
-    primary, conservative = result.legs[0], result.comparisons["conservative"].legs[0]
-    assert primary.road_ids == ["dra:G"] and primary.uncertain  # through the gate of unknown state
-    assert conservative.road_ids == ["dra:D"] and conservative.uncertain == []
+    drive = lambda journey: next(leg for leg in journey.legs if leg.kind == "drive")
+    primary, conservative = drive(result), drive(result.comparisons["conservative"])
+    assert primary.road_ids == ["dra:ramp", "dra:G"] and primary.uncertain  # through the gate of unknown state
+    assert conservative.road_ids == ["dra:ramp", "dra:D"] and conservative.uncertain == []
     assert result.comparisons["conservative"].parking["parking"] == "confirmed"
     assert result.effort_min < result.comparisons["conservative"].effort_min
     # The conservative replay refuses the primary drive, and a stop whose parking is not confirmed.
     p, dparams = params(), DriveParams.from_drive(case.drive)
-    ped, vehicle, _, start = snapped(case)
+    prepared = snapped(case)
+    ped, vehicle, start = prepared.network, prepared.vehicle, prepared.start
+    at = dict(origin=case.origin)
     assert not validation.replay_journey(case.grid, ped, vehicle, p, dparams, "conservative", result.stats["states"],
-                                         result.stats["drive_edges"], start, result.stats["stop"]).feasible
+                                         result.stats["drive_edges"], start, result.stats["stop"], **at).feasible
     other = result.comparisons["conservative"]
     stops = vehicle.stops.copy()
     stops[other.stats["stop"], 2] = PARKING_UNCERTAIN
     replay = validation.replay_journey(case.grid, ped, vehicle.with_parts(stops=stops), p, dparams, "conservative",
-                                       other.stats["states"], other.stats["drive_edges"], start, other.stats["stop"])
+                                       other.stats["states"], other.stats["drive_edges"], start, other.stats["stop"], **at)
     assert not replay.feasible and "not confirmed" in replay.reason
     wrong = validation.replay_journey(case.grid, ped, vehicle, p, dparams, "conservative", other.stats["states"],
-                                      other.stats["drive_edges"][:-1], start, other.stats["stop"])
+                                      other.stats["drive_edges"][:-1], start, other.stats["stop"], **at)
     assert not wrong.feasible and "the drive ends" in wrong.reason
     elsewhere = validation.replay_journey(case.grid, ped, vehicle, p, dparams, "conservative", other.stats["states"],
-                                          other.stats["drive_edges"], start, other.stats["stop"], goal=(0, 0))
+                                          other.stats["drive_edges"], start, other.stats["stop"], goal=(0, 0), **at)
     assert not elsewhere.feasible and "not at the goal" in elsewhere.reason
     walk = result.comparisons["walk_only"]
-    assert not validation.replay_journey(case.grid, ped, vehicle, p, dparams, None, walk.stats["states"],
-                                         origin=(0, 0)).feasible
+    walked = validation.replay_journey(case.grid, ped, vehicle, p, dparams, None, walk.stats["states"], **at,
+                                       path=walk.stats["origin_path"])
+    assert walked.feasible and walked.effort_min == pytest.approx(walk.effort_min, rel=1e-9)
+    elsewhere = validation.replay_journey(case.grid, ped, vehicle, p, dparams, None, walk.stats["states"],
+                                          origin=case.grid.centre(0, 0))  # a straight walk from there: dearer
+    assert elsewhere.effort_min > walk.effort_min + 1
+    # The walk to the car is part of the journey: from a point across a barrier it fails.
+    case.grid.mask[14, 1] = 1  # BARRIER: the origin's own cell, which the walk to the ramp crosses
+    assert "walk to the car" in validation.replay_journey(
+        case.grid, ped, vehicle, p, dparams, "conservative", other.stats["states"], other.stats["drive_edges"], start,
+        other.stats["stop"], **at).reason
 
 
 def test_a_limit_leaves_the_journeys_unproven():
@@ -278,7 +343,7 @@ def test_journey_exports_name_each_journey_and_mark_the_parking():
     result = run(JOURNEY_FIXTURES["junction_budget"]())
     out = to_json(result)
     assert set(out["comparisons"]) == {"walk_only", "conservative"} and out["totals"] == result.totals
-    assert out["legs"][0]["on"] == "road" and out["parking"]["parking"] == "confirmed"
+    assert [leg["on"] for leg in out["legs"][:2]] == ["terrain", "road"] and out["parking"]["parking"] == "confirmed"
     assert out["comparisons"]["walk_only"]["effort_min"] == result.comparisons["walk_only"].effort_min
     features = to_geojson(result)["features"]
     journeys = [f["properties"]["journey"] for f in features]
@@ -286,12 +351,13 @@ def test_journey_exports_name_each_journey_and_mark_the_parking():
     parking = [f for f in features if f["properties"]["kind"] == "parking"]
     assert [f["properties"]["journey"] for f in parking] == ["primary", "conservative"]
     assert all(f["geometry"]["type"] == "Point" for f in parking)
-    drive = features[0]["properties"]
-    assert (drive["kind"], drive["on"], drive["road_ids"]) == ("drive", "road", ["dra:B", "dra:JP"])
+    walk, drive = features[0]["properties"], features[1]["properties"]  # the walk to the car, then the drive
+    assert (walk["kind"], walk["on"]) == ("walk", "terrain")
+    assert (drive["kind"], drive["on"], drive["road_ids"]) == ("drive", "road", ["dra:ramp", "dra:B", "dra:JP"])
     ns = {"g": "http://www.topografix.com/GPX/1/1"}
     root = ET.fromstring(to_gpx(result))
     names = [t.find("g:name", ns).text for t in root.findall("g:trk", ns)]
-    assert names[:2] == ["primary 1 drive", "primary 2 walk on terrain"]
+    assert names[:3] == ["primary 1 walk on terrain", "primary 2 drive", "primary 3 walk on terrain"]
     assert "walk_only 1 walk on terrain" in names
     assert [w.find("g:name", ns).text for w in root.findall("g:wpt", ns)] == ["primary parking", "conservative parking"]
 

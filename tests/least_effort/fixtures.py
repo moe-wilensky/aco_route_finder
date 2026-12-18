@@ -777,10 +777,22 @@ def journey_drive(**values):
     return out
 
 
+# The car starts on a ramp (drivable, not walked) this far from the origin, running to the roads' start: on the
+# grid's edge below an origin in the bottom row, so no sliver of road lies inside the grid (J0's exact-minute drive
+# labels multiply on short edges).
+SPUR_M = 5.
+
+
 def journey_case(roads, destination=GOAL, z=None, origin=ORIGIN, area=AREA, osm=None, expect=None, mask=None,
-                 **drive):
-    """roads: (source, points, road_class, surface, kind) on a field of z (default flat 15 x 120) and mask."""
+                 start=S, spur=True, **drive):
+    """roads: (source, points, road_class, surface, kind) on a field of z (default flat 15 x 120) and mask. spur: a
+    ramp dra:ramp from SPUR_M beside the origin (towards `start`) to `start`, where the roads begin outside the
+    grid: the car's start lies in the grid, so the walk to it can be checked, and walkers never use the ramp."""
     g = grid(np.zeros((15, 120)) if z is None else z, mask)
+    if spur:
+        o, s = np.asarray(origin, float), np.asarray(start, float)
+        foot = o + (s - o) / np.hypot(*(s - o)) * SPUR_M
+        roads = [("dra:ramp", [tuple(foot), tuple(s)], "ramp", "paved", "road"), *roads]
     lines, walk = [], []
     for source, points, cls, surface, kind in roads:
         lines.append(road_line(source, points, cls, surface, kind))
@@ -878,13 +890,13 @@ def road_behind_cliff():
     start = (-30., -25.)
     return journey_case([paved("dra:A", [start, (-30, -65), (50, -65)]),
                          paved("dra:B", [start, (-200, -25), (-200, -400), (400, -400), (400, -135), (160, -135)])],
-                        destination=(35., -125.), z=_cliff_grid().elevation, origin=(5., -25.),
+                        destination=(35., -125.), z=_cliff_grid().elevation, origin=(5., -25.), start=start,
                         expect={"primary": "dra:B"})
 
 
 def drive_only(destination=(1109., -84.)):
-    """A paved road S -> (1105, -160) -> (1105, -60). A destination 4 m from it is moved onto it and a stop
-    made there: the journey ends with the drive (no walking). At (1120, -80), 15 m off, it is not."""
+    """A paved road S -> (1105, -160) -> (1105, -60). A destination 4 m from it joins it: a stop is made where it
+    joins and the journey ends with the 4 m walk from there. At (1120, -80), 15 m off, it joins no line."""
     return journey_case([paved("dra:R", [S, (1105, -160), (1105, -60)])], destination=destination)
 
 
@@ -897,7 +909,7 @@ def walk_wins():
 
 def no_road_near():
     """walk_wins with the origin 200 m from the nearest road (origin_snap_m 50): every journey walks."""
-    return journey_case([paved("dra:R", [(215, -350), (1105, -350)])], destination=(205., -145.),
+    return journey_case([paved("dra:R", [(215, -350), (1105, -350)])], destination=(205., -145.), spur=False,
                         expect={"primary": None, "vehicle_access": "no_road"})
 
 
@@ -922,6 +934,70 @@ def road_area_edge(max_drive_km=0.):
                         expect={"road_edge": not max_drive_km})
 
 
+# --- Exact endpoints (completion plan A2): the requested points join their cell, mapped lines within
+# endpoint_join_m and each other by checked straight walks; the car starts where such a walk reaches a road ---
+
+def riverbank(near=True):
+    """Column 4 (x 40-50) is a river from edge to edge. The origin (33, -103) is on its west bank. Road A runs up
+    the east bank (x = 55, 22 m away) and road B up the west bank to (25, -130) (28 m away); both leave a trunk T
+    that runs south of the grid to the goal. The car cannot start on A (the walk to it crosses the river), so it
+    starts on B; without B (near=False) no road can be reached: no journey drives, and none crosses the river."""
+    mask = np.zeros((15, 120), np.uint8)
+    mask[:, 4] = BARRIER
+    roads = [paved("dra:T", [(25, -200), (1105, -200), (1105, -100)]), paved("dra:A", [(55, -200), (55, -100)])]
+    if near:
+        roads.append(paved("dra:B", [(25, -200), (25, -130)]))
+    expect = ({"primary": "dra:B", "origin_road": "dra:B"} if near else
+              {"vehicle_access": "no_access"} | {name: "exhausted" for name in ("primary", "walk_only", "conservative")})
+    return journey_case(roads, origin=(33., -103.), mask=mask, spur=False, expect=expect)
+
+
+def cliff_road():
+    """_cliff_grid (foot rows 0-6 at 0 m, top rows 7-14 at 20 m, a ramp in columns 24-29) with a road along the top
+    (y = -71, 7 m from both endpoints and 12 m above them) and one along the foot (y = -55, 9 m from them), joined
+    west of the grid; no parking penalty, so driving 150 m beats walking it. The origin (5, -64) and destination
+    (155, -64) are on the foot: the climb to the top road is far too steep, so the car starts on the foot road, the
+    destination joins only the foot road, and the car parks there."""
+    roads = [paved("dra:top", [(-50, -71), (-50, -150), (-300, -150), (-300, 300), (-60, 300), (-60, -55)]),
+             paved("dra:toplink", [(-50, -71), (280, -71)]), paved("dra:foot", [(-60, -55), (280, -55)])]
+    return journey_case(roads, destination=(155., -64.), z=_cliff_grid().elevation, origin=(5., -64.), spur=False,
+                        parking_min=0., expect={"primary": "dra:foot", "origin_road": "dra:foot",
+                                                "destination_joins": ["dra:foot"], "parking_point": [155., -55.]})
+
+
+def parallel_roads():
+    """The destination (1104, -56) lies between a highway H 4 m west of it (no stopping) and a local road F 7 m
+    east: it joins both, and the car parks on F where the destination joins it, 7 m away."""
+    roads = [paved("dra:T", [S, (1250, -160)]), ("dra:H", [(1100, -160), (1100, -20)], "highway", "paved", "road"),
+             paved("dra:F", [(1111, -160), (1111, -20)])]
+    return journey_case(roads, destination=(1104., -56.),
+                        expect={"primary": "dra:F", "parking_point": [1111., -56.],
+                                "destination_joins": ["dra:H", "dra:F"]})
+
+
+def same_cell():
+    """Origin (1101, -51) and destination (1108, -57), two points of cell (5, 110), no road: the walk is the
+    straight line between them (9.22 m; by the cell's centre 9.26 m)."""
+    return journey_case([], origin=(1101., -51.), destination=(1108., -57.), spur=False, enabled=False,
+                        expect={"primary": None, "straight": True})
+
+
+def drive_only_on_road(road_class="local"):
+    """drive_only's road with the destination on it at (1105, -84): a car may stop there, so the journey ends with
+    the drive. On a highway (no stopping) the journey walks to it from the ramp."""
+    return journey_case([(("dra:R", [S, (1105, -160), (1105, -60)], road_class, "paved", "road"))],
+                        destination=(1105., -84.), expect={"drive_only": road_class != "highway"})
+
+
+def steep_destination():
+    """No network; a 60% slope rising east. The destination, 0.3 m east of the centre of cell (7, 10), is out of
+    reach from that centre (60% up), so the walk enters from a neighbouring cell's centre (north and south level
+    with it, the diagonals about 43%)."""
+    g = grid(np.tile(np.arange(20) * CELL * .6 + 3., (15, 1)))
+    return JourneyCase(g, None, None, g.centre(7, 2), (105.3, -75.), journey_drive(enabled=False),
+                       {"primary": None, "not_from": (7, 10)})
+
+
 JOURNEY_FIXTURES = {
     "competing": competing_journeys, "competing_cap": lambda: competing_journeys(6.),
     "junction_budget": junction_journey, "junction_uncapped": lambda: junction_journey(0.),
@@ -931,4 +1007,7 @@ JOURNEY_FIXTURES = {
     "road_area_edge": road_area_edge, "road_area_edge_capped": lambda: road_area_edge(1.4),
     "walled_origin": walled_origin, "void_origin": lambda: walled_origin(void=True), "gap_by_stop": gap_by_stop,
     "park_outside": park_outside, "ringed_goal": ringed_goal, "void_ringed_goal": lambda: ringed_goal(void=True),
+    "riverbank": riverbank, "riverbank_no_access": lambda: riverbank(near=False), "cliff_road": cliff_road,
+    "parallel_roads": parallel_roads, "same_cell": same_cell, "drive_only_on_road": drive_only_on_road,
+    "drive_only_highway": lambda: drive_only_on_road("highway"), "steep_destination": steep_destination,
 }

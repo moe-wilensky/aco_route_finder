@@ -15,8 +15,11 @@
 
 namespace least_effort {
 
-// Network.edge_flags bits: 1 bridge, 2 tunnel, 32 assumed bridge (the search treats them alike).
-inline constexpr unsigned kNetworkFlags = 1u | 2u | 32u;
+// Network.edge_flags bits: 1 bridge, 2 tunnel, 32 assumed bridge (the search treats them alike), 64 approach: a
+// straight walk off the network joining a requested endpoint to its cell or a mapped line, costed with the
+// off-network surface factor instead of its class's.
+inline constexpr unsigned kApproach = 64u;
+inline constexpr unsigned kNetworkFlags = 1u | 2u | 32u | kApproach;
 
 struct NetworkView {
     const double* nodes = nullptr;

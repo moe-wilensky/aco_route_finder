@@ -510,6 +510,15 @@ void test_coverage() {
     const Graph assumed(shore_view, exit, with_roads);
     r = reverse_dijkstra(shore_view, with_roads, shore.at(20, 16), shore.at(20, 26), {}, &assumed);
     check(r.status == Status::kOptimal, "an assumed bridge is accepted");
+    // An approach edge (an endpoint's straight walk) costs as off-network walking, not as its surface class.
+    flags.assign(3, 0);
+    flags[0] = kApproach;
+    const Graph approached(shore_view, exit, with_roads);
+    const double off = straight_effort(with_roads, 5.0, 0.0, with_roads.surface);
+    const double road = straight_effort(with_roads, 5.0, 0.0, with_roads.surface_factors[0]);
+    check(off > road && near(approached.out_cost[approached.offsets[0]], off) &&
+              near(leaving.out_cost[leaving.offsets[0]], road),
+          "an approach edge is walked at the off-network factor");
     flags[1] = 4;
     bool refused = false;
     try {

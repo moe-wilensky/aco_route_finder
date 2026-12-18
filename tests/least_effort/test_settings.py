@@ -32,6 +32,9 @@ def test_unknown_sections_and_keys_are_rejected():
     {"network": {"grade_smoothing_m": -1}},
     {"network": {"grade_smoothing_m": "nan"}},
     {"network": {"junction_m": 1}},
+    {"network": {"endpoint_join_m": -1}},
+    {"network": {"endpoint_join_m": "inf"}},
+    {"drive": {"destination_snap_m": 10}},  # replaced by network.endpoint_join_m (A2)
     {"search": {"time_limit_s": 0}},
     {"search": {"memory_limit_mb": -1}},
     {"search": {"max_expansions": -1}},

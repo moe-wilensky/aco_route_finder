@@ -356,22 +356,15 @@ def measure_walk(payload, name):
             "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, "error": None}
 
 
-def _snapped(context, drive):
-    """(ped, vehicle, goal, start, origin cell) as engine.journey snaps the endpoints of geodata.journey's last
-    round (goal: a node index or a cell; start: None without driving)."""
-    from . import vehicle as vehicles
-    grid, ped, vehicle = context["grid"], context["network"], context["vehicle"]
-    snap = vehicles.snap_destination(ped, context["destination"], drive.destination_snap_m, vehicle)
-    if snap is not None:
-        ped, vehicle, goal = snap.ped, snap.vehicle if vehicle is not None else None, snap.node
-    else:
-        goal = grid.cell(*context["destination"])
-    start = None
-    if drive.enabled and vehicle is not None and len(vehicle.edges):
-        car = vehicles.snap_origin(vehicle, context["origin"], drive.origin_snap_m, context.get("origin_road_id"))
-        if car is not None:
-            vehicle, start = car.vehicle, car.vertex
-    return ped, vehicle, goal, start, grid.cell(*context["origin"])
+def _snapped(context, effort):
+    """endpoints.prepare as engine.journey runs it on geodata.journey's last round: the networks with the
+    destination's node, joins and stops, the goal, the origin's ways out and the car's start (None without
+    driving)."""
+    from . import endpoints
+    from .contract import EffortParams
+    return endpoints.prepare(context["grid"], EffortParams.from_settings(effort), context["network"],
+                             context["vehicle"], context["origin"], context["destination"], effort.drive,
+                             effort.network.endpoint_join_m, context.get("origin_road_id"))
 
 
 def rescore_journey(grid, params, dparams, baseline):
@@ -430,7 +423,7 @@ def journey_water(context, effort, replayed, legs, ped, vehicle):
         _evidence[key] = geodata.water_evidence(area, grid, roads=geodata.road_tiles(
             area, grid.crs, geodata.grid_box(grid), fetch=False))
     return dataclasses.asdict(validation.replay_water(*_evidence[key], effort.water, grid, replayed.walk, legs, ped,
-                                                      vehicle, replayed.drive))
+                                                      vehicle, replayed.drive, replayed.origin))
 
 
 def measure_journey(payload, name):
@@ -463,7 +456,8 @@ def measure_journey(payload, name):
     say("replaying")
     journeys = {engine.COMPARISONS[0]: result} | result.comparisons
     warm_journeys = {engine.COMPARISONS[0]: warm} | warm.comparisons
-    ped, vehicle, goal, start, origin = _snapped(context, effort.drive)
+    prepared = _snapped(context, effort)
+    ped, vehicle, goal, start = prepared.network, prepared.vehicle, prepared.goal, prepared.start
     records = {}
     for journey_name, one in journeys.items():
         proven = one.stats["search_status"] == "optimal"
@@ -473,7 +467,8 @@ def measure_journey(payload, name):
             replayed = validation.replay_journey(context["grid"], ped, vehicle, params, dparams, policy,
                                                  one.stats["states"], one.stats.get("drive_edges"),
                                                  start if one.stats.get("drive_edges") is not None else None,
-                                                 one.stats.get("stop"), origin=origin, goal=goal)
+                                                 one.stats.get("stop"), origin=context["origin"], goal=goal,
+                                                 path=one.stats.get("origin_path"))
             replay = {"feasible": replayed.feasible, "reason": replayed.reason,
                       "effort_min": replayed.effort_min if replayed.feasible else None,
                       "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)

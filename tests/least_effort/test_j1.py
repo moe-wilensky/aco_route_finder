@@ -1,5 +1,7 @@
 """Exact regression data captured from 9f285d9 before extracting the shared walking core. unknown_cells_on_path of
-rough_2 to rough_5_network is later (2026-12-17): the cells a path's network edges lie in count since then."""
+rough_2 to rough_5_network is later (2026-12-17): the cells a path's network edges lie in count since then. Exact
+endpoints (A2, 2026-12-17) changed only journeys whose ends are not cell centres or that drive (the walk to the car,
+5 m, and the ramp it starts on) and added their fixtures; every walk and every other walk_only journey is as before."""
 import json
 import math
 from pathlib import Path
@@ -50,7 +52,9 @@ def test_j1_pins():
         assert all(0 <= t <= stats["runtime_s"] for t, _ in trace), key
         assert all(a <= b and x > y for (a, x), (b, y) in zip(trace, trace[1:])), key
         if stats["search_status"] == "optimal":
-            assert trace[-1][1] == result.effort_min, key
+            # The native cost (seed access + dist) and the legs' sum (walk to the car, drive, walk, parking) add the
+            # same terms in another order.
+            assert trace[-1][1] == pytest.approx(result.effort_min, rel=1e-12), key
         else:
             assert not trace, key
         if key.startswith("walk/"):

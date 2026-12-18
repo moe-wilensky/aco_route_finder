@@ -312,18 +312,19 @@ def drive_over(tmp_path, bridges=(), gated=(), crossing="local"):
 def replayed_journey(effort, result, context):
     from least_effort import benchmark
     from least_effort.contract import DriveParams
-    ped, cars, goal, start, origin = benchmark._snapped(context, effort.drive)
+    prepared = benchmark._snapped(context, effort)
+    ped, cars = prepared.network, prepared.vehicle
     replay = validation.replay_journey(context["grid"], ped, cars, defaults(), DriveParams.from_drive(effort.drive), "primary",
                                        result.stats["states"], result.stats.get("drive_edges"),
-                                       start if result.parking else None, result.stats.get("stop"),
-                                       origin=origin, goal=goal)
+                                       prepared.start if result.parking else None, result.stats.get("stop"),
+                                       origin=context["origin"], goal=prepared.goal, path=result.stats["origin_path"])
     return replay, lambda legs: benchmark.journey_water(context, effort, replay, legs, ped, cars)
 
 
 def test_a_drive_reports_its_assumed_bridges_and_what_was_not_checked(tmp_path):
     pytest.importorskip("least_effort_native")
     _, effort, result, context = drive_over(tmp_path)
-    drive = result.legs[0]
+    k, drive = next((k, leg) for k, leg in enumerate(result.legs) if leg.kind == "drive")
     (x, y), = drive.assumed_bridges
     assert (x - X0, y) == (pytest.approx(450, abs=6), pytest.approx(ROW + 100, abs=.1))
     west = context["grid"].origin_x - (X0 - 300)  # the road outside the grid: both legs west of it and the link
@@ -332,7 +333,7 @@ def test_a_drive_reports_its_assumed_bridges_and_what_was_not_checked(tmp_path):
     assert any("were not checked" in w for w in result.warnings)
     _, water = replayed_journey(effort, result, context)
     assert water(result.legs) == {"feasible": True, "assumed": 1, "reason": None}
-    silent = [replace(drive, assumed_bridges=[]), *result.legs[1:]]
+    silent = [*result.legs[:k], replace(drive, assumed_bridges=[]), *result.legs[k + 1:]]
     assert "0 assumed bridges reported, 1 crossed" in water(silent)["reason"]
     flags = context["vehicle"].edge_flags  # the replay takes a bridge from the road's own record, not from the network
     flags[flags & ASSUMED_BRIDGE != 0] = BRIDGE
@@ -343,7 +344,7 @@ def test_a_drive_reports_its_assumed_bridges_and_what_was_not_checked(tmp_path):
 def test_a_bridge_documents_a_drives_crossing(tmp_path):
     pytest.importorskip("least_effort_native")
     _, effort, result, context = drive_over(tmp_path, [[(X0 + 435, ROW + 100), (X0 + 465, ROW + 100)]])
-    assert not result.legs[0].assumed_bridges and not (context["vehicle"].edge_flags & ASSUMED_BRIDGE).any()
+    assert not any(leg.assumed_bridges for leg in result.legs) and not (context["vehicle"].edge_flags & ASSUMED_BRIDGE).any()
     assert replayed_journey(effort, result, context)[1](result.legs)["feasible"]
 
 
@@ -356,7 +357,8 @@ def test_the_replay_follows_a_drive_through_a_gate_and_over_a_ramp(tmp_path, gat
     driven = cars.edge_flags[result.stats["drive_edges"]]
     assert ((driven & GATE_UNKNOWN) != 0).any() == bool(gated) and ((driven & ASSUMED_BRIDGE) != 0).any()
     water = replayed_journey(effort, result, context)[1](result.legs)
-    assert water["feasible"] and water["assumed"] == len(result.legs[0].assumed_bridges) > 0
+    drive = next(leg for leg in result.legs if leg.kind == "drive")
+    assert water["feasible"] and water["assumed"] == len(drive.assumed_bridges) > 0
 
 
 def test_an_edge_split_twice_keeps_valid_flags_and_a_flag_in_a_dry_cell_is_refused():
@@ -378,7 +380,8 @@ def test_an_edge_split_twice_keeps_valid_flags_and_a_flag_in_a_dry_cell_is_refus
 
 
 def test_a_road_split_beside_the_water_keeps_a_valid_flag(tmp_path):
-    """The destination 4 m over the river on a road: the edge splits there, and the half within shore_m keeps the flag."""
+    """The destination 4 m over the river on a road: the road is cut where it meets the river, so the destination
+    stands on its flagged part (an assumed bridge) and is reached along it; the flag stays valid."""
     pytest.importorskip("least_effort_native")
     area = local_area(tmp_path)
     area.settings.end_lon, area.settings.end_lat = lonlat(X0 + 444, ROW)
@@ -390,7 +393,7 @@ def test_a_road_split_beside_the_water_keeps_a_valid_flag(tmp_path):
     effort.area.max_buffer_m = 200.
     effort.drive.road_margin_m = effort.drive.max_road_margin_m = 1000.
     result, context = geodata.journey(area.settings, effort, 10, fetch=False)
-    assert result.legs and result.endpoints["destination_snapped"]
+    assert result.legs and result.endpoints["destination_joins"][0]["status"] == "on an assumed bridge"
     water = replayed_journey(effort, result, context)[1](result.legs)
     assert water["feasible"], water["reason"]
 
@@ -446,39 +449,61 @@ def test_the_replay_refuses_wrong_flags_and_open_ground_over_water():
     assert not validation.replay_water(small, {}, Rules(), grid, walked, [leg]).feasible
 
 
+def _lake_road(bridges=(), parking=(), lake=(101, 299), end=395.):
+    """A road from x 5 to `end` along y = 105 over a lake from x lake[0] to lake[1], on a 20 x 40 grid of 10 m cells."""
+    water = Water(WaterLayers(lakes=[shapely.box(lake[0], 0, lake[1], 200)], bridges=list(bridges)))
+    mask = np.where(water.blocked_cells((20, 40), 10., 0., 200.), BARRIER, OPEN).astype(np.uint8)
+    grid = TerrainGrid(np.zeros((20, 40)), mask, 10., 0., 200., "EPSG:3005")
+    points = np.array([[5., 105.], [end, 105.]])
+    ped = network.build([Line("a", points, 0, drivable=True)], grid, 30, water=water)
+    road = vehicle.RoadLine("a", points, vehicle.classify_dra_vehicle("road", "local", "paved"))
+    cars, counts = vehicle.build([road], (0., 0., 400., 200.), grid, ped, vehicle.OsmData(parking=list(parking)),
+                                 water=water)
+    cars, ped = vehicle.attach(cars, ped)
+    return grid, ped, cars, counts
+
+
+def _destination(grid, ped, cars, x):
+    from least_effort import endpoints
+    from fixtures import journey_drive
+    return endpoints.prepare(grid, defaults(), ped, cars, (15., 105.), (x, 105.), journey_drive(), 10.)
+
+
 @pytest.mark.parametrize("bridges", [(), (shapely.LineString([(95, 105), (305, 105)]),)], ids=["assumed", "documented"])
 def test_a_car_does_not_stop_on_a_bridge_over_water(bridges):
     pytest.importorskip("least_effort_native")
-    water = Water(WaterLayers(lakes=[shapely.box(101, 0, 299, 200)], bridges=list(bridges)))
-    mask = np.where(water.blocked_cells((20, 40), 10., 0., 200.), BARRIER, OPEN).astype(np.uint8)
-    grid = TerrainGrid(np.zeros((20, 40)), mask, 10., 0., 200., "EPSG:3005")
-    points = np.array([[5., 105.], [395., 105.]])
-    ped = network.build([Line("a", points, 0, drivable=True)], grid, 30, water=water)
-    road = vehicle.RoadLine("a", points, vehicle.classify_dra_vehicle("road", "local", "paved"))
-    osm = vehicle.OsmData(parking=[(150., 150.)])  # beside the water, matched to the road over it
-    cars, counts = vehicle.build([road], (0., 0., 400., 200.), grid, ped, osm, water=water)
+    grid, ped, cars, counts = _lake_road(bridges, parking=[(150., 150.)])  # parking beside the water, matched to the road over it
     assert counts["parking"] == 1
-    cars, ped = vehicle.attach(cars, ped)
     x = cars.nodes[cars.stops[:, 0], 0]
     assert len(x) and not ((x > 101) & (x < 299)).any() and (x == 100).any() and (x == 300).any()  # the ends stay
-    snap = vehicle.snap_destination(ped, (200., 105.), 10., cars)
-    assert snap.vertex is not None and snap.stop is None
+    prepared = _destination(grid, ped, cars, 200.)
+    assert prepared.endpoints["drive_only_stop"] is None
+
+
+@pytest.mark.parametrize("bridges", [(), (shapely.LineString([(95, 105), (305, 105)]),)], ids=["assumed", "documented"])
+def test_lines_are_flagged_only_where_they_lie_over_the_water(bridges):
+    """A1's leftover: the edges reaching into the lake (x 100-110 and 290-300) used to be flagged whole, so a
+    destination on their dry part got no stop and a walk along it was said to cross an assumed bridge. The lines are
+    now split where they meet the lake's outline."""
+    grid, ped, cars, _ = _lake_road(bridges)
+    for net in (ped, cars):
+        flagged = net.edge_flags & (BRIDGE | ASSUMED_BRIDGE) != 0
+        x = net.nodes[net.edges[flagged]][..., 0]
+        assert x.min() == 101. and x.max() == 299.
+        dry = net.nodes[net.edges[~flagged]][..., 0]
+        assert ((dry <= 101.) | (dry >= 299.)).all()
+    for x in (100.5, 299.5):  # on the road, on dry ground in a closed cell
+        prepared = _destination(grid, ped, cars, x)
+        assert prepared.endpoints["drive_only_stop"] is not None, x
 
 
 def test_parking_where_a_road_ends_just_over_a_bridge_stays():
     """The road's last edge starts over the water, so it is flagged; its end is dry ground."""
-    water = Water(WaterLayers(lakes=[shapely.box(101, 0, 306.5, 200)]))
-    mask = np.where(water.blocked_cells((20, 40), 10., 0., 200.), BARRIER, OPEN).astype(np.uint8)
-    grid = TerrainGrid(np.zeros((20, 40)), mask, 10., 0., 200., "EPSG:3005")
-    ped = network.build([Line("a", np.array([[5., 105.], [309., 105.]]), 0, drivable=True),
-                         Line("b", np.array([[309., 105.], [395., 105.]]), 1)], grid, 30, water=water)
-    road = vehicle.RoadLine("a", np.array([[5., 105.], [309., 105.]]), vehicle.classify_dra_vehicle("road", "local", "paved"))
     for parking in ([], [(309., 110.)]):
-        cars, _ = vehicle.build([road], (0., 0., 400., 200.), grid, ped, vehicle.OsmData(parking=parking), water=water)
+        grid, ped, cars, _ = _lake_road(parking=parking, lake=(101, 306.5), end=309.)
         assert len(cars.parking) == len(parking)
-        cars, walk = vehicle.attach(cars, ped)
         assert cars.nodes[cars.stops[:, 0], 0].max() == 309
-        assert vehicle.snap_destination(walk, (309., 105.), 10., cars).stop is not None
+        assert _destination(grid, ped, cars, 309.).endpoints["drive_only_stop"] is not None
 
 
 def test_vehicle_edges_outside_the_grid_are_not_judged():

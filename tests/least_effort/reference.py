@@ -318,15 +318,17 @@ def seeded_edge_join(grid, params, seeds, goal, network=None):
     return any(_edge(grid, network, s) for s in region) and any(_edge(grid, network, s) for s in flood)
 
 
-def journey(grid, params, network, vehicle, drive_params, policy, origin, start, goal):
-    """J0's journey: a forward `heapq` Dijkstra from the origin cell (walking, at 0) and, when `policy` is given
-    (None: walk only) and `start` is a vertex, the car's start (driving, at 0) over walking states (cells and
+def journey(grid, params, network, vehicle, drive_params, policy, origin, moves, start, goal, access=None):
+    """J0's journey: a forward `heapq` Dijkstra from the origin point's ways out (`moves`: (state, path) pairs, each
+    costed by validation.replay_prefix; the infeasible ones dropped) and, when `policy` is given (None: walk only)
+    and `start` is a vertex, the car's start (driving, at `access`: the walk to it) over walking states (cells and
     nodes, movements costed by validation.replay_walk as `walk` does) and driving states (vertex plus the exact
     minutes and metres used for each capped resource, so none dominates another; edges costed by
     validation.replay_drive of the edge alone, resources summed in path order). A driving state at a stop's
     vertex moves to its node for drive_params.parking_min when the stop is eligible (conservative: confirmed
     parking only); a walk never drives. Returns (cost, record): record {"drive": edges, "stop": row or None,
-    "walk": states} of the first state settled at the goal (a cell or a node index); (inf, None) when none is."""
+    "walk": states, "path": the origin's path or None} of the first state settled at the goal (a cell or a node
+    index); (inf, None) when none is."""
     import itertools
     from least_effort.contract import PARKING_CONFIRMED
     goal = goal if isinstance(goal, int) else tuple(goal)
@@ -355,18 +357,20 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, start,
         best[state], parent[state] = (cost,) + extra, came_from
         heapq.heappush(heap, (cost, next(counter), state))
 
-    origin = tuple(origin)
-    if validation.replay(grid, [origin], params).feasible:
-        push(("w", origin), 0., (), None)
-    if policy is not None and start is not None:
-        push(key(int(start), 0., 0.), 0., (0., 0.), None)
+    for state, path in moves:
+        state = state if isinstance(state, int) else tuple(state)
+        way = validation.replay_prefix(grid, network, origin, path, state, params)
+        if way.feasible:
+            push(("w", state), way.effort_min, (), (None, ("origin", list(path))))
+    if policy is not None and start is not None and access is not None:
+        push(key(int(start), 0., 0.), access, (0., 0.), None)
     while heap:
         cost, _, state = heapq.heappop(heap)
         if state in done:
             continue
         done.add(state)
         if state == ("w", goal):
-            walk, drive_edges, stop, s = [], [], None, state
+            walk, drive_edges, stop, path, s = [], [], None, None, state
             while s is not None:
                 came = parent[s]
                 if s[0] == "w":
@@ -374,10 +378,13 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, start,
                 if came is not None and came[1] is not None:
                     if came[1][0] == "edge":
                         drive_edges.append(came[1][1])
+                    elif came[1][0] == "origin":
+                        path = came[1][1]
                     else:
                         stop = came[1][1]
                 s = came[0] if came is not None else None
-            return cost, {"drive": drive_edges[::-1] if stop is not None else None, "stop": stop, "walk": walk[::-1]}
+            return cost, {"drive": drive_edges[::-1] if stop is not None else None, "stop": stop, "walk": walk[::-1],
+                          "path": path}
         if state[0] == "w":
             here = state[1]
             for nxt in _successors(grid, here, by_node, by_cell):
@@ -399,10 +406,11 @@ def journey(grid, params, network, vehicle, drive_params, policy, origin, start,
     return math.inf, None
 
 
-def road_edge(vehicle, drive_params, params, policy, start, goal_xy, cost, network=True):
+def road_edge(vehicle, drive_params, params, policy, start, goal_xy, cost, network=True, access=0.):
     """J0's road_edge: from J0's drive (`drive`), whether a vertex on the road area's boundary (within BOUNDARY_M)
     reached at c_b, not ruled out by the distance cap (its straight distance from the start below it), has
-    c_b + parking + distance to the goal x the least of driving's and walking's effort per metre below `cost`."""
+    access (the walk to the car) + c_b + parking + distance to the goal x the least of driving's and walking's
+    effort per metre below `cost`."""
     import numpy as np
     if vehicle.area is None:
         return False
@@ -416,18 +424,18 @@ def road_edge(vehicle, drive_params, params, policy, start, goal_xy, cost, netwo
             continue
         if drive_params.max_drive_m and math.hypot(x - sx, y - sy) >= drive_params.max_drive_m:
             continue
-        if c + drive_params.parking_min + math.hypot(x - goal_xy[0], y - goal_xy[1]) * per_m < cost:
+        if access + c + drive_params.parking_min + math.hypot(x - goal_xy[0], y - goal_xy[1]) * per_m < cost:
             return True
     return False
 
 
-def outside_stops(grid, params, network, vehicle, drive_params, policy, start, goal, cost):
+def outside_stops(grid, params, network, vehicle, drive_params, policy, start, goal, cost, access=0.):
     """J0's verdict on parking outside the walk grid: from J0's drive and J0's reverse dist, whether some edge
     u -> v of a road where a car may stop (not highway or arterial, bridge, tunnel or a gate's; conservative:
     not UNCERTAIN) lying outside the grid's box (its midpoint), its tail reached at D(u), and some edge state e
     (an outer-row or -column cell's centre, less one cell at min_effort_per_m; a node on the grid's boundary)
-    with dist[e] <= cost give D(u) + parking + min_effort_per_m x (the segment's distance to e - allowance) +
-    dist[e] < cost."""
+    with dist[e] <= cost give access (the walk to the car) + D(u) + parking + min_effort_per_m x (the segment's
+    distance to e - allowance) + dist[e] < cost."""
     from least_effort.contract import BRIDGE, GATE_UNKNOWN, ROAD_CLASSES, TUNNEL, UNCERTAIN
     from least_effort.vehicle import NO_STOP_CLASSES
     per_m = effort.min_effort_per_m(params, network is not None)
@@ -458,6 +466,6 @@ def outside_stops(grid, params, network, vehicle, drive_params, policy, start, g
             dx, dy = bx - ax, by - ay
             t = 0. if dx == dy == 0 else min(1., max(0., ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
             gap = math.hypot(ax + t * dx - px, ay + t * dy - py)
-            if reached[u][0] + drive_params.parking_min + per_m * gap + d < cost:
+            if access + reached[u][0] + drive_params.parking_min + per_m * gap + d < cost:
                 return True
     return False

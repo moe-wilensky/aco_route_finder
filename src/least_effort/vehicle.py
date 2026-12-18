@@ -415,6 +415,8 @@ def build(lines, area, grid, ped, osm=None, settings=None, water=None):
                 piece.append(twin)
         pieces.append((line, piece))
     positions = np.array(positions, np.float64).reshape(-1, 2)
+    if water is not None:
+        pieces, positions = _shore_cuts(pieces, positions, water)
 
     # Directed edges.
     source_ids, source_index = [], {}
@@ -479,6 +481,28 @@ def build(lines, area, grid, ped, osm=None, settings=None, water=None):
         vehicle.stops = vehicle.stops[~wet[vehicle.stops[:, 0]]]
         vehicle.parking = vehicle.parking[~wet[vehicle.parking]]
     return vehicle, counts
+
+
+def _shore_cuts(pieces, positions, water):
+    """(pieces, positions) with each line cut where it crosses the outline of water that stops a walker
+    (water.Water.cuts, as network.build cuts the pedestrian lines), so that a bridge flag covers only the part over
+    the water and a car may stop on the dry approach."""
+    pairs = [(a, b) for _, piece in pieces for a, b in zip(piece, piece[1:])]
+    if not pairs:
+        return pieces, positions
+    ends = np.array(pairs)
+    cuts = water.cuts(positions[ends[:, 0]], positions[ends[:, 1]], networks.MERGE_M)
+    extra, out, k = [], [], 0
+    for line, piece in pieces:
+        nodes = [piece[0]]
+        for a, b in zip(piece, piece[1:]):
+            for t in cuts[k].tolist():
+                extra.append(positions[a] + t * (positions[b] - positions[a]))
+                nodes.append(len(positions) + len(extra) - 1)
+            nodes.append(b)
+            k += 1
+        out.append((line, nodes))
+    return out, (np.vstack([positions, np.array(extra)]) if extra else positions)
 
 
 def _ped_sources(ped):
@@ -546,17 +570,9 @@ def attach(vehicle, ped):
     return out, ped
 
 
-# --- Origin ---
+# --- Endpoints (endpoints.py) ---
 
-@dataclass
-class Snap:
-    vehicle: VehicleNetwork  # with the start vertex inserted
-    vertex: int
-    offset_m: float  # origin to the start
-    source_id: str
-
-
-def _split(vehicle, e, foot):
+def split(vehicle, e, foot):
     """(vehicle, vertex): a vertex at `foot` on edge e: an end of it within JOIN_M, else e and its reverse twin
     (same ends, same source, not a gate's) split there, the new vertex appended and the second halves appended
     as edges."""
@@ -582,91 +598,63 @@ def _split(vehicle, e, foot):
                               edge_sources=pick(vehicle.edge_sources)), w
 
 
-def _nearest_edge(vehicle, point, within, wanted=None):
-    """(edge, foot, distance) of the nearest edge that is not a gate's (among `wanted`, a boolean mask) within
-    `within` metres of `point`, or None."""
+@dataclass
+class Near:
+    edge: int
+    foot: np.ndarray  # the edge's nearest point
+    distance_m: float
+    source_id: str
+
+
+def roads_near(vehicle, point, within, road_id=None):
+    """The roads within `within` metres of `point`, nearest first (ties: the lower edge index), as Near: per edge
+    that is not a gate's its nearest point, each pair of twin edges (same ends, same source) once; another stretch
+    of the same road counts as another road. road_id: that line's edges only."""
     real = vehicle.edge_flags & GATE_UNKNOWN == 0
-    if wanted is not None:
-        real &= wanted
+    if road_id is not None:
+        real &= vehicle.edge_sources == (vehicle.source_ids.index(road_id) if road_id in vehicle.source_ids else -2)
     if not real.any():
-        return None
+        return []
     point = np.asarray(point, np.float64)
     a, b = vehicle.edges[:, 0], vehicle.edges[:, 1]
     t, gap = networks._foot(vehicle.nodes[a], vehicle.nodes[b], point)
-    gap = np.where(real, gap, np.inf)
-    e = int(np.argmin(gap))
-    if gap[e] > within:
-        return None
-    return e, vehicle.nodes[a[e]] + t[e] * (vehicle.nodes[b[e]] - vehicle.nodes[a[e]]), float(gap[e])
+    out, seen = [], set()
+    for e in np.argsort(np.where(real, gap, np.inf), kind="stable").tolist():
+        if not real[e] or gap[e] > within:
+            break
+        key = (min(int(a[e]), int(b[e])), max(int(a[e]), int(b[e])), int(vehicle.edge_sources[e]))
+        if key in seen:
+            continue
+        seen.add(key)
+        sid = vehicle.source_ids[vehicle.edge_sources[e]] if vehicle.edge_sources[e] >= 0 else ""
+        out.append(Near(e, vehicle.nodes[a[e]] + t[e] * (vehicle.nodes[b[e]] - vehicle.nodes[a[e]]), float(gap[e]), sid))
+    return out
 
 
-def snap_origin(vehicle, point, snap_m, road_id=None):
-    """The car's start: the nearest point on the nearest road (an edge that is not a gate's) within snap_m of
-    `point`, of line `road_id` (a source id) when given; a vertex there (an end within JOIN_M, else the edge
-    and its reverse twin split). None when no such road lies within snap_m."""
-    wanted = None
-    if road_id is not None:
-        wanted = vehicle.edge_sources == (vehicle.source_ids.index(road_id) if road_id in vehicle.source_ids else -2)
-    found = _nearest_edge(vehicle, point, snap_m, wanted)
-    if found is None:
-        return None
-    e, foot, gap = found
-    sid = vehicle.source_ids[vehicle.edge_sources[e]] if vehicle.edge_sources[e] >= 0 else ""
-    out, vertex = _split(vehicle, e, foot)
-    return Snap(out, vertex, gap, sid)
-
-
-@dataclass
-class DestinationSnap:
-    ped: object  # contract.Network with the destination's node
-    node: int
-    offset_m: float  # destination to the node
-    source_id: str | None
-    vehicle: VehicleNetwork | None  # with the destination's vertex and stop, when a road of the line passes there
-    vertex: int | None = None
-    stop: int | None = None  # its row in vehicle.stops (a car may stop on that road)
-
-
-def snap_destination(ped, point, snap_m, vehicle=None):
-    """The destination moved onto the nearest mapped line (an edge of `ped`) within snap_m of `point`: a node
-    there (network.insert_point; its height linear along the edge). When a road of `vehicle` from the same line
-    passes there (within JOIN_M) it gets a vertex there too (the road split as snap_origin splits it), and a stop
-    joining that vertex to the node when a car may stop on the road (not highway or arterial, bridge or tunnel),
-    its parking confirmed when such a road there is. None when no line lies within snap_m."""
-    if ped is None or not len(ped.edges):
-        return None
-    point = np.asarray(point, np.float64)
-    a, b = ped.edges[:, 0], ped.edges[:, 1]
-    t, gap = networks._foot(ped.nodes[a], ped.nodes[b], point)
-    e = int(np.argmin(gap))
-    if gap[e] > snap_m:
-        return None
-    foot = ped.nodes[a[e]] + t[e] * (ped.nodes[b[e]] - ped.nodes[a[e]])
-    sid = ped.source_ids[ped.edge_sources[e]] if ped.edge_sources[e] >= 0 else None
-    ped, node = networks.insert_point(ped, foot, sid)
-    snap = DestinationSnap(ped, node, float(gap[e]), sid, vehicle)
-    if vehicle is None or sid is None or sid not in vehicle.source_ids:
-        return snap
-    found = _nearest_edge(vehicle, foot, networks.JOIN_M, vehicle.edge_sources == vehicle.source_ids.index(sid))
-    if found is None:
-        return snap
-    out, vertex = _split(vehicle, found[0], ped.nodes[node])
-    at = np.flatnonzero(((out.edges == vertex).any(axis=1)) & (out.edge_sources == out.source_ids.index(sid))
-                        & (out.edge_flags & (GATE_UNKNOWN | BRIDGE | TUNNEL | ASSUMED_BRIDGE) == 0)
-                        & ~np.isin(out.edge_class, [ROAD_CLASSES.index(c) for c in NO_STOP_CLASSES]))
-    snap.vehicle, snap.vertex = out, vertex
+def stop_at(vehicle, point, node, source_id):
+    """(vehicle, vertex, stop) for pedestrian node `node` at `point` on line `source_id`: when a road of that line
+    passes within JOIN_M it gets a vertex there (split), and a stop joining that vertex to the node when a car may
+    stop on the road there (not highway or arterial, bridge, tunnel or a gate's), its parking confirmed when such a
+    road there is confirmed. vertex and stop are None when no road (or no such road) passes there."""
+    if vehicle is None or source_id is None or source_id not in vehicle.source_ids:
+        return vehicle, None, None
+    sid = vehicle.source_ids.index(source_id)
+    found = roads_near(vehicle, point, networks.JOIN_M, source_id)
+    if not found:
+        return vehicle, None, None
+    out, vertex = split(vehicle, found[0].edge, np.asarray(point, np.float64))
     rows = out.stops.tolist()
     existing = [k for k, (v, n, _) in enumerate(rows) if v == vertex and n == node]
     if existing:
-        snap.stop = existing[0]
-        return snap
+        return out, vertex, existing[0]
+    at = np.flatnonzero(((out.edges == vertex).any(axis=1)) & (out.edge_sources == sid)
+                        & (out.edge_flags & (GATE_UNKNOWN | BRIDGE | TUNNEL | ASSUMED_BRIDGE) == 0)
+                        & ~np.isin(out.edge_class, [ROAD_CLASSES.index(c) for c in NO_STOP_CLASSES]))
     if not len(at):
-        return snap
+        return out, vertex, None
     confirmed = bool((out.edge_flags[at] & UNCERTAIN == 0).any())
     rows.append((vertex, node, PARKING_CONFIRMED if confirmed else PARKING_UNCERTAIN))
-    snap.vehicle = out.with_parts(stops=np.array(rows, np.int64).reshape(-1, 3))
-    snap.stop = len(rows) - 1
-    return snap
+    return out.with_parts(stops=np.array(rows, np.int64).reshape(-1, 3)), vertex, len(rows) - 1
 
 
 def info(vehicle):

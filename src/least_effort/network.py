@@ -407,6 +407,37 @@ def _judged(candidates, positions, grid, water, crossings):
     return out
 
 
+def _shore_cuts(candidates, positions, z, water):
+    """(candidates, positions, z) with each candidate edge cut where it crosses the outline of water that stops a
+    walker (water.Water.cuts), the new nodes appended with heights linear along the edge (the profile is
+    unchanged), so that a bridge flag covers only the part over the water and the dry approach stays ordinary
+    line (A1's leftover, settled in A2)."""
+    found = [k for k, candidate in enumerate(candidates) if candidate is not None]
+    if not found:
+        return candidates, positions, z
+    a = positions[[candidates[k][1] for k in found]]
+    b = positions[[candidates[k][2] for k in found]]
+    cuts = dict(zip(found, water.cuts(a, b, MERGE_M)))
+    out, extra, heights = [], [], []
+    for k, candidate in enumerate(candidates):
+        ts = cuts.get(k)
+        if candidate is None or ts is None or not len(ts):
+            out.append(candidate)
+            continue
+        line, p, q, cell = candidate
+        previous = p
+        for t in ts.tolist():
+            node = len(positions) + len(extra)
+            extra.append(positions[p] + t * (positions[q] - positions[p]))
+            heights.append(z[p] + t * (z[q] - z[p]))
+            out.append((line, previous, node, cell))
+            previous = node
+        out.append((line, previous, q, cell))
+    if not extra:
+        return candidates, positions, z
+    return out, np.vstack([positions, np.array(extra)]), np.concatenate([z, heights])
+
+
 def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=None, crossings=None):
     """The pedestrian Network of `lines` (Line) on `grid`; blocked_nodes: source vertex ids walkers cannot pass;
     outside: a boolean array of the grid's shape, True for cells outside the search area (their edges are dropped);
@@ -463,7 +494,9 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=
             dropped = (blocked[a] or blocked[b] or math.hypot(*(positions[b] - positions[a])) < MERGE_M
                        or (outside is not None and outside[cell]))
             candidates.append(None if dropped else (line, a, b, cell))
+    first_cut = len(positions)
     if water is not None:
+        candidates, positions, z = _shore_cuts(candidates, positions, z, water)
         candidates = _judged(candidates, positions, grid, water, {} if crossings is None else crossings)
     previous = None
     for candidate in candidates:
@@ -483,7 +516,7 @@ def build(lines, grid, grade_smoothing_m, blocked_nodes=(), outside=None, water=
         if flag:
             previous = None
             continue
-        if cell != previous:
+        if cell != previous and a < first_cut:  # no connector where a line was cut at a shore
             centre = np.array(grid.centre(*cell))
             if math.hypot(*(positions[a] - centre)) >= CONNECTOR_MIN_SHARE * grid.cell_m:
                 connectors.append((a, *cell))

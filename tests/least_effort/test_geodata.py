@@ -364,7 +364,7 @@ def test_a_journey_grows_the_grid_and_the_road_area_up_to_their_caps(tmp_path):
     assert result.coverage["road_edge"] and context["vehicle"].area == tuple(rounds[1]["road_area"])
     for one in [result] + list(result.comparisons.values()):
         assert one.coverage["growth"] is rounds
-    assert result.legs[0].kind == "drive" and result.legs[0].road_ids == ["dra:1"]
+    assert [leg.kind for leg in result.legs][:2] == ["walk", "drive"] and result.legs[1].road_ids == ["dra:1"]
     assert result.effort_min < result.comparisons["walk_only"].effort_min
     assert rounds[1]["flags"]["primary"]["effort_min"] == result.effort_min
     assert rounds[0]["flags"]["walk_only"]["status"] == "incomplete_coverage"
@@ -572,7 +572,7 @@ def test_british_columbias_boundary_is_the_edge_of_what_journeys_consider(tmp_pa
     assert len(context["rounds"]) == 1 and context["grid_info"]["boundary_clipped"]
     for one in [result, *result.comparisons.values()]:
         assert one.status == "optimal" and one.warnings == [] and not one.coverage["grid_edge"]
-    assert result.legs[0].road_ids == ["dra:1"]
+    assert next(leg for leg in result.legs if leg.kind == "drive").road_ids == ["dra:1"]
     with pytest.raises(ValueError, match="the end lies outside British Columbia"):
         index(70, -440, 600, -70)
 

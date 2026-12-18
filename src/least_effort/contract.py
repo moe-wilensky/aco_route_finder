@@ -27,12 +27,15 @@ SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
 # Edge flag bits of both networks. ASSUMED_BRIDGE: over water that stops a walker, on a drivable road without
 # evidence of a bridge (water.py).
 BRIDGE, TUNNEL, ASSUMED_BRIDGE = 1, 2, 32
-NETWORK_FLAGS = BRIDGE | TUNNEL | ASSUMED_BRIDGE
-# VehicleNetwork.edge_flags bits beyond those: UNCERTAIN (the conservative policy does not use the
-# edge), DIRECTION_ASSUMED (two-way for want of a matched OSM way), GATE_UNKNOWN (the zero-length edge through a
-# gate of unknown state; also UNCERTAIN).
+# Network.edge_flags only: APPROACH, a requested endpoint's straight walk off the network to a mapped line
+# (endpoints.py), walked at the off-network surface factor whatever its surface class.
+APPROACH = 64
+NETWORK_FLAGS = BRIDGE | TUNNEL | ASSUMED_BRIDGE | APPROACH
+# VehicleNetwork.edge_flags bits beyond the bridge and tunnel ones: UNCERTAIN (the conservative policy does not
+# use the edge), DIRECTION_ASSUMED (two-way for want of a matched OSM way), GATE_UNKNOWN (the zero-length edge
+# through a gate of unknown state; also UNCERTAIN).
 UNCERTAIN, DIRECTION_ASSUMED, GATE_UNKNOWN = 4, 8, 16
-ROAD_FLAGS = NETWORK_FLAGS | UNCERTAIN | DIRECTION_ASSUMED | GATE_UNKNOWN
+ROAD_FLAGS = BRIDGE | TUNNEL | ASSUMED_BRIDGE | UNCERTAIN | DIRECTION_ASSUMED | GATE_UNKNOWN
 PARKING_UNCERTAIN, PARKING_CONFIRMED = 0, 1  # VehicleNetwork.stops' parking class
 
 
@@ -132,7 +135,7 @@ class Network:
 
     nodes: (V, 2) float64 positions in the grid's CRS; node_z: (V,) float64 feature heights (smoothed DEM
     profile, NaN where missing). edges: (E, 2) node indices, undirected (walked both ways), each lying in one
-    closed grid cell; edge_surface: class index into SURFACES; edge_flags: BRIDGE, TUNNEL, ASSUMED_BRIDGE bits;
+    closed grid cell; edge_surface: class index into SURFACES; edge_flags: BRIDGE, TUNNEL, ASSUMED_BRIDGE, APPROACH bits;
     edge_sources: index into source_ids (-1: none). connectors: (C, 3) int32 rows of (node, row, col), a
     movement between a node where a line enters a cell and that cell's centre (none on flagged edges).
     """
@@ -167,9 +170,9 @@ class Network:
         surface = np.zeros(n) if self.edge_surface is None else self.edge_surface
         self.edge_surface = _integers(surface, "edge_surface (SURFACES indices)", 0, len(SURFACES)).astype(np.int8)
         flags = np.zeros(n) if self.edge_flags is None else self.edge_flags
-        self.edge_flags = _integers(flags, "edge_flags (BRIDGE | TUNNEL | ASSUMED_BRIDGE)", 0, NETWORK_FLAGS + 1).astype(np.uint8)
+        self.edge_flags = _integers(flags, "edge_flags (BRIDGE | TUNNEL | ASSUMED_BRIDGE | APPROACH)", 0, NETWORK_FLAGS + 1).astype(np.uint8)
         if np.any(self.edge_flags & ~np.uint8(NETWORK_FLAGS)):
-            raise ValueError("edge_flags may hold BRIDGE, TUNNEL and ASSUMED_BRIDGE only")
+            raise ValueError("edge_flags may hold BRIDGE, TUNNEL, ASSUMED_BRIDGE and APPROACH only")
         for name in ("edge_sources", "edge_surface", "edge_flags"):
             if len(getattr(self, name)) != n:
                 raise ValueError(f"{name} must have one entry per edge")
@@ -485,7 +488,10 @@ class Result:
     Journeys (engine.journey) also carry `parking` (where the drive ends: `point`, `penalty_min`, `parking`
     "confirmed" or "uncertain", `stop` (VehicleNetwork.stops row), `vertex`, `node`; None without a drive),
     `totals` (`driving_min`, `driving_km`, `effort` {`driving`, `parking`, `walking`}, `walk_m`), `endpoints`
-    (origin and destination, their offsets, `vehicle_access`) and, on the primary journey, `comparisons`
+    (endpoints.prepare's record: origin and destination with their cells, `destination_joins`/`origin_joins` (per
+    line within reach: `line`, `status`, `offset_m`), `drive_only_stop`, `vehicle_access` (road, disabled,
+    no_vehicle_network, no_road, no_access), `car_tried`, `car_start`, `origin_offset_m`, `origin_road`,
+    `vehicle_note`) and, on the primary journey, `comparisons`
     ({"walk_only": Result, "conservative": Result})."""
     status: str
     crs: str

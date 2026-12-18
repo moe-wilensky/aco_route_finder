@@ -285,31 +285,33 @@ def test_parking_classes_and_documented_parking():
     assert len(attached.stops) == len(v.stops) + 1
 
 
-def test_origin_snap():
+def test_roads_near_and_split():
     case = origin_snap()
     v = case.vehicle
-    snap = vehicle.snap_origin(v, (500, -40), 50)
-    assert snap.offset_m == pytest.approx(40) and snap.source_id == "dra:near"
-    assert tuple(snap.vehicle.nodes[snap.vertex]) == (500, 0)
-    assert len(snap.vehicle.edges) == len(v.edges) + 2  # both directions split
-    assert vehicle.snap_origin(v, (500, -60), 50) is None
-    assert vehicle.snap_origin(v, (500, 20), 50).source_id == "dra:near"
-    far = vehicle.snap_origin(v, (500, 20), 50, road_id="dra:far")
-    assert far.source_id == "dra:far" and far.offset_m == pytest.approx(30)
-    assert vehicle.snap_origin(v, (500, 20), 50, road_id="dra:none") is None
-    at_end = vehicle.snap_origin(v, (-3, 0), 50)
-    assert at_end.vertex == vertex_at(v, (0, 0)) and at_end.vehicle is v
+    (near, *rest) = vehicle.roads_near(v, (500, -40), 50)
+    assert near.distance_m == pytest.approx(40) and near.source_id == "dra:near" and rest == []
+    out, vertex = vehicle.split(v, near.edge, near.foot)
+    assert tuple(out.nodes[vertex]) == (500, 0)
+    assert len(out.edges) == len(v.edges) + 2  # both directions split
+    assert vehicle.roads_near(v, (500, -60), 50) == []
+    assert [r.source_id for r in vehicle.roads_near(v, (500, 20), 50)] == ["dra:near", "dra:far"]  # twins once
+    (far,) = vehicle.roads_near(v, (500, 20), 50, road_id="dra:far")
+    assert far.distance_m == pytest.approx(30)
+    assert vehicle.roads_near(v, (500, 20), 50, road_id="dra:none") == []
+    end = vehicle.roads_near(v, (-3, 0), 50)[0]
+    at_end, vertex_end = vehicle.split(v, end.edge, end.foot)
+    assert vertex_end == vertex_at(v, (0, 0)) and at_end is v
     if engine.available():
-        out = engine.drive(snap.vehicle, case.params, snap.vertex)
-        assert out.metres[vertex_at(snap.vehicle, (0, 0))] == 500 and out.metres[vertex_at(snap.vehicle, (1000, 0))] == 500
+        drove = engine.drive(out, case.params, vertex)
+        assert drove.metres[vertex_at(out, (0, 0))] == 500 and drove.metres[vertex_at(out, (1000, 0))] == 500
 
 
-def test_origin_snap_on_a_one_way_road_splits_its_one_edge():
+def test_splitting_a_one_way_road_splits_its_one_edge():
     case = one_way()
-    snap = vehicle.snap_origin(case.vehicle, (500, -5), 50)
-    assert snap.source_id == "dra:short" and len(snap.vehicle.edges) == len(case.vehicle.edges) + 1
-    assert {tuple(e) for e in _edges_of(snap.vehicle, "dra:short")} == {(case.points["S"], snap.vertex),
-                                                                         (snap.vertex, case.points["P"])}
+    near = vehicle.roads_near(case.vehicle, (500, -5), 50)[0]
+    out, vertex = vehicle.split(case.vehicle, near.edge, near.foot)
+    assert near.source_id == "dra:short" and len(out.edges) == len(case.vehicle.edges) + 1
+    assert {tuple(e) for e in _edges_of(out, "dra:short")} == {(case.points["S"], vertex), (vertex, case.points["P"])}
 
 
 # --- Replay ---
