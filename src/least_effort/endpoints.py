@@ -421,7 +421,9 @@ def _along(net, foot, end, params):
 
 
 def _terrain_leg(walk, start, end):
-    return Leg("walk", [tuple(map(float, start)), tuple(map(float, end))], walk.effort_min, walk.length_m, "terrain")
+    """A straight walk's leg: its points (start, the cell boundaries it crosses, end) and their heights."""
+    points = [tuple(map(float, start)), *walk.points[1:-1], tuple(map(float, end))]
+    return Leg("walk", points, walk.effort_min, walk.length_m, "terrain", elevations=list(walk.heights))
 
 
 def _origin(grid, params, net, origin, goal, goal_xy, join_m, exclusions=None, barred=None, open_cells=None,
@@ -506,6 +508,7 @@ def _origin(grid, params, net, origin, goal, goal_xy, join_m, exclusions=None, b
                 a, b = tuple(map(float, foot.point)), tuple(map(float, net.nodes[end]))
                 assumed = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)] if net.edge_flags[e] & ASSUMED_BRIDGE else []
                 extra = [Leg("walk", [a, b], along[0], along[1], "network",
+                             elevations=[float(foot.height), float(net.node_z[end])],
                              sources=[net.source_ids[source]] if source >= 0 else [],
                              surfaces={SURFACES[net.edge_surface[e]]: along[1]}, assumed_bridges=assumed)]
             unknown = [] if net.edge_flags[e] & (BRIDGE | TUNNEL) or grid.mask[mid] != UNKNOWN else [mid]
@@ -598,8 +601,10 @@ def prepare(grid, params, ped, vehicle, origin, destination, drive_settings, joi
             access = _terrain_leg(walk, car_from, car)
             access_min, access_cells = walk.effort_min, walk.unknown
             if leaving is not None:  # the walk out of the exclusion first
-                access = Leg("walk", [origin, *access.coordinates], leaving.effort_min + walk.effort_min,
-                             leaving.length_m + walk.length_m, "terrain")
+                out_leg = _terrain_leg(leaving, origin, access.coordinates[0])
+                access = Leg("walk", out_leg.coordinates + access.coordinates[1:], leaving.effort_min + walk.effort_min,
+                             leaving.length_m + walk.length_m, "terrain",
+                             elevations=out_leg.elevations + access.elevations[1:])
                 access_min = leaving.effort_min + walk.effort_min
                 access_cells = [*leaving.unknown, *[c for c in walk.unknown if c not in leaving.unknown]]
             record |= {"car_start": list(map(float, vehicle.nodes[start])), "origin_offset_m": near.distance_m,

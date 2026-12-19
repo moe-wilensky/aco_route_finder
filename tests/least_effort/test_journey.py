@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import reference
 import shapely
+from pyproj import Transformer
 from fixtures import COVERAGE_FIXTURES, FIXTURES, JOURNEY_FIXTURES, grid, journey_drive
 
 from least_effort import effort, endpoints, engine, validation
@@ -715,3 +716,122 @@ def test_cancelling_or_a_failing_progress_call_stops_the_search():
     for n, one in first.items():
         if one.legs:
             _replays(case, n, one)
+
+
+# --- B2: result fields ---
+
+def _walk_legs_are_described(one):
+    for leg in one.legs:
+        if leg.kind == "drive":
+            assert leg.profile == [] and leg.ascent_m is None and leg.components == {}
+            continue
+        n = len(leg.coordinates)
+        assert len(leg.elevations) == len(leg.profile) == n
+        assert [row[1] for row in leg.profile] == leg.elevations and leg.profile[0][::2] == [0., 0.]
+        # 3D metres along the profile end at the native (or straight walk's) 3D length; effort at the leg's effort
+        assert leg.profile[-1][0] == pytest.approx(leg.length_m, rel=1e-9, abs=1e-9)
+        assert leg.profile[-1][2] == pytest.approx(leg.effort_min, rel=1e-9, abs=1e-12)
+        assert all(b[0] >= a[0] and b[2] >= a[2] - 1e-12 for a, b in zip(leg.profile, leg.profile[1:]))
+        rises = np.diff(leg.elevations)
+        assert leg.ascent_m == pytest.approx(rises[rises > 0].sum(), abs=1e-9)
+        assert leg.descent_m == pytest.approx(-rises[rises < 0].sum(), abs=1e-9)
+        assert sum(leg.components.values()) == pytest.approx(leg.effort_min, rel=1e-9, abs=1e-12)
+        assert leg.components["level"] > 0 or leg.length_m == 0
+        assert leg.components["surface"] >= -1e-12 and leg.components["cross_slope"] >= -1e-9
+        if leg.on == "network":  # mapped lines are costed without cross slope
+            assert leg.components["cross_slope"] == pytest.approx(0., abs=1e-9)
+            assert sum(leg.surfaces.values()) == pytest.approx(leg.length_m, rel=1e-9)
+        assert leg.time_min is not None and leg.time_min > 0 or leg.length_m == 0
+
+
+@pytest.mark.parametrize("name", JOURNEY_FIXTURES)
+def test_every_walk_leg_gives_its_profile_ascent_components_and_time(name):
+    native()
+    result = run(JOURNEY_FIXTURES[name]())
+    for one in _journeys(result).values():
+        if one.effort_min is None or not one.legs:
+            continue
+        _walk_legs_are_described(one)
+        walks = [leg for leg in one.legs if leg.kind == "walk"]
+        totals = one.totals
+        assert sum(totals["walk_m_by_surface"].values()) == pytest.approx(totals["walk_m"], rel=1e-9)
+        assert totals["ascent_m"] == pytest.approx(sum(leg.ascent_m for leg in walks))
+        assert sum(totals["components"].values()) == pytest.approx(totals["effort"]["walking"], rel=1e-9, abs=1e-12)
+        assert totals["walk_time"] == "tobler"
+        assert totals["walk_time_min"] == pytest.approx(sum(leg.time_min for leg in walks))
+
+
+def test_a_climb_shows_in_the_profile_and_ascent():
+    native()
+    result = run(JOURNEY_FIXTURES["steep_destination"]())
+    walks = [leg for one in _journeys(result).values() for leg in one.legs if leg.kind == "walk"]
+    assert any(leg.ascent_m > 10 for leg in walks) and any(leg.components["grade"] > 0 for leg in walks)
+
+
+def test_walking_time_follows_toblers_function_or_is_unavailable():
+    from least_effort.settings import Time
+    p, t = params(), Time()
+    level = effort.describe([(0., 0.), (100., 0.)], [10., 10.], [None], p, t)
+    assert level["time_min"] == pytest.approx(100 / (6 * math.exp(-3.5 * .05) * .6 * 1000 / 60))
+    assert level["components"] == pytest.approx({"level": 100 / 80, "grade": 0., "surface": 100 / 80 * .5,
+                                                 "cross_slope": 0.})
+    up = effort.describe([(0., 0.), (100., 0.)], [10., 20.], ["rough_trail"], p, t)
+    assert up["time_min"] == pytest.approx(100 / (6 * math.exp(-3.5 * .15) * .8 * 1000 / 60))
+    assert (up["ascent_m"], up["descent_m"]) == (10., 0.)
+    assert effort.describe([(0., 0.), (100., 0.)], [10., 20.], [None], p, Time(enabled=False))["time_min"] is None
+    native()
+    result = run(JOURNEY_FIXTURES["competing"](), time_settings=Time(enabled=False))
+    assert result.totals["walk_time"] == "unavailable" and result.totals["walk_time_min"] is None
+    assert all(leg.time_min is None for leg in result.legs if leg.kind == "walk")
+
+
+@pytest.mark.parametrize("name", ["junction_budget", "competing", "cliff_road", "parking_documented", "drive_only_off_line",
+                                  "origin_excluded"])
+def test_exports_parse_back_to_the_legs_parking_and_endpoints(name):
+    import json
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    result = run(case)
+    wgs = Transformer.from_crs(case.grid.crs, "EPSG:4326", always_xy=True)
+    near = lambda a, b: a == pytest.approx(b, abs=1e-6)
+    back = json.loads(json.dumps(to_json(result)))
+    collection = json.loads(json.dumps(to_geojson(result)))
+    ns = {"g": "http://www.topografix.com/GPX/1/1"}
+    gpx = ET.fromstring(to_gpx(result))
+    tracks = {t.find("g:name", ns).text: t for t in gpx.findall("g:trk", ns)}
+    waypoints = {w.find("g:name", ns).text: w for w in gpx.findall("g:wpt", ns)}
+    for jname, one in _journeys(result).items():
+        saved = back if jname == "primary" else back["comparisons"][jname]
+        assert [leg["order"] for leg in saved["legs"]] == list(range(len(one.legs)))
+        assert [leg["kind"] for leg in saved["legs"]] == [leg.kind for leg in one.legs]
+        assert all(near(np.array(s["coordinates"]), np.array(leg.coordinates)) for s, leg in zip(saved["legs"], one.legs))
+        assert saved["parking"] == one.parking and saved["endpoints"] == json.loads(json.dumps(one.endpoints))
+        features = [f for f in collection["features"] if f["properties"]["journey"] == jname]
+        lines = [f for f in features if f["geometry"]["type"] == "LineString"]
+        assert [f["properties"]["order"] for f in lines] == list(range(len(one.legs)))
+        for f, leg in zip(lines, one.legs):
+            assert near(np.array(f["geometry"]["coordinates"]), np.array([wgs.transform(*p) for p in leg.coordinates]))
+            if leg.kind == "walk":
+                assert f["properties"]["ascent_m"] == pytest.approx(leg.ascent_m)
+                assert np.allclose(f["properties"]["profile"], leg.profile)
+        names = [n for n in tracks if n.startswith(jname + " ")]
+        assert names == [f"{jname} {i + 1} {leg.kind}" + (f" on {leg.on}" if leg.kind == "walk" else "")
+                         for i, leg in enumerate(one.legs)]
+        for track, leg in zip(names, one.legs):
+            points = tracks[track].findall("g:trkseg/g:trkpt", ns)
+            got = [(float(q.get("lon")), float(q.get("lat"))) for q in points]
+            assert near(np.array(got), np.array([wgs.transform(*p) for p in leg.coordinates]))
+            ele = [float(q.find("g:ele", ns).text) for q in points if q.find("g:ele", ns) is not None]
+            assert ele == (pytest.approx(leg.elevations, abs=.006) if leg.kind == "walk" else [])
+        parking = [f for f in features if f["properties"]["kind"] == "parking"]
+        if one.parking:
+            point = wgs.transform(*one.parking["point"])
+            assert near(tuple(parking[0]["geometry"]["coordinates"]), point)
+            w = waypoints[f"{jname} parking"]
+            assert near((float(w.get("lon")), float(w.get("lat"))), point)
+            assert parking[0]["properties"]["evidence"] == one.parking["evidence"]
+        else:
+            assert parking == [] and f"{jname} parking" not in waypoints
+        if one.legs:  # the journey runs from the requested origin to the requested destination
+            assert near(lines[0]["geometry"]["coordinates"][0], wgs.transform(*case.origin))
+            assert near(lines[-1]["geometry"]["coordinates"][-1], wgs.transform(*case.destination))

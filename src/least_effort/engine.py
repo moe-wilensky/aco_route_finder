@@ -9,6 +9,7 @@ import numpy as np
 
 from . import endpoints as endpoints_module
 from . import settings as settings_module
+from . import effort as effort_model
 from . import vehicle as vehicles
 from .contract import (APPROACH, ASSUMED_BRIDGE, BRIDGE, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, ROAD_SURFACES, SURFACES,
                        TUNNEL, UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
@@ -48,7 +49,7 @@ def checksum(grid: TerrainGrid):
 
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
          network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, grid_info: dict | None = None,
-         _guidance="elevation"):
+         _guidance="elevation", time_settings=None):
     """Least-effort walk from cell `source` to cell `goal` ((row, col)) over the configured terrain grid and, when
     given, a pedestrian `network` built on this grid (`network_info`: geodata.prepare_network's info, whose
     `sources` and `complete` say whether every source was loaded; without it the network counts as complete).
@@ -87,7 +88,8 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
              "expanded": out["expanded"], "peak_bytes": out["peak_bytes"], "runtime_s": out["runtime_s"],
              "trace": out["trace"], "seeds_settled": out["seeds_settled"],
              "cells": [s for s in states if isinstance(s, tuple)], "states": states}
-    legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"])
+    legs = _legs(grid, net, states, out["dist"], out["cumulative_m"], out["edges"], params,
+                 settings_module.Time() if time_settings is None else time_settings)
     status, coverage, warnings = _coverage(grid, network, network_info, out, _crossed(grid, net, states, out["edges"]),
                                            fixed_area, grid_info=grid_info)
     _report_water(legs, network_info, [grid.centre(*map(int, cell)) for cell in (source, goal)], out["status"],
@@ -225,9 +227,28 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving
     return status, coverage, warnings
 
 
-def _legs(grid, net, states, dist, cumulative, edges):
-    """Legs of a path: runs of movements on the network (vertex to vertex) or on the terrain (the rest)."""
+def _long_heights(grid, a, b):
+    """The heights inside a 2:1 move from cell a to cell b where the native search costs its four pieces (effort.cpp
+    long_step: the bilinear surface along the line); () for any other step."""
+    inner = grid.interior(a, b)
+    if not inner:
+        return ()
+    dr, dc = b[0] - a[0], b[1] - a[1]
+    z = lambda r, c: float(grid.elevation[r, c]) if 0 <= r < grid.shape[0] and 0 <= c < grid.shape[1] else math.nan
+    za, zd = z(*a), z(*b)
+    zb, zc = z(*inner[0]), z(*inner[1])
+    s = z(a[0] + int(math.fmod(dr, 2)), a[1] + int(math.fmod(dc, 2)))
+    t = z(a[0] + 2 * int(dr / 2), a[1] + 2 * int(dc / 2))
+    s = s if math.isfinite(s) else za + zc - zb
+    t = t if math.isfinite(t) else zd + zb - zc
+    return ((3 * za + 3 * zb + s + zc) / 8, (zb + zc) / 2, (zb + t + 3 * zc + 3 * zd) / 8)
+
+
+def _legs(grid, net, states, dist, cumulative, edges, params, time=None):
+    """Legs of a path: runs of movements on the network (vertex to vertex) or on the terrain (the rest), each
+    described (effort.describe: heights of the cells and nodes, the search's effort at each state)."""
     point = lambda s: grid.centre(*s) if isinstance(s, tuple) else tuple(map(float, net.nodes[s]))
+    height = lambda s: float(grid.elevation[s]) if isinstance(s, tuple) else float(net.node_z[s])
     on = ["network" if isinstance(a, int) and isinstance(b, int) and not net.edge_flags[edges[k]] & APPROACH
           else "terrain" for k, (a, b) in enumerate(zip(states, states[1:]))]
     legs, first = [], 0
@@ -245,9 +266,32 @@ def _legs(grid, net, states, dist, cumulative, edges):
                 name = SURFACES[net.edge_surface[e]]
                 leg.surfaces[name] = leg.surfaces.get(name, 0.) + float(cumulative[j + 1] - cumulative[j])
             leg.assumed_bridges = _assumed_bridges(leg.coordinates, net.edge_flags[edges[first:k]])
+        classes = [SURFACES[net.edge_surface[int(edges[j])]] if leg.on == "network" else None for j in range(first, k)]
+        inner = [_long_heights(grid, a, b) if isinstance(a, tuple) and isinstance(b, tuple) else ()
+                 for a, b in zip(states[first:k], states[first + 1:k + 1])]
+        leg = dataclasses.replace(leg, **effort_model.describe(
+            leg.coordinates, [height(s) for s in states[first:k + 1]], classes, params, time,
+            [float(dist[first] - dist[j]) for j in range(first, k + 1)], inner))
         legs.append(leg)
         first = k
     return legs
+
+
+def _described(leg, params, time=None):
+    """A walk leg from the endpoints (straight walks off the network, one edge's stretch of a mapped line; no cross
+    slope) described by effort.describe from its heights; others as they are."""
+    if leg.kind != "walk" or leg.profile or not leg.elevations:
+        return leg
+    name = next(iter(leg.surfaces), None) if leg.on == "network" else None
+    return dataclasses.replace(leg, **effort_model.describe(leg.coordinates, leg.elevations,
+                                                            [name] * (len(leg.coordinates) - 1), params, time))
+
+
+def _merge_profiles(a, b):
+    if not (a and b):
+        return []
+    d, e = a[-1][0], a[-1][2]
+    return a + [[x + d, z, y + e] for x, z, y in b[1:]]
 
 
 def _joined(legs):
@@ -264,7 +308,18 @@ def _joined(legs):
                                          sources=list(dict.fromkeys(last.sources + leg.sources)),
                                          surfaces={k: last.surfaces.get(k, 0.) + leg.surfaces.get(k, 0.)
                                                    for k in dict.fromkeys([*last.surfaces, *leg.surfaces])},
-                                         assumed_bridges=last.assumed_bridges + leg.assumed_bridges)
+                                         assumed_bridges=last.assumed_bridges + leg.assumed_bridges,
+                                         elevations=(last.elevations + leg.elevations[1:]
+                                                     if last.elevations and leg.elevations else []),
+                                         profile=_merge_profiles(last.profile, leg.profile),
+                                         ascent_m=None if None in (last.ascent_m, leg.ascent_m)
+                                         else last.ascent_m + leg.ascent_m,
+                                         descent_m=None if None in (last.descent_m, leg.descent_m)
+                                         else last.descent_m + leg.descent_m,
+                                         components={k: last.components.get(k, 0.) + leg.components.get(k, 0.)
+                                                     for k in dict.fromkeys([*last.components, *leg.components])},
+                                         time_min=None if None in (last.time_min, leg.time_min)
+                                         else last.time_min + leg.time_min)
             out[-1] = merged
             continue
         out.append(leg)
@@ -481,7 +536,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
             vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
             *, grid_info: dict | None = None, join_m: float | None = None, exclusions=None, _guidance="elevation",
-            kept=None, progress=None, cancelled=None, progress_interval_s: float = 0.25):
+            kept=None, progress=None, cancelled=None, progress_interval_s: float = 0.25, time_settings=None):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -535,6 +590,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     drive_settings = drive_settings or settings_module.Drive()
     join_m = settings_module.Network().endpoint_join_m if join_m is None else float(join_m)
     dparams = DriveParams.from_drive(drive_settings)
+    walk_time = settings_module.Time() if time_settings is None else time_settings
     started = time.monotonic()
 
     def remaining():
@@ -607,7 +663,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             v, node, klass = (int(x) for x in vehicle.stops[row])
             path = d.path_to(v)
             if prepared.access is not None and prepared.access.length_m > 0:
-                legs.append(prepared.access)
+                legs.append(_described(prepared.access, params, walk_time))
             legs.append(_drive_leg(grid, vehicle, d, path, v))
             stats["drive_edges"] = path
             parking = {"point": list(map(float, vehicle.nodes[v])), "penalty_min": dparams.parking_min,
@@ -615,9 +671,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                        "evidence": _parking_evidence(vehicle, v, klass), "stop": row, "vertex": v, "node": node}
             extra_cells = prepared.access_cells
         else:
-            legs += seed.legs
+            legs += [_described(leg, params, walk_time) for leg in seed.legs]
             extra_cells = seed.cells
-        walk_legs = _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
+        walk_legs = _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"], params, walk_time)
         if (row is None and legs and walk_legs and legs[-1].on == walk_legs[0].on == "network"
                 and net.edge_flags[c["edges"][0]] & ASSUMED_BRIDGE):  # one run of assumed bridge: one point
             legs[-1] = dataclasses.replace(legs[-1], assumed_bridges=[])
@@ -626,11 +682,23 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     def totals_of(legs, parking):
         drove = [leg for leg in legs if leg.kind == "drive"]
         walks = [leg for leg in legs if leg.kind == "walk"]
+        by_surface = {}
+        for leg in walks:
+            for name, metres in (leg.surfaces.items() if leg.on == "network" else [("terrain", leg.length_m)]):
+                by_surface[name] = by_surface.get(name, 0.) + metres
+        times = [leg.time_min for leg in walks]
+        timed = walk_time.enabled and None not in times
         return {"driving_min": sum(leg.time_min for leg in drove), "driving_km": sum(leg.length_m for leg in drove) / 1000,
                 "effort": {"driving": sum(leg.effort_min for leg in drove),
                            "parking": parking["penalty_min"] if parking else 0.,
                            "walking": sum(leg.effort_min for leg in walks)},
-                "walk_m": sum(leg.length_m for leg in walks)}
+                "walk_m": sum(leg.length_m for leg in walks), "walk_m_by_surface": by_surface,
+                "ascent_m": sum(leg.ascent_m or 0. for leg in walks), "descent_m": sum(leg.descent_m or 0. for leg in walks),
+                "components": {k: sum(leg.components.get(k, 0.) for leg in walks)
+                               for k in ("level", "grade", "surface", "cross_slope")},
+                # Walking time apart from effort ([time]); "unavailable" when the model is off.
+                "walk_time": "tobler" if timed else "unavailable",
+                "walk_time_min": sum(times) if timed else None}
 
     def drive_stopped(name):
         d = drives.get(POLICY[name])
@@ -749,7 +817,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                                 f"{way_out['distance_m']:.0f} m away." if way_out["status"] == "ok" else
                                 f"The {end} lies inside an excluded area and cannot walk straight out to its edge "
                                 f"({way_out['status'].removeprefix('refused: ')}).")
-        totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
+        totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None, "walk_m_by_surface": None,
+                  "ascent_m": None, "descent_m": None, "components": None,
+                  "walk_time": "tobler" if walk_time.enabled else "unavailable", "walk_time_min": None}
         if walked:
             totals = totals_of(legs, parking)
         results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))

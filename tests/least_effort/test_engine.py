@@ -318,6 +318,12 @@ def _check_against_j0(case, params):
         assert leg.length_m == pytest.approx(check.length_m, rel=1e-9)
         assert leg.sources == check.sources
         assert leg.surfaces == pytest.approx(check.surfaces, rel=1e-9)
+        # B2: the leg's description equals the replay's own split of the same movements
+        assert leg.components == pytest.approx({"level": check.level_min, "grade": check.grade_min,
+                                                "surface": check.surface_min, "cross_slope": check.cross_slope_min},
+                                               rel=1e-9, abs=1e-12)
+        assert (leg.ascent_m, leg.descent_m) == pytest.approx((check.ascent_m, check.descent_m), rel=1e-9, abs=1e-9)
+        assert leg.profile[-1][0] == pytest.approx(check.length_m, rel=1e-9)
     for before, after in zip(result.legs, result.legs[1:]):
         assert before.on != after.on and before.coordinates[-1] == after.coordinates[0]  # shared transfer point
     return result
@@ -327,6 +333,17 @@ def _check_against_j0(case, params):
 def test_network_walk_matches_j0_and_replays_to_its_cost(name):
     pytest.importorskip("least_effort_native")
     _check_against_j0(NETWORK_FIXTURES[name](), defaults())
+
+
+@pytest.mark.parametrize("name", ["saddle", "rough_2_network", "road_below_cliff"])
+def test_a_16_direction_walk_is_described_as_the_search_costs_it(name):
+    # 2:1 moves are costed in four pieces along the bilinear surface (B2's profile, ascent and components too)
+    pytest.importorskip("least_effort_native")
+    case = (NETWORK_FIXTURES.get(name) or FIXTURES[name])()
+    case.grid.directions = 16
+    case.feasible = None
+    result = _check_against_j0(case, defaults())
+    assert any(abs(a[0] - b[0]) + abs(a[1] - b[1]) == 3 for a, b in zip(result.stats["cells"], result.stats["cells"][1:]))
 
 
 def _walk(name, params=None):

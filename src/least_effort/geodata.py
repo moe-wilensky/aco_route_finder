@@ -828,7 +828,8 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
                                 join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance,
-                                progress=tagged, cancelled=cancelled, progress_interval_s=live_interval_s)
+                                progress=tagged, cancelled=cancelled, progress_interval_s=live_interval_s,
+                                time_settings=effort.time)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],

@@ -1,4 +1,7 @@
 [effort]
+# a named hiking profile (easy, average, fit) sets pace, grade limits, off_network_factor and max_kmh over
+# the values below; empty: none
+profile =
 reference_pace_m_per_min = 80
 max_uphill_grade_pct = 45
 max_downhill_grade_pct = 45
@@ -28,6 +31,9 @@ endpoint_join_m = 10
 
 [drive]
 enabled = true
+# a named vehicle (car, high_clearance, four_by_four) sets the rough and poor road speeds over the values below;
+# empty: none
+vehicle =
 # the car starts on the nearest drivable road within origin_snap_m of the origin that a checked straight walk
 # from the origin reaches, else no driving
 origin_snap_m = 50
@@ -69,3 +75,12 @@ max_foot_magnitude = 100
 shore_m = 5
 # an OpenStreetMap bridge this near (m) documents the crossing of a mapped line
 bridge_match_m = 20
+
+[time]
+# walking time apart from effort (a hypothesis until calibrated): Tobler's hiking function, max_kmh x
+# exp(-3.5 |grade + 0.05|) x off_network_speed off mapped lines or surface_speed by surface class; enabled = false:
+# walking time unavailable
+enabled = true
+max_kmh = 6
+off_network_speed = 0.6
+surface_speed = good_road:1, maintained_trail:1, rough_trail:0.8, abandoned_road:0.75

@@ -216,7 +216,7 @@ def repeated(context, effort, guidance, origins):
                 effort.search, drive, context["network_info"], context["vehicle_info"],
                 context["grid_info"]["fixed_area"], road)
         same = {"grid_info": context["grid_info"], "join_m": effort.network.endpoint_join_m,
-                "exclusions": context.get("exclusions"), "_guidance": guidance}
+                "exclusions": context.get("exclusions"), "_guidance": guidance, "time_settings": effort.time}
         began = time.monotonic()
         result = engine.journey(*args, **same, kept=kept)
         duration = time.monotonic() - began

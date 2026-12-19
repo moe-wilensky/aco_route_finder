@@ -103,7 +103,8 @@ def walk(args, parser):
         cells.append(cell)
     try:
         result = engine.walk(grid, EffortParams.from_settings(settings), *cells, settings.search, network=network,
-                             network_info=network_info, fixed_area=args.fixed_area, grid_info=grid_info)
+                             network_info=network_info, fixed_area=args.fixed_area, grid_info=grid_info,
+                             time_settings=settings.time)
     except (RuntimeError, ValueError) as exc:  # native engine missing, or inputs outside its contract
         parser.error(str(exc))
     if args.output:

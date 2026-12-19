@@ -15,6 +15,8 @@ import math
 
 import numpy as np
 
+from .settings import WALK_SURFACES as SURFACE_NAMES  # contract.SURFACES
+
 # Minetti et al. 2002, J/kg/m, coefficients of i^5 ... i^0.
 MINETTI = (155.4, -30.4, -43.3, 46.3, 19.5, 3.6)
 
@@ -152,3 +154,54 @@ class Bound:
 def min_effort(d, dz, params, network=True):
     """Bound(params, network)(d, dz): the least effort of any walk d metres apart rising dz."""
     return Bound(params, network)(d, dz)
+
+
+# --- Describing a walk leg (completion plan B2) ---
+
+
+
+def walk_speed_kmh(grade, factor, time):
+    """Tobler's hiking function (settings.Time): horizontal speed at `grade`, times the surface's speed factor."""
+    return time.max_kmh * math.exp(-3.5 * abs(grade + .05)) * factor
+
+
+def describe(points, heights, classes, params, time=None, efforts=None, inner=None):
+    """What a walk leg's vertices (`points` (x, y), `heights` m) and movements (`classes`: None off mapped lines, else
+    a SURFACE_NAMES class) add up to: `elevations`, `profile` ([3D metres, elevation m, effort minutes] from the
+    leg's start at each vertex), `ascent_m`, `descent_m`, `components` (minutes: `level` (the 3D length at the
+    reference pace), `grade` (Minetti's factor beyond level), `surface` (the surface factor beyond 1) and
+    `cross_slope` (the rest)) and `time_min` (settings.Time; None when it is off or not given).
+
+    efforts: the effort (minutes) from the leg's start at each vertex, the search's own (its steps carry cross
+    slope); None: each movement is costed here without cross slope (straight walks at the ends, mapped lines).
+    inner: per movement, the heights between its ends where it is costed in equal pieces (a 2:1 move of a
+    16-direction grid: the native search's four pieces); None or empty: one straight piece."""
+    heights = [float(z) for z in heights]
+    profile, ascent, descent, minutes = [[0., heights[0], 0.]], 0., 0., 0.
+    parts = {"level": 0., "grade": 0., "surface": 0., "cross_slope": 0.}
+    for k, (a, b) in enumerate(zip(points, points[1:])):
+        zs = [heights[k], *[float(z) for z in (inner[k] if inner else ())], heights[k + 1]]
+        run = math.hypot(b[0] - a[0], b[1] - a[1]) / (len(zs) - 1)
+        name = classes[k]
+        factor = params.off_network_factor if name is None else float(params.surface_factors[SURFACE_NAMES.index(name)])
+        length = plain = 0.
+        for z0, z1 in zip(zs, zs[1:]):
+            rise = z1 - z0
+            piece = math.hypot(run, rise)
+            level = piece / params.reference_pace_m_per_min
+            ratio = grade_factor(rise / run) if run > 0 else 1.
+            length += piece
+            plain += level * ratio * factor
+            parts["level"] += level
+            parts["grade"] += level * (ratio - 1)
+            parts["surface"] += level * ratio * (factor - 1)
+            ascent += max(rise, 0.)
+            descent += max(-rise, 0.)
+            if time is not None and time.enabled and run > 0:
+                speed = time.off_network_speed if name is None else time.surface_speed[name]
+                minutes += run / (walk_speed_kmh(rise / run, speed, time) * 1000 / 60)
+        spent = plain if efforts is None else float(efforts[k + 1] - efforts[k])
+        parts["cross_slope"] += spent - plain
+        profile.append([profile[-1][0] + length, heights[k + 1], profile[-1][2] + spent])
+    return {"elevations": heights, "profile": profile, "ascent_m": ascent, "descent_m": descent,
+            "components": parts, "time_min": minutes if time is not None and time.enabled else None}

@@ -6,7 +6,9 @@ features carry `journey` (primary, walk_only, conservative) and a Point feature 
 are named "<journey> <n> <drive|walk on ...>" and its parking is a waypoint. effort_min is None without a walk or
 journey (infeasible, a limit before any was found); at a limit it is the best found, and lower_bound_min (GeoJSON
 properties; JSON stats) bounds the optimum from below. A GeoJSON feature's `assumed_bridges` are [lon, lat] points; JSON keeps the
-legs' own CRS."""
+legs' own CRS. Walk legs carry (B2) `elevations`, `profile` ([3D metres, elevation m, effort minutes] from the leg's
+start), `ascent_m`, `descent_m`, `components` and `time_min` (walking time, None when unavailable); GPX track points
+carry their elevation (<ele>)."""
 from dataclasses import asdict
 from xml.sax.saxutils import escape
 
@@ -57,6 +59,9 @@ def to_geojson(result: Result):
             properties = tag | {"order": i, "kind": leg.kind, "on": leg.on, "effort_min": leg.effort_min,
                                 "length_m": leg.length_m, "sources": leg.sources, "surfaces": leg.surfaces,
                                 "assumed_bridges": [list(_transform(one).transform(*p)) for p in leg.assumed_bridges]}
+            if leg.kind == "walk":
+                properties |= {"time_min": leg.time_min, "ascent_m": leg.ascent_m, "descent_m": leg.descent_m,
+                               "components": leg.components, "profile": leg.profile}
             if leg.kind == "drive":
                 properties |= {"time_min": leg.time_min, "road_ids": leg.road_ids, "uncertain": leg.uncertain,
                                "direction_assumed": leg.direction_assumed, "water_unchecked_m": leg.water_unchecked_m}
@@ -89,7 +94,9 @@ def to_gpx(result: Result):
             waypoints.append(f'<wpt lat="{lat:.7f}" lon="{lon:.7f}"><name>{escape(prefix + "parking")}</name>'
                              f'<type>parking</type></wpt>')
         for i, (leg, points) in enumerate(zip(one.legs, _wgs84(one))):
-            pts = "".join(f'<trkpt lat="{lat:.7f}" lon="{lon:.7f}"/>' for lon, lat in points)
+            heights = leg.elevations if len(leg.elevations) == len(points) else [None] * len(points)
+            pts = "".join(f'<trkpt lat="{lat:.7f}" lon="{lon:.7f}">' + (f"<ele>{z:.2f}</ele>" if z is not None else "")
+                          + "</trkpt>" for (lon, lat), z in zip(points, heights))
             track = prefix + f"{i + 1} {leg.kind}" + (f" on {leg.on}" if leg.kind == "walk" else "")
             tracks.append(f"<trk><name>{escape(track)}</name><type>{escape(leg.kind)}</type>"
                           f"<trkseg>{pts}</trkseg></trk>")

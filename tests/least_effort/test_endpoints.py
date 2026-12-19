@@ -233,7 +233,10 @@ def test_the_car_starts_on_the_nearest_road_the_origin_can_walk_to():
     tried = [(t["road"], "barrier" in t["status"]) for t in e["car_tried"]]  # A is cut at every cell boundary
     assert tried[-1] == ("dra:B", False) and set(tried[:-1]) == {("dra:A", True)}
     assert [t["distance_m"] for t in e["car_tried"]] == sorted(t["distance_m"] for t in e["car_tried"])
-    assert prepared.access.coordinates == [origin, (55., -15.)] and prepared.access.length_m == pytest.approx(30.)
+    # the straight walk with a vertex at each cell boundary it crosses (B2: a height at each)
+    walked = prepared.access.coordinates
+    assert walked[0] == origin and walked[-1] == (55., -15.) and {x for x, _ in walked} == {55.}
+    assert len(prepared.access.elevations) == len(walked) and prepared.access.length_m == pytest.approx(30.)
     replay = validation.replay_access(g, prepared.network, origin, prepared.vehicle.nodes[prepared.start], params())
     assert replay.feasible and replay.effort_min == pytest.approx(prepared.access_min, rel=1e-12)
 

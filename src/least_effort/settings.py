@@ -18,6 +18,8 @@ ROAD_CLASSES = ("highway", "arterial", "collector", "local", "ramp", "lane", "se
                 "unknown")
 ROAD_SURFACES = ("paved", "loose", "rough", "poor")
 POLICIES = ("primary", "conservative")
+# Mapped walking surfaces (contract.SURFACES; repeated here, settings import nothing of the package).
+WALK_SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
 
 
 def parse_bool(value):
@@ -78,6 +80,9 @@ def parse_rings(value):
 
 @dataclass
 class Effort:
+    # A named hiking profile (HIKING_PROFILES) sets the keys it names, in this section and [time], over the values
+    # given; "": none, the values as given.
+    profile: str = ""
     # Level walking pace that one equivalent minute is normalised against.
     reference_pace_m_per_min: float = 80.
     # Along-route grade limits (%, at most MAX_GRADE_PCT); steeper movements are infeasible.
@@ -95,6 +100,8 @@ class Effort:
     cross_slope_curve: tuple = ((0., 1.), (15., 1.), (30., 1.15), (50., 1.5), (70., 2.), (100., 3.))
 
     def validate(self):
+        if self.profile and self.profile not in HIKING_PROFILES:
+            raise ValueError(f"effort.profile must be one of {', '.join(HIKING_PROFILES)} or empty")
         if not 0 < self.reference_pace_m_per_min < math.inf:
             raise ValueError("reference_pace_m_per_min must be positive")
         for name in ("max_uphill_grade_pct", "max_downhill_grade_pct"):
@@ -160,6 +167,8 @@ class Drive:
     """Driving (calibration hypotheses). Speeds (km/h) per road class for each surface; effort is a fraction of
     the travel time by surface; parking_min is charged at every driving finish."""
     enabled: bool = True
+    # A named vehicle (VEHICLES) sets the keys it names over the values given; "": none.
+    vehicle: str = ""
     # The car starts on the nearest drivable road within origin_snap_m of the origin that a checked straight walk
     # from the origin reaches (else no driving).
     origin_snap_m: float = 50.
@@ -185,6 +194,8 @@ class Drive:
 
     def validate(self):
         self.enabled = parse_bool(self.enabled)
+        if self.vehicle and self.vehicle not in VEHICLES:
+            raise ValueError(f"drive.vehicle must be one of {', '.join(VEHICLES)} or empty")
         for name in ("origin_snap_m", "max_drive_km", "max_drive_min", "parking_min",
                      "osm_match_m", "parking_match_m", "road_margin_m", "max_road_margin_m"):
             if not 0 <= getattr(self, name) < math.inf:
@@ -238,16 +249,62 @@ class Water:
                 raise ValueError(f"{name} must be finite and not negative")
 
 
-SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive, "area": Area, "water": Water}
+@dataclass
+class Time:
+    """Walking time, apart from effort (completion plan B2; a hypothesis until calibrated on GPX tracks): Tobler's
+    hiking function, speed = max_kmh x exp(-3.5 |grade + 0.05|) x a factor: off_network_speed off mapped lines,
+    surface_speed by mapped surface class. Time is over horizontal distance. enabled false: walking time is
+    unavailable (None)."""
+    enabled: bool = True
+    max_kmh: float = 6.
+    off_network_speed: float = .6
+    surface_speed: dict = field(default_factory=lambda: {"good_road": 1., "maintained_trail": 1., "rough_trail": .8,
+                                                         "abandoned_road": .75})
+
+    def validate(self):
+        self.enabled = parse_bool(self.enabled)
+        if not 0 < self.max_kmh < math.inf:
+            raise ValueError("max_kmh must be positive")
+        if not 0 < self.off_network_speed <= 1:
+            raise ValueError("off_network_speed must be in (0, 1]")
+        table = parse_table(self.surface_speed)
+        if set(table) != set(WALK_SURFACES) or not all(0 < v <= 1 for v in table.values()):
+            raise ValueError(f"surface_speed must give a factor in (0, 1] for each of {', '.join(WALK_SURFACES)}")
+        self.surface_speed = {name: table[name] for name in WALK_SURFACES}
+
+
+def _speeds(kmh):
+    return {name: float(kmh) for name in ROAD_CLASSES}
+
+
+# Named profiles (completion plan B2; hypotheses until calibrated, D4): the keys each sets, by section.
+HIKING_PROFILES = {
+    "easy": {"effort": {"reference_pace_m_per_min": 70., "max_uphill_grade_pct": 30., "max_downhill_grade_pct": 30.,
+                        "off_network_factor": 1.8}, "time": {"max_kmh": 5.}},
+    "average": {"effort": {"reference_pace_m_per_min": 80., "max_uphill_grade_pct": 45., "max_downhill_grade_pct": 45.,
+                           "off_network_factor": 1.5}, "time": {"max_kmh": 6.}},
+    "fit": {"effort": {"reference_pace_m_per_min": 90., "max_uphill_grade_pct": 45., "max_downhill_grade_pct": 45.,
+                       "off_network_factor": 1.4}, "time": {"max_kmh": 7.}},
+}
+VEHICLES = {
+    "car": {"rough_speed_kmh": _speeds(20), "poor_speed_kmh": _speeds(10)},
+    "high_clearance": {"rough_speed_kmh": _speeds(30), "poor_speed_kmh": _speeds(15)},
+    "four_by_four": {"rough_speed_kmh": _speeds(35), "poor_speed_kmh": _speeds(25)},
+}
+
+SECTIONS = {"effort": Effort, "search": Search, "network": Network, "drive": Drive, "area": Area, "water": Water,
+            "time": Time}
 
 
 def _parse(key, value):
     if key.endswith("_curve"):
         return parse_curve(value)
-    if key.endswith("_kmh"):
+    if key.endswith("_speed_kmh"):
         return parse_table(value)
-    if key == "strategy":
-        return value
+    if key in ("strategy", "profile", "vehicle"):
+        return value.strip()
+    if key == "surface_speed":
+        return parse_table(value)
     if key == "enabled":
         return parse_bool(value)
     if key == "exclusions":
@@ -263,14 +320,22 @@ class Settings:
     drive: Drive = field(default_factory=Drive)
     area: Area = field(default_factory=Area)
     water: Water = field(default_factory=Water)
+    time: Time = field(default_factory=Time)
 
     def validate(self):
+        # Named profiles first: they set their keys over the values given.
+        presets = [HIKING_PROFILES.get(self.effort.profile, {}), {"drive": VEHICLES.get(self.drive.vehicle, {})}]
+        for preset in presets:
+            for section, values in preset.items():
+                for key, value in values.items():
+                    setattr(getattr(self, section), key, dict(value) if isinstance(value, dict) else value)
         self.effort.validate()
         self.search.validate()
         self.network.validate()
         self.drive.validate()
         self.area.validate()
         self.water.validate()
+        self.time.validate()
         return self
 
     def to_dict(self):

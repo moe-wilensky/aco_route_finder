@@ -322,6 +322,7 @@ def measure_walk(payload, name):
                 with PeakRSS() as walk_rss:
                     at = time.monotonic()
                     result = engine.walk(grid, params, *info["endpoints"], effort.search, fixed_area=info["fixed_area"], grid_info=info,
+                                         time_settings=effort.time,
                                          **({"network": net, "network_info": network["info"]} if mode == "on" else {}))
                     walk_s = time.monotonic() - at
             except Exception:

@@ -86,3 +86,27 @@ def test_exclusions_read_as_wgs84_rings_from_ini_text_and_lists():
     given = Settings.from_dict({"area": {"exclusions": [ring]}})
     assert text.area.exclusions == given.area.exclusions == (tuple(map(tuple, ring)),)
     assert Settings().area.exclusions == ()
+
+
+def test_named_profiles_set_their_keys_over_the_values_given():
+    s = Settings.from_dict({"effort": {"profile": "easy", "reference_pace_m_per_min": "95"},
+                            "drive": {"vehicle": "four_by_four"}})
+    assert s.effort.reference_pace_m_per_min == 70 and s.effort.max_uphill_grade_pct == 30
+    assert s.time.max_kmh == 5 and s.drive.poor_speed_kmh == {name: 25. for name in s.drive.poor_speed_kmh}
+    assert s.drive.paved_speed_kmh == Settings().drive.paved_speed_kmh  # keys a vehicle does not name are kept
+    assert Settings.from_dict(s.to_dict()) == s
+    plain = Settings.from_dict({"effort": {"reference_pace_m_per_min": "95"}})
+    assert plain.effort.reference_pace_m_per_min == 95 and plain.effort.profile == ""
+    for section, key in (("effort", "profile"), ("drive", "vehicle")):
+        with pytest.raises(ValueError, match=key):
+            Settings.from_dict({section: {key: "sprinter"}})
+
+
+def test_the_time_model_is_checked():
+    assert Settings.from_dict({"time": {"enabled": "false"}}).time.enabled is False
+    with pytest.raises(ValueError, match="surface_speed"):
+        Settings.from_dict({"time": {"surface_speed": "good_road:1"}})
+    with pytest.raises(ValueError, match="off_network_speed"):
+        Settings.from_dict({"time": {"off_network_speed": "1.5"}})
+    with pytest.raises(ValueError, match="Unknown setting"):
+        Settings.from_dict({"time": {"pace": "1"}})

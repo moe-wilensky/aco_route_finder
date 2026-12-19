@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .settings import MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SURFACE_FACTORS, Effort, Settings
+from .settings import (MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SURFACE_FACTORS, WALK_SURFACES, Effort,
+                       Settings)
 
 OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
 # optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
@@ -23,7 +24,7 @@ OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
 # depends on data not loaded (a walk found is kept; Result.coverage says which gap applies).
 STATUSES = ("optimal", "limit", "infeasible", "incomplete_coverage")
 # Surface classes of mapped roads and trails (Network.edge_surface indexes this; factors in settings.SURFACE_FACTORS).
-SURFACES = ("good_road", "maintained_trail", "rough_trail", "abandoned_road")
+SURFACES = WALK_SURFACES
 # Edge flag bits of both networks. ASSUMED_BRIDGE: over water that stops a walker, on a drivable road without
 # evidence of a bridge (water.py).
 BRIDGE, TUNNEL, ASSUMED_BRIDGE = 1, 2, 32
@@ -463,6 +464,15 @@ class Leg:
     uncertain: list = field(default_factory=list)
     direction_assumed: list = field(default_factory=list)
     water_unchecked_m: float = 0.
+    # Walk legs (completion plan B2, effort.describe): the height at each coordinate, the profile ([3D metres,
+    # elevation m, effort minutes] from the leg's start at each coordinate), ascent and descent (m) and the effort's
+    # components (minutes: level, grade, surface, cross_slope; they add up to effort_min). A walk leg's time_min is
+    # its walking time from [time] (None when unavailable). Drive legs leave them empty.
+    elevations: list = field(default_factory=list)
+    profile: list = field(default_factory=list)
+    ascent_m: float | None = None
+    descent_m: float | None = None
+    components: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.kind not in ("walk", "drive"):
