@@ -334,6 +334,26 @@ def create_app(defaults=None):
         result_file = directory/"result.json"
         return status | {"id":job_id,"result":json.loads(result_file.read_text()) if result_file.exists() else None}
 
+    @app.post("/api/least_effort/compare")
+    def least_effort_compare(payload:dict):
+        """C3: a least-effort job's journeys, a trail-alignment job's route and uploaded GPX, scored on the journey's grid
+        by one evaluator (least_effort.compare)."""
+        from least_effort import compare, service
+        def finished(job_id):
+            path = job_dir(str(job_id))/"result.json"
+            if not path.exists(): raise HTTPException(409,"That job has no result yet")
+            return json.loads(path.read_text())
+        result = finished(payload.get("job",""))
+        if result.get("kind")!=LEAST_EFFORT: raise HTTPException(409,"Compare needs a least-effort journey")
+        trail = finished(payload["trail_job"]) if payload.get("trail_job") else None
+        if trail is not None and not trail.get("routes"): raise HTTPException(409,"The trail-alignment job has no route")
+        gpx = payload.get("gpx")
+        if gpx is not None and not isinstance(gpx,str): raise HTTPException(422,"gpx must be the file's text")
+        try:
+            return service.finite(compare.compare(result,defaults.work_dir,trail=trail,gpx=gpx or None))
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+
     @app.post("/api/jobs/{job_id}/cancel",status_code=202)
     def cancel_job(job_id:str):
         (job_dir(job_id)/"cancel").touch()

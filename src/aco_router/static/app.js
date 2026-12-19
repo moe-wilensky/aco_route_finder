@@ -67,7 +67,7 @@ logEvent('page_load', {
   user_agent: navigator.userAgent,
   viewport: [innerWidth, innerHeight]
 });
-let defaults, profiles, activeJob, pollTimer, selected = 'start',
+let defaults, profiles, activeJob, resultJob, pollTimer, selected = 'start', // resultJob: the job lastResult came from
   markers = [],
   lastResult, lastJobState, coverageLayer, isPreview = false, selectedSections = [],
   selectedVariant = 0,
@@ -644,7 +644,7 @@ $('discover').onclick = async () => {
 };
 
 function busy(value) {
-  for (const id of ['search', 'preview', 'verifyCoverage', ...Object.values(calibrationButtons)]) $(id).disabled = value;
+  for (const id of ['search', 'preview', 'verifyCoverage', 'leSearch', ...Object.values(calibrationButtons)]) $(id).disabled = value;
   $('cancel').disabled = !value
 }
 async function launch(kind = 'search', preview = false) {
@@ -723,6 +723,7 @@ async function poll() {
     renderPhases(info.phases || []);
     if (info.state === 'running') updateLive(info);
     else clearLive();
+    if (info.kind === 'least_effort') leJob(info); // least_effort.js
     if (info.kind === 'verify_coverage') {
       if (info.state !== 'running' && lastJobState !== 'verified-shown') {
         lastJobState = 'verified-shown';
@@ -730,9 +731,12 @@ async function poll() {
         $('status').textContent = 'Coverage ' + (info.outcome || info.state).replace('_', ' ')
       }
     } else if ((info.result?.routes || info.result?.variants) && JSON.stringify(info.result) !== JSON.stringify(lastResult)) {
+      const fresh = activeJob !== resultJob; // a job whose result this page has not shown yet
       lastResult = info.result;
-      info.result.variants ? renderCalibration(info.result) : ($('calibration').replaceChildren(), calibrationLayer.clearLayers(),
-        render(info.result))
+      resultJob = activeJob;
+      if (info.result.routes?.length) leTrailJob(activeJob); // least_effort.js: Compare can score it
+      if (LE.mode === 'trail') showTrailResult(info.result);
+      else if (fresh) leSetMode('trail') // least_effort.js: shows lastResult; the same job again leaves the mode alone
     }
     if (info.state === 'running') {
       busy(true);
@@ -744,6 +748,10 @@ async function poll() {
     busy(false);
     error(e)
   }
+}
+
+function showTrailResult(result) {
+  result.variants ? renderCalibration(result) : ($('calibration').replaceChildren(), calibrationLayer.clearLayers(), render(result))
 }
 
 function renderPhases(phases) {
@@ -1158,7 +1166,7 @@ function render(result, {exportable = true, color: routeColor, onMap = true} = {
     ]) {
     if (!result.routes.some(r => r.validated) && ['gpx', 'geojson'].includes(format)) continue;
     const link = text('a', (isPreview ? 'Preview ' : '') + label, 'download');
-    link.href = '/api/jobs/' + activeJob + '/export/' + format + (isPreview ? '?label=preview' : '');
+    link.href = '/api/jobs/' + resultJob + '/export/' + format + (isPreview ? '?label=preview' : '');
     link.download = '';
     $('exports').append(link)
   }
@@ -1259,5 +1267,6 @@ api('/api/settings').then(info => {
     activeJob = localStorage.getItem('trail-job');
     isPreview = localStorage.getItem('trail-preview') === '1'
   } catch {}
+  leSetup(info.least_effort);
   if (activeJob) poll()
 }).catch(error);

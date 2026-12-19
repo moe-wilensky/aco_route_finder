@@ -6,6 +6,7 @@ No production data or external map services are used (basemap tiles are stubbed)
 """
 import base64
 import json
+import re
 import os
 from pathlib import Path
 import socket
@@ -236,3 +237,223 @@ def test_road_options(server, page):
     assert values['road_blocked_ids']==['193','284']
     page.evaluate('applySettings(settings())')
     assert page.is_checked('#walk_skid_tracks')
+
+
+# --- Least-effort journey mode (completion plan C2–C4) ---
+
+def _least_effort_server(tmp_path, native=True):
+    """A server over a flat 10 m DEM (1.2 x 0.6 km) with every water layer cached empty (so no cell is unknown),
+    endpoints 800 m apart and a drawn rectangle as the fixed area; native=False hides the native engine
+    (sys.modules entry None: importlib.util.find_spec gives None)."""
+    from aco_router import geodata
+    data = tmp_path/'dem'; data.mkdir()
+    with rasterio.open(data/'flat.tif', 'w', driver='GTiff', width=120, height=60, count=1, dtype='float32', crs='EPSG:32611',
+                       transform=from_origin(450000, 5500000, 10, 10)) as out:
+        out.write(np.full((60, 120), 100, np.float32), 1)
+    convert = Transformer.from_crs(32611, 4326, always_xy=True)
+    start_lon, start_lat = convert.transform(450205, 5499705)
+    end_lon, end_lat = convert.transform(451005, 5499705)
+    (w, s), (e, n) = convert.transform(450100, 5499500), convert.transform(451100, 5499900)
+    settings = Settings.from_dict(dict(start_lon=start_lon, start_lat=start_lat, end_lon=end_lon, end_lat=end_lat, data_dir=str(data),
+                                       work_dir=str(tmp_path/'work'), resolution_m=10, buffer_m=80, time_limit_s=10,
+                                       bounds=[w, s, e, n]))
+    for area in (settings, Settings.from_dict(settings.to_dict() | {'bounds': None})):  # the drawn area, or none
+        bounds = geodata.search_bounds(area)[2]
+        for name in ('lakes', 'rivers', 'streams'):
+            geodata.atomic_json(Path(settings.work_dir)/'layers'/(geodata.cache_key([geodata.LAYERS[name], bounds])+'.json'),
+                                {'status': 'available', 'layer': geodata.LAYERS[name], 'retrieved_at': 1.,
+                                 'type': 'FeatureCollection', 'features': []})
+    config = tmp_path/'settings.json'; config.write_text(json.dumps(settings.to_dict()))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    argv = ['aco_router', 'serve', '--config', str(config), '--port', str(port)]
+    hide = '' if native else "sys.modules['least_effort_native'] = None; "
+    process = subprocess.Popen([sys.executable, '-c', f"import runpy, sys; {hide}sys.argv = {argv!r}; "
+                                "runpy.run_module('aco_router', run_name='__main__')"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f'http://127.0.0.1:{port}'
+    for _ in range(200):
+        try:
+            urllib.request.urlopen(base+'/api/settings', timeout=.2).close(); break
+        except OSError:
+            time.sleep(.1)
+    return base, process, settings
+
+
+@pytest.fixture
+def least_effort_server(tmp_path):
+    pytest.importorskip('least_effort_native')
+    base, process, settings = _least_effort_server(tmp_path)
+    try:
+        yield base, settings
+    finally:
+        process.terminate(); process.wait(timeout=10)
+
+
+@pytest.fixture
+def server_without_engine(tmp_path):
+    base, process, settings = _least_effort_server(tmp_path, native=False)
+    try:
+        yield base
+    finally:
+        process.terminate(); process.wait(timeout=10)
+
+
+def _finished(page, timeout=120000):
+    page.wait_for_function("() => !document.querySelector('#cancel') || document.querySelector('#cancel').disabled",
+                           timeout=timeout)
+
+
+def test_least_effort_mode(least_effort_server, page, tmp_path):
+    from least_effort import validation
+    from least_effort.contract import EffortParams, TerrainGrid
+    from least_effort.settings import Settings as EffortSettings
+    expect = playwright_api.expect
+    base, settings = least_effort_server
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(base)
+    expect(page.locator('#start_lat')).not_to_have_value('')
+    # trail alignment stays the default; the switch shows each mode's own controls
+    expect(page.locator('#modeSwitch')).to_be_visible()
+    assert page.is_checked('input[name=mode][value=trail]')
+    expect(page.locator('#search')).to_be_visible(); expect(page.locator('#leSearch')).to_be_hidden()
+    page.click('#search')  # a trail alignment first, for Compare
+    _finished(page)
+    expect(page.locator('.route')).not_to_have_count(0)
+    trail_job = page.evaluate('activeJob')
+    # a trail result restored after a reload in journey mode shows in trail mode
+    page.check('input[name=mode][value=least_effort]'); page.reload()
+    expect(page.locator('.route')).not_to_have_count(0)
+    assert page.is_checked('input[name=mode][value=trail]')
+    page.check('input[name=mode][value=least_effort]')
+    expect(page.locator('#leSearch')).to_be_visible()
+    expect(page.locator('.route')).to_have_count(0)  # the alignment leaves the results panel
+    for hidden in ('#search', '#profile', '#roadOptions', '#resolution_m'):
+        expect(page.locator(hidden)).to_be_hidden()
+    expect(page.locator('#resultTitle')).to_have_text('Journey')
+    assert page.locator('#le_profile option').count() == 4 and page.locator('#le_vehicle option').count() == 4
+    expect(page.locator('#lePanel')).to_contain_text('Uncalibrated')
+    # a job cancelled straight away (the worker is still starting) is reported cancelled
+    page.click('#leSearch'); page.click('#cancel')
+    _finished(page)
+    expect(page.locator('#status')).to_have_text('cancelled')
+    # an exclusion from a drawn area across the straight line: the journey walks round it
+    box = page.locator('#map').bounding_box()
+    middle = page.evaluate("""(() => { const p = markers.map(m => map.latLngToContainerPoint(m.getLatLng()));
+        return [(p[0].x+p[1].x)/2, (p[0].y+p[1].y)/2] })()""")
+    page.click('#drawRectangle')
+    page.mouse.move(box['x']+middle[0]-8, box['y']+middle[1]-25); page.mouse.down()
+    page.mouse.move(box['x']+middle[0]+8, box['y']+middle[1]+25, steps=5); page.mouse.up()
+    page.click('#le_exclude')
+    expect(page.locator('#le_exclusions')).to_contain_text('1 excluded area')
+    assert page.evaluate('area') is None and len(page.evaluate('lePayload().least_effort.area.exclusions')) == 1
+    expect(page.locator('.le-exclusion')).to_have_count(1)
+    page.click('#leSearch')
+    _finished(page)
+    expect(page.locator('#status')).to_have_text(re.compile('^(optimal|incomplete_coverage)$'))
+    expect(page.locator('.le-journey')).to_have_count(3)  # best, walk only, conservative; no drive, so no alternative
+    expect(page.locator('#summary')).to_contain_text('Uncalibrated effort model')
+    expect(page.locator('.le-leg')).not_to_have_count(0)
+    expect(page.locator('.le-shading')).to_have_count(1)
+    expect(page.locator('.le-shading-legend')).to_contain_text('no walk reaches the destination')
+    page.click('.le-shading-legend button'); expect(page.locator('.le-shading')).to_have_count(0)
+    page.click('.le-shading-legend button'); expect(page.locator('.le-shading')).to_have_count(1)
+    expect(page.locator('#chart')).to_be_visible(); expect(page.locator('#chartLabel')).to_contain_text('walking')
+    page.click('.le-journey >> nth=1'); expect(page.locator('.le-journey.active')).to_have_attribute('data-journey', 'walk_only')
+    # exports: GeoJSON legs replay to their effort on the cached grid, GPX tracks in the same order
+    job = page.evaluate('activeJob')
+    result = page.request.get(f'{base}/api/jobs/{job}/export/json').json()
+    collection = page.request.get(f'{base}/api/jobs/{job}/export/geojson').json()
+    gpx = page.request.get(f'{base}/api/jobs/{job}/export/gpx').text()
+    walks = [f for f in collection['features'] if f['properties'].get('journey') == 'primary' and f['properties']['kind'] == 'walk']
+    assert walks and len(walks) == len(result['legs'])
+    assert gpx.count('<trk>') == sum(1 for f in collection['features'] if f['geometry']['type'] == 'LineString')
+    assert gpx.index('<name>primary 1 walk on terrain</name>') < gpx.index('<name>walk_only 1')
+    # the grid this job searched: the latest prepared (the cancelled job's area, the drawn one, came first)
+    grid_file = max((Path(settings.work_dir)/'least-effort'/'terrain').glob('*/grid.npz'), key=lambda f: f.stat().st_mtime)
+    grid = TerrainGrid.load(grid_file)
+    assert list(grid.shape) == result['grid']['shape']
+    to_grid = Transformer.from_crs(4326, grid.crs, always_xy=True)
+    params = EffortParams.from_settings(EffortSettings.from_ini('least_effort.ini'))
+    replayed = 0.
+    for feature in walks:
+        line = validation.replay_line(grid, [to_grid.transform(*p) for p in feature['geometry']['coordinates']], params)
+        assert line.feasible
+        replayed += line.effort_min
+    assert replayed == pytest.approx(result['effort_min'], rel=1e-6)
+    # the walk keeps out of the exclusion: it is longer than the straight 800 m
+    assert result['totals']['walk_m'] > 805
+    # each mode's exports belong to the job its result came from
+    assert all(job in href for href in page.eval_on_selector_all('#exports a', 'links => links.map(a => a.href)'))
+    page.check('input[name=mode][value=trail]')
+    assert all(trail_job in href for href in page.eval_on_selector_all('#exports a', 'links => links.map(a => a.href)'))
+    page.check('input[name=mode][value=least_effort]')
+    # Compare: the journeys, the trail alignment and a GPX of the best journey's walk, scored on this grid
+    track = tmp_path/'walked.gpx'
+    track.write_text('<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>walked</name><trkseg>'
+                     + ''.join(f'<trkpt lat="{lat}" lon="{lon}"/>' for f in walks for lon, lat in f['geometry']['coordinates'])
+                     + '</trkseg></trk></gpx>')
+    assert page.evaluate('LE.trailJob') == trail_job and page.is_checked('#le_compare_trail')
+    page.set_input_files('#le_compare_gpx', str(track))
+    page.click('#leCompareRun')
+    rows = page.locator('.le-compare-table tr[data-source]')
+    expect(rows).to_have_count(5)  # three journeys, the alignment, the GPX
+    expect(page.locator('.le-compare-table tr[data-source=trail]')).to_contain_text('Trail alignment')
+    expect(page.locator('.le-compare-table tr[data-source=gpx]')).to_contain_text('walked')
+    expect(page.locator('.le-compare-trail')).not_to_have_count(0); expect(page.locator('.le-compare-gpx')).to_have_count(1)
+    # names from files and the server are text, never markup (a string tooltip is HTML to Leaflet)
+    assert page.evaluate('[LE.compareLayer, LE.lines].every(g => g.getLayers().every(l => !l.getTooltip() || '
+                         'l.getTooltip().getContent() instanceof Node))')
+    trail_cost = page.locator('.le-compare-table tr[data-source=trail] td').nth(4).inner_text()
+    assert float(trail_cost) > 0 and page.locator('.le-compare-table tr[data-source=gpx] td').nth(4).inner_text() == ''
+    # a limit: the best found, with its bound (a job the page did not start, shown after a reload). The expansion
+    # limit between the first candidate and the proof is found by bisection; each job moves the destination a little
+    # within its cell, so none starts from the worker's kept search.
+    def job(n, shift):
+        moved = settings.to_dict() | {'end_lat': settings.end_lat + shift * 1e-6}
+        made = page.request.post(f'{base}/api/jobs', data={'kind': 'least_effort', 'settings': moved,
+                                                           'least_effort': {'search': {'max_expansions': n}}})
+        assert made.status == 202
+        identity = made.json()['id']
+        for _ in range(600):
+            status = page.request.get(f'{base}/api/jobs/{identity}').json()
+            if status['state'] != 'running':
+                return identity, status['result']
+            time.sleep(.1)
+        raise AssertionError('least-effort job still running')
+    low, high, found = 1, 50000, None
+    for shift in range(1, 25):
+        middle = (low + high) // 2
+        identity, out = job(middle, shift)
+        if out['status'] == 'limit' and out['legs']:
+            found = identity; break
+        low, high = (middle, high) if out['status'] == 'limit' else (low, middle)
+    assert found
+    page.evaluate(f"localStorage.setItem('trail-job', {found!r})")
+    page.reload()
+    _finished(page)
+    expect(page.locator('#status')).to_have_text('limit')
+    expect(page.locator('#summary')).to_contain_text('optimum ≥')
+    assert page.is_checked('input[name=mode][value=least_effort]')  # the mode survives a reload
+    # back to trail alignment: its controls return and the journey leaves the map
+    page.check('input[name=mode][value=trail]')
+    expect(page.locator('#search')).to_be_visible(); expect(page.locator('#leSearch')).to_be_hidden()
+    expect(page.locator('.le-leg')).to_have_count(0)
+    expect(page.locator('#resultTitle')).to_have_text('Alignment')
+    assert not errors
+
+
+def test_without_the_least_effort_engine_the_mode_is_hidden(server_without_engine, page):
+    page.goto(server_without_engine)
+    playwright_api.expect(page.locator('#start_lat')).not_to_have_value('')
+    playwright_api.expect(page.locator('#modeSwitch')).to_be_hidden()
+    playwright_api.expect(page.locator('#search')).to_be_visible()
+    playwright_api.expect(page.locator('#leSearch')).to_be_hidden()
+    page.evaluate("localStorage.setItem('trail-mode', 'least_effort')"); page.reload()
+    playwright_api.expect(page.locator('#search')).to_be_visible()
+    info = page.request.get(server_without_engine+'/api/settings').json()['least_effort']
+    assert info['available'] is False and 'not installed' in info['reason']
+    refused = page.request.post(server_without_engine+'/api/jobs', data={'kind': 'least_effort',
+                                                                         'settings': page.evaluate('settings()')})
+    assert refused.status == 409

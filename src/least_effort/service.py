@@ -176,6 +176,7 @@ def run(directory, payload, cancelled=lambda: False, progress=lambda info: None,
         "accessibility_image": accessibility_image(result.accessibility, grid) if options["accessibility"] else None,
         "kept_reused": context["kept_reused"],
         "settings": existing.to_dict(), "least_effort": effort.to_dict(), "options": options,
-        "grid": {"crs": grid.crs, "shape": list(grid.shape), "cell_m": grid.cell_m},
+        "grid": {"crs": grid.crs, "shape": list(grid.shape), "cell_m": grid.cell_m,
+                 "cache_key": context["grid_info"]["cache_key"]},  # compare.py reads the grid back from the cache
         "growth": context["rounds"], "stopped": context["stopped"],
         "shorter_drive_s": context.get("shorter_drive_s")})

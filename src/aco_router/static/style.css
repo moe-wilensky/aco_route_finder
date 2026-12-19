@@ -499,3 +499,40 @@ table.costs td {
 .drawing #map {
   cursor: crosshair
 }
+
+/* Least-effort journey mode (least_effort.js): the mode switch hides the other mode's controls. */
+.mode-switch:not([hidden]) {
+  display: flex;
+  gap: 1rem;
+  margin: 0 0 .8rem;
+  font-size: .9rem
+}
+
+.mode-switch label {
+  display: flex;
+  gap: .35rem;
+  align-items: center
+}
+
+.le-only {
+  display: none
+}
+
+body.le-mode .le-only {
+  display: block
+}
+
+body.le-mode .trail-only {
+  display: none
+}
+
+.le-journey h3 {
+  display: flex;
+  gap: .4rem;
+  align-items: center;
+  margin: 0 0 .3rem
+}
+
+.le-status.warn {
+  color: #8a5a1f
+}
