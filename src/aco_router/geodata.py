@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import warnings
 from urllib.parse import urlparse
@@ -132,6 +133,40 @@ def search_bounds(settings, buffer=None):
     return crs,bounds,wgs
 
 
+# discover_local's per-file facts, by (path, inode, size, mtime_ns): a file not changed since is not opened again (E1: warm
+# least-effort rounds and app requests discovered every raster each time). Transformers are kept per thread.
+_raster_facts = {}
+_sidecars = {}
+_local = threading.local()
+
+
+def _to_metric(src_crs, metric_crs):
+    cache = _local.__dict__.setdefault("transformers", {})
+    key = (src_crs, str(metric_crs))
+    if key not in cache:
+        cache[key] = Transformer.from_crs(src_crs, metric_crs, always_xy=True)
+    return cache[key]
+
+
+def _facts(path, stat):
+    key = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if key not in _raster_facts:
+        with rasterio.open(path) as src:
+            _raster_facts[key] = None if not src.crs else {
+                "crs": str(src.crs), "res": list(src.res), "transform": tuple(src.transform)[:6],
+                "size": (src.width, src.height), "units": CRS.from_user_input(src.crs).axis_info[0].unit_name,
+                "bounds": list(transform_bounds(src.crs,4326,*src.bounds,densify_pts=21))}
+    return _raster_facts[key]
+
+
+def _sidecar(path):
+    stat = path.stat()
+    key = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if key not in _sidecars:
+        _sidecars[key] = path.read_text()
+    return json.loads(_sidecars[key])
+
+
 def discover_local(settings):
     """Return (sources, skipped); unusable rasters are reported, never dropped silently."""
     metric_crs,_,bounds = search_bounds(settings)
@@ -143,24 +178,25 @@ def discover_local(settings):
         for path in sorted(root.rglob("*")):
             if path.suffix.lower() not in (".dem",".tif",".tiff"):
                 continue
-            with rasterio.open(path) as src:
-                if not src.crs:
-                    skipped.append({"path":str(path.resolve()),"reason":"raster has no CRS"})
-                    continue
-                b = transform_bounds(src.crs,4326,*src.bounds,densify_pts=21)
-                if b[0]>=bounds[2] or b[2]<=bounds[0] or b[1]>=bounds[3] or b[3]<=bounds[1]:
-                    continue
-                to_metric = Transformer.from_crs(src.crs,metric_crs,always_xy=True)
-                x,y = src.transform*(src.width/2,src.height/2)
-                mx,my = to_metric.transform([x,x+src.transform.a,x+src.transform.b],[y,y+src.transform.d,y+src.transform.e])
-                native_m = [math.hypot(mx[1]-mx[0],my[1]-my[0]),math.hypot(mx[2]-mx[0],my[2]-my[0])]
-                source = {"path":str(path.resolve()),"bounds":list(b),"crs":str(src.crs),"pixel_size":list(src.res),"pixel_size_m":native_m,"units":CRS.from_user_input(src.crs).axis_info[0].unit_name,"bytes":path.stat().st_size,"mtime_ns":path.stat().st_mtime_ns,"lidar":root.name=="downloads" and path.parent.name!="mrdem"}
-                sidecar = path.with_suffix('.json')
-                if root.name=="downloads" and sidecar.exists():
-                    source['acquisition'] = json.loads(sidecar.read_text())
-                    source['product'] = source['acquisition'].get('product')
-                source["label"] = source_label(source)
-                sources.append(source)
+            resolved, stat = path.resolve(), path.stat()
+            facts = _facts(resolved, stat)
+            if facts is None:
+                skipped.append({"path":str(resolved),"reason":"raster has no CRS"})
+                continue
+            b = facts["bounds"]
+            if b[0]>=bounds[2] or b[2]<=bounds[0] or b[1]>=bounds[3] or b[3]<=bounds[1]:
+                continue
+            transform = Affine(*facts["transform"])
+            x,y = transform*(facts["size"][0]/2,facts["size"][1]/2)
+            mx,my = _to_metric(facts["crs"],metric_crs).transform([x,x+transform.a,x+transform.b],[y,y+transform.d,y+transform.e])
+            native_m = [math.hypot(mx[1]-mx[0],my[1]-my[0]),math.hypot(mx[2]-mx[0],my[2]-my[0])]
+            source = {"path":str(resolved),"bounds":list(b),"crs":facts["crs"],"pixel_size":list(facts["res"]),"pixel_size_m":native_m,"units":facts["units"],"bytes":stat.st_size,"mtime_ns":stat.st_mtime_ns,"lidar":root.name=="downloads" and path.parent.name!="mrdem"}
+            sidecar = path.with_suffix('.json')
+            if root.name=="downloads" and sidecar.exists():
+                source['acquisition'] = _sidecar(sidecar)
+                source['product'] = source['acquisition'].get('product')
+            source["label"] = source_label(source)
+            sources.append(source)
     return sources, skipped
 
 

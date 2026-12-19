@@ -30,7 +30,9 @@ index (`osm_vehicle`), cached under `<work_dir>/least-effort/vehicle/<key>/`, an
 import dataclasses
 import json
 import math
+import os
 import time
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -377,7 +379,8 @@ def prepare_network(settings, grid, grid_info, network_settings, layer_settings=
 # --- Journeys (3c): roads by tile, the vehicle network, area growth ---
 
 # Bump when vehicle.build or the vehicle classification changes, so cached vehicle networks are rebuilt.
-VEHICLE_VERSION = 6  # 6: roads cut at the outline of water that stops a walker (A2)
+VEHICLE_VERSION = 6  # 6: roads cut at the outline of water that stops a walker (A2). Also bump it when vehicle.attach
+# changes: its output is cached beside the vehicle network (E1)
 ROAD_TILE_M = 10_000.  # aco_router.geodata.road_tiles' tiles in the search CRS (the same cached layers)
 ROAD_SPLIT_DEPTH = 4  # a tile past the WFS feature limit is split in four, this many times at most
 
@@ -570,7 +573,8 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
     tiles (road_tiles) and the OpenStreetMap vehicle index (osm_vehicle.load; built first when fetch and online),
     vehicle.build, cached as .npz under <work_dir>/least-effort/vehicle/<key>/ (keyed by the grid, the
     pedestrian network, the area, every road tile, the OSM index, osm_match_m, parking_match_m and
-    VEHICLE_VERSION), then vehicle.attach (documented parking into `ped`, which is returned with it).
+    VEHICLE_VERSION), then vehicle.attach (documented parking into `ped`, which is returned with it; its output is
+    cached beside the vehicle network, E1: a warm run loads it instead of inserting the parking again).
     layer_settings, water_settings, exclusions: as given to prepare_network (the pedestrian network's key holds
     them).
 
@@ -581,7 +585,7 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
     from rasterio.warp import transform_bounds
 
     from . import osm_vehicle, vehicle
-    from .contract import VehicleNetwork
+    from .contract import Network, VehicleNetwork
     from .water import Water
     began = time.monotonic()
     roads = road_tiles(settings, grid.crs, area, fetch, session)
@@ -619,8 +623,35 @@ def prepare_vehicle_network(settings, grid, grid_info, ped, ped_info, drive_sett
         root.mkdir(parents=True, exist_ok=True)
         built.save(root / "vehicle.npz")
         geodata.atomic_json(root / "info.json", info)
-    built, ped = vehicle.attach(built, ped)
+    # vehicle.attach's output: the key holds every input it reads (the vehicle network and the pedestrian network)
+    attached = root / "attached-vehicle.npz", root / "attached-ped.npz"
+    loaded = None
+    if hit and all(path.exists() for path in attached):
+        try:
+            loaded = VehicleNetwork.load(attached[0]), Network.load(attached[1])
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):  # unreadable: attach again and replace it
+            loaded = None
+    if loaded is not None:
+        built, ped = loaded
+    else:
+        built, ped = vehicle.attach(built, ped)
+        for one, path in zip((built, ped), attached):
+            _save_atomic(one, path)
     return built, ped, info | {"boundary_clipped": bool(rings), "cache_hit": hit, "load_s": time.monotonic() - began}
+
+
+def _save_atomic(network, path):
+    """network.save to a temporary file of its own beside `path`, then moved into place: a run stopped while saving
+    leaves no partial file, and two processes saving the same file do not write into one."""
+    import tempfile
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".npz")
+    os.close(fd)
+    try:
+        network.save(name)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 def _fill_elevation(settings, session, progress):

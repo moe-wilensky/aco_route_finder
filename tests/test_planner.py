@@ -1503,6 +1503,30 @@ def test_availability_map_is_measured_from_pixels(two_tier):
     assert [t['label'] for t in source_tiers(sources)] == ['local DEM', 'cached LiDAR']
 
 
+def test_discovery_reads_a_raster_again_once_it_changes(tmp_path):
+    # E1: discover_local keeps what it read of each file until the file changes
+    import os
+    from pyproj import Transformer
+    data = tmp_path/'dem'; data.mkdir()
+    def write(origin_x, value):
+        with rasterio.open(data/'a.tif', 'w', driver='GTiff', width=20, height=20, count=1, dtype='float32', crs='EPSG:32611',
+                           transform=from_origin(origin_x, 5500000, 10, 10)) as out:
+            out.write(np.full((20, 20), value, np.float32), 1)
+    write(450000, 100)
+    convert = Transformer.from_crs(32611, 4326, always_xy=True)
+    (slon, slat), (elon, elat) = convert.transform(450050, 5499950), convert.transform(450150, 5499950)
+    settings = Settings.from_dict(dict(start_lat=slat, start_lon=slon, end_lat=elat, end_lon=elon, data_dir=str(data),
+                                       work_dir=str(tmp_path/'work'), resolution_m=10, buffer_m=200))
+    first, _ = geodata.discover_local(settings)
+    again, _ = geodata.discover_local(settings)
+    assert first == again and len(first) == 1 and first[0]['pixel_size'] == [10, 10]
+    stat = (data/'a.tif').stat()
+    write(450100, 100)  # moved 100 m east, and its time made to differ
+    os.utime(data/'a.tif', ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+    moved, _ = geodata.discover_local(settings)
+    assert moved[0]['bounds'][0] > first[0]['bounds'][0] and moved[0]['mtime_ns'] != first[0]['mtime_ns']
+
+
 def test_area_point_and_verify_endpoints(two_tier):
     settings = two_tier()
     with TestClient(create_app(settings)) as client:

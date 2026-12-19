@@ -307,10 +307,36 @@ def test_vehicle_network_from_road_tiles_and_the_osm_index(tmp_path):
     assert len(attached.nodes) == len(ped.nodes) + 1  # the parking point, inserted on R1's pedestrian twin
     parking = vehicle.parking.tolist()
     assert len(parking) == 1 and [PARKING_CONFIRMED] == [p for v, _, p in vehicle.stops.tolist() if v == parking[0]]
-    again, _, info = geodata.prepare_vehicle_network(area.settings, grid, ginfo, ped, pinfo, drive, box, fetch=False)
+    again, attached_again, info = geodata.prepare_vehicle_network(area.settings, grid, ginfo, ped, pinfo, drive, box,
+                                                                  fetch=False)
     assert info["cache_hit"]
     np.testing.assert_array_equal(again.edges, vehicle.edges)
     np.testing.assert_array_equal(again.stops, vehicle.stops)
+    # E1: the documented parking comes from the cache with the networks as attach left them, and a cache made
+    # before attach's output was kept still serves (attach runs once more and its output is saved)
+    def same(a, b):
+        for name in ("nodes", "edges", "node_z", "edge_surface", "edge_flags", "edge_sources", "connectors"):
+            np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
+        assert list(a.source_ids) == list(b.source_ids)
+    same(attached_again, attached)
+    # served from the cache: attach is not run again on a hit
+    from least_effort import vehicle as vehicles
+    attach = vehicles.attach
+    vehicles.attach = lambda *a: pytest.fail("attach ran on a cache hit")
+    try:
+        _, cached, _ = geodata.prepare_vehicle_network(area.settings, grid, ginfo, ped, pinfo, drive, box, fetch=False)
+    finally:
+        vehicles.attach = attach
+    same(cached, attached)
+    from pathlib import Path
+    root = next((Path(area.settings.work_dir) / "least-effort" / "vehicle").glob("*/attached-ped.npz")).parent
+    for name in ("attached-vehicle.npz", "attached-ped.npz"):
+        (root / name).unlink()
+    third, attached_third, info = geodata.prepare_vehicle_network(area.settings, grid, ginfo, ped, pinfo, drive, box,
+                                                                  fetch=False)
+    assert info["cache_hit"] and (root / "attached-ped.npz").exists()
+    same(attached_third, attached)
+    np.testing.assert_array_equal(third.stops, vehicle.stops)
     # A road area reaching beyond British Columbia (x = 60 here): nothing is missing, and R2, whose other end lies
     # outside, ends at the boundary.
     osm_vehicle.build_index(tmp_path / "x.osm.pbf", area.settings, [[_ring(60, -5000, 5000, 5000), False]])
