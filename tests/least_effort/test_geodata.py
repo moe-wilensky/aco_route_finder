@@ -705,3 +705,20 @@ def test_live_updates_carry_their_round_and_cancelling_keeps_the_round_before(tm
     assert early.status == "limit" and early.stats["limit"] == "cancelled"
     with pytest.raises(InterruptedError):  # before anything searched
         geodata.journey(area.settings, _growing(), 10, fetch=False, cancelled=lambda: True)
+
+
+def test_a_journey_gives_its_ranked_parking_shorter_drive_and_accessibility_on_request(tmp_path):
+    pytest.importorskip("least_effort_native")
+    area = _journey_area(tmp_path)
+    _grown_water(area, 400.)
+    result, context = geodata.journey(area.settings, _growing(), 10, fetch=False, accessibility=True)
+    field = result.accessibility
+    assert field["status"] == "ok" and field["state"].shape == context["grid"].shape
+    assert field["counts"]["settled"] > 0
+    assert "shorter_drive" in result.alternatives  # geodata.journey always asks for it
+    if result.parking:
+        assert result.parking_options["options"][0]["vertex"] == result.parking["vertex"]
+    assert context["shorter_drive_s"] is not None  # once, after growth, timed apart from the rounds
+    plain, bare = geodata.journey(area.settings, _growing(), 10, fetch=False, shorter_drive=False)
+    assert plain.accessibility is None and plain.effort_min == pytest.approx(result.effort_min, rel=1e-12)
+    assert plain.alternatives == {} and bare["shorter_drive_s"] is None

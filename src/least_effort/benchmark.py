@@ -31,6 +31,8 @@ from pathlib import Path
 
 import psutil
 
+from .contract import SHORTER_DRIVE
+
 CASES = "benchmarks/least_effort/cases.json"
 OUTPUT_ROOT = ".trail-planner/least-effort/benchmarks"
 ENGINES = ("existing", "walk", "journey", "terrain")
@@ -470,22 +472,25 @@ def measure_journey(payload, name):
     prepared = _snapped(context, effort)
     ped, vehicle, goal, start = prepared.network, prepared.vehicle, prepared.goal, prepared.start
     records = {}
+
+    def replay_of(one, policy):
+        replayed = validation.replay_journey(context["grid"], ped, vehicle, params, dparams, policy,
+                                             one.stats["states"], one.stats.get("drive_edges"),
+                                             start if one.stats.get("drive_edges") is not None else None,
+                                             one.stats.get("stop"), origin=context["origin"], goal=goal,
+                                             path=one.stats.get("origin_path"),
+                                             **replay_exclusions(context, one))
+        return {"feasible": replayed.feasible, "reason": replayed.reason,
+                "effort_min": replayed.effort_min if replayed.feasible else None,
+                "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)
+                if replayed.feasible else None,
+                "water": journey_water(context, effort, replayed, one.legs, ped, vehicle)}
+
     for journey_name, one in journeys.items():
         proven = one.stats["search_status"] == "optimal"
         replay = None
         if proven or one.legs:  # a proven journey, or a limit's best candidate (B1)
-            policy = engine.POLICY[journey_name]
-            replayed = validation.replay_journey(context["grid"], ped, vehicle, params, dparams, policy,
-                                                 one.stats["states"], one.stats.get("drive_edges"),
-                                                 start if one.stats.get("drive_edges") is not None else None,
-                                                 one.stats.get("stop"), origin=context["origin"], goal=goal,
-                                                 path=one.stats.get("origin_path"),
-                                                 **replay_exclusions(context, one))
-            replay = {"feasible": replayed.feasible, "reason": replayed.reason,
-                      "effort_min": replayed.effort_min if replayed.feasible else None,
-                      "rel_diff": abs(replayed.effort_min - one.effort_min) / max(one.effort_min, 1e-12)
-                      if replayed.feasible else None,
-                      "water": journey_water(context, effort, replayed, one.legs, ped, vehicle)}
+            replay = replay_of(one, engine.POLICY[journey_name])
         drive = one.stats.get("drive") or {}
         records[journey_name] = {
             "status": one.status, "search_status": one.stats["search_status"],
@@ -500,17 +505,32 @@ def measure_journey(payload, name):
             "expanded": one.stats["expanded"], "peak_bytes": one.stats["peak_bytes"], "search_s": one.stats["runtime_s"],
             "drive_s": drive.get("runtime_s"), "drive_labels": drive.get("labels"),
             "coverage_check": one.stats.get("coverage_check"), "replay": replay,
+            # B3: the ranked stops (status, and each option's vertex, total effort and driving minutes)
+            "parking_options": {k: v for k, v in one.parking_options.items() if k != "options"}
+            | {"options": [{k: o[k] for k in ("rank", "vertex", "effort_min", "driving_min", "parking")}
+                           for o in one.parking_options.get("options", [])]} if one.parking_options else None,
             "warm_equal": warm_journeys[journey_name].status == one.status
             and (not proven or warm_journeys[journey_name].effort_min == one.effort_min)}
+    # B3: the shorter-drive alternative, replayed at the true drive effort
+    alternative = result.alternatives.get(SHORTER_DRIVE)
+    shorter = None
+    if alternative is not None:
+        alt = alternative.get("journey")
+        shorter = {k: v for k, v in alternative.items() if k != "journey"} | {
+            "effort_min": alt.effort_min if alt is not None and alt.legs else None,
+            "driving_min": alt.totals.get("driving_min") if alt is not None else None,
+            "replay": replay_of(alt, "primary") if alt is not None and alt.legs else None}
     rounds = context["rounds"]
     last = next(r for r in warm_context["rounds"] if r["used"])  # the round reported
-    latency = {"warm_s": warm_s, "warm_rounds": len(warm_context["rounds"]),
+    # warm_s: the journey without its shorter-drive alternative (B3), which is timed apart
+    latency = {"warm_s": warm_s - (warm_context.get("shorter_drive_s") or 0.),
+               "shorter_drive_s": warm_context.get("shorter_drive_s"), "warm_rounds": len(warm_context["rounds"]),
                "last_round": {k: last[k] for k in ("prepare_s", "journey_s", "time_s")},
                # cached driving: the vehicle network from its cache and the drives
                "driving_s": warm_context["vehicle_info"]["load_s"] + sum(
                    (j.stats.get("drive") or {}).get("runtime_s") or 0. for j in warm_journeys.values())}
     scores = rescore_journey(context["grid"], params, dparams, payload.get("baseline"))
-    return {"journeys": records, "rounds": rounds, "latency": latency, "rescore": scores,
+    return {"journeys": records, SHORTER_DRIVE: shorter, "rounds": rounds, "latency": latency, "rescore": scores,
             "result": results.to_json(result), "geojson": results.to_geojson(result),
             "grid": {k: v for k, v in context["grid_info"].items() if k != "endpoints"},
             "network": context["network_info"], "vehicle": context["vehicle_info"],
@@ -644,7 +664,9 @@ def _journey_record(case, payload, outcome, root):
     effort = {name: j["effort_min"] for name, j in journeys.items()}
     primary = effort.get("primary")
     ge = lambda name: None if primary is None or effort.get(name) is None else effort[name] >= primary
-    replays = [j["replay"] for j in journeys.values() if j["replay"] is not None]
+    shorter = outcome.get(SHORTER_DRIVE)
+    replays = [j["replay"] for j in journeys.values() if j["replay"] is not None] + (
+        [shorter["replay"]] if shorter and shorter.get("replay") is not None else [])
     checks = {"replays_feasible": all(r["feasible"] for r in replays) if replays else None,
               "water_feasible": all(r["water"] and r["water"]["feasible"] for r in replays) if replays else None,
               "max_replay_rel_diff": max((r["rel_diff"] for r in replays if r["rel_diff"] is not None), default=None),
@@ -659,6 +681,7 @@ def _journey_record(case, payload, outcome, root):
             "ru_maxrss_mb": outcome["ru_maxrss_mb"], "checks": checks,
             "journeys": {name: {k: v for k, v in j.items() if k != "legs"} | {"legs": len(j["legs"])}
                          for name, j in journeys.items()},
+            SHORTER_DRIVE: shorter,
             "endpoints": outcome.get("endpoints"),
             "growth": [{k: r.get(k) for k in ("buffer_m", "road_margin_m", "shape", "flags", "water_known", "cache_hit",
                                               "prepare_s", "journey_s", "time_s", "used", "stopped")} for r in rounds],

@@ -12,7 +12,7 @@ from . import settings as settings_module
 from . import effort as effort_model
 from . import vehicle as vehicles
 from .contract import (APPROACH, ASSUMED_BRIDGE, BRIDGE, DIRECTION_ASSUMED, PARKING_CONFIRMED, POLICIES, ROAD_SURFACES, SURFACES,
-                       TUNNEL, UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
+                       BARRIER, INACTIVE, SHORTER_DRIVE, TUNNEL, UNCERTAIN, UNKNOWN, Drive, DriveParams, EffortParams, Leg, Network, Result, TerrainGrid,
                        VehicleNetwork)
 from .geodata import KNOWN
 from .network import edge_cell
@@ -532,11 +532,124 @@ _NO_SEARCH = {"status": "exhausted_infeasible", "limit": "", "limit_phase": "", 
                   "reconstruction_s")}}
 
 
+PARKING_RANKS = 5  # stops listed by rank_parking
+# accessibility_field's cell states
+SETTLED, UNSETTLED, UNREACHABLE = 0, 1, 2
+
+
+def rank_parking(plan, stop_dist, frontier, drained, vehicle, drive_, access_min, dparams, limit=PARKING_RANKS):
+    """A driving journey's cheapest stops (B3): every stop seeded (`plan`: the comparison's seeds (state, access,
+    stop row, seed)) at its total effort = walk to the car + drive + parking + the walking search's effort from
+    the stop to the goal (`stop_dist`, its dist by state). A stop whose dist is no more than `frontier` (the last
+    value J1 settled) holds its final effort; any other is at least frontier away, or, when the heap ran empty
+    (`drained`) with dist infinite, cannot reach the goal. Listed: the `limit` cheapest settled stops (one per
+    parking point), best first; `partial` when an unsettled stop might still rank (access + frontier below the
+    last listed total, or fewer than `limit` listed), and always after a drive limit (stops the drive did not
+    reach are not seeded; no bound then). None of this for the A* strategies (frontier None)."""
+    if frontier is None:
+        return {"status": "unavailable", "reason": "ranked parking needs the reverse_dijkstra strategy",
+                "options": []}
+    best, open_bound = {}, math.inf
+    for state, access, row, _ in plan:
+        if row is None:
+            continue
+        dist = stop_dist.get(state, math.inf)
+        v, node, klass = (int(x) for x in vehicle.stops[row])
+        if dist <= frontier:
+            total = access + dist
+            if v not in best or total < best[v][0]:
+                best[v] = (total, row, node, klass, dist)
+        elif not (drained and math.isinf(dist)):
+            open_bound = min(open_bound, access + frontier)
+    ranked = sorted(best.items(), key=lambda item: (item[1][0], item[0]))[:limit]
+    stopped = drive_.status == "limit"
+    last = ranked[-1][1][0] if len(ranked) == limit else math.inf
+    options = [{"rank": i + 1, "point": list(map(float, vehicle.nodes[v])), "vertex": v, "node": node, "stop": row,
+                "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain",
+                "evidence": _parking_evidence(vehicle, v, klass), "effort_min": total,
+                "access_min": access_min, "driving_min": float(drive_.minutes[v]),
+                "driving_km": float(drive_.metres[v]) / 1000, "driving_effort_min": float(drive_.cost[v]),
+                "parking_min": dparams.parking_min, "walking_min": dist}
+               for i, (v, (total, row, node, klass, dist)) in enumerate(ranked)]
+    return ({"status": "partial" if stopped or open_bound < last else "complete", "options": options,
+             "frontier_min": frontier,
+             "unsettled_bound_min": None if stopped or math.isinf(open_bound) else open_bound}
+            | ({"reason": "the drive stopped early: stops it did not reach are not ranked"} if stopped else {}))
+
+
+def accessibility_field(grid, dist, frontier, drained):
+    """The effort (minutes) to the destination on foot from each cell (B3), from the walking search's dist:
+    `effort_min` (float32, NaN where not settled) and `state` (uint8: SETTLED (dist <= frontier, final),
+    UNSETTLED (not reached by the time the search stopped: at least `frontier_min`), UNREACHABLE (a cell no walk
+    stands on: barrier, inactive or without elevation; once the heap ran empty, every cell not reached))."""
+    if frontier is None or dist is None:
+        return {"status": "unavailable", "reason": "the accessibility field needs the reverse_dijkstra strategy"}
+    if len(dist) < grid.elevation.size:  # the search stopped before it labelled anything (graph or memory limit)
+        dist, frontier = np.full(grid.elevation.size, np.inf), -math.inf
+    cells = np.asarray(dist[:grid.elevation.size]).reshape(grid.shape)
+    settled = cells <= frontier
+    state = np.full(grid.shape, UNSETTLED, np.uint8)
+    state[settled] = SETTLED
+    closed = np.isnan(grid.elevation) | (grid.movement == BARRIER) | (grid.movement == INACTIVE)
+    state[closed & ~settled] = UNREACHABLE
+    if drained:
+        state[np.isinf(cells)] = UNREACHABLE
+    effort = np.where(settled, cells, np.nan).astype(np.float32)
+    return {"status": "ok", "effort_min": effort, "state": state,
+            "frontier_min": float(frontier) if math.isfinite(frontier) else None,
+            "drained": bool(drained), "counts": {name: int((state == code).sum()) for name, code in
+                                                 (("settled", SETTLED), ("unsettled", UNSETTLED),
+                                                  ("unreachable", UNREACHABLE))}}
+
+
+def _drive_pairs(journey_):
+    """The driven road edges of a journey as (from, to) coordinate pairs, with their lengths."""
+    return {(a, b): math.hypot(b[0] - a[0], b[1] - a[1]) for leg in journey_.legs if leg.kind == "drive"
+            for a, b in zip(map(tuple, leg.coordinates), map(tuple, leg.coordinates[1:]))}
+
+
+def shorter_drive_alternative(primary, weight, run, drive_settings):
+    """The shorter-drive alternative (B3): the journey again (`run(settings)`, on the primary's KeptSearch) with
+    `weight` effort minutes added per driving minute on every surface; its journey is reported at its true
+    effort (the added term taken off its drive legs; the weighted search's lower bound, trace and parking ranking
+    are dropped). `minutes_saved` = the primary's driving minutes less the alternative's (all of them when it
+    walks: `walks`), `reduces_driving` when positive, `extra_effort_min` the effort it costs, `shared_km` the
+    driven length both drive (the same road edges), `same_parking`."""
+    out = {"weight": weight, "status": "not_applicable", "journey": None}
+    drove = any(leg.kind == "drive" for leg in primary.legs)
+    if primary.status not in ("optimal", "incomplete_coverage") or not drove or "drive_edges" not in primary.stats:
+        return out | {"reason": "the primary journey does not drive"}
+    weighted = dataclasses.replace(drive_settings, shorter_drive_weight=0., **{
+        f"{s}_effort": getattr(drive_settings, f"{s}_effort") + weight for s in ROAD_SURFACES})
+    alt = run(weighted)
+    for leg in alt.legs:
+        if leg.kind == "drive":
+            leg.effort_min -= weight * leg.time_min
+    alt.comparisons, alt.parking_options = {}, {}
+    alt.stats |= {"lower_bound_min": alt.effort_min if alt.stats["search_status"] == "optimal" and alt.legs
+                  else None, "trace": None, "weighted_by": weight}
+    if alt.totals.get("effort"):
+        alt.totals["effort"]["driving"] = sum(leg.effort_min for leg in alt.legs if leg.kind == "drive")
+    out |= {"status": alt.status, "journey": alt}
+    if not alt.legs:
+        return out | {"reason": "the alternative was not found", "reduces_driving": False}
+    walks = not any(leg.kind == "drive" for leg in alt.legs)
+    ours, theirs = _drive_pairs(primary), _drive_pairs(alt)
+    shared_km = sum(length for pair, length in theirs.items() if pair in ours) / 1000
+    drive_km = alt.totals["driving_km"] or 0.
+    saved = primary.totals["driving_min"] - (alt.totals["driving_min"] or 0.)
+    return out | {"minutes_saved": saved, "reduces_driving": saved > 1e-9, "walks": walks,
+                  "extra_effort_min": alt.effort_min - primary.effort_min, "shared_km": shared_km,
+                  "shared_share": shared_km / drive_km if drive_km > 0 else None,
+                  "same_parking": (alt.parking or {}).get("vertex") == (primary.parking or {}).get("vertex")}
+
+
 def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, vehicle: VehicleNetwork | None, origin,
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
             vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
             *, grid_info: dict | None = None, join_m: float | None = None, exclusions=None, _guidance="elevation",
-            kept=None, progress=None, cancelled=None, progress_interval_s: float = 0.25, time_settings=None):
+            kept=None, progress=None, cancelled=None, progress_interval_s: float = 0.25, time_settings=None,
+            shorter_drive: bool = False, accessibility: bool = False):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -584,7 +697,15 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     early (limit_phase "drive") keeps the walking search's best over the stops it reached, without a lower bound.
     search: limits shared by the drives and the walking search (time_limit_s is one deadline over all of them).
     network_info, vehicle_info: the networks' info (their sources' status; None: taken as complete).
-    fixed_area, grid_info: as walk's."""
+    fixed_area, grid_info: as walk's.
+
+    Extra answers from the same search (completion plan B3, J1): each driving journey's `parking_options`
+    (rank_parking: its cheapest stops by total effort, from the walking search's effort to the goal at each stop;
+    `partial` when a stop the search did not settle might still rank); with shorter_drive and
+    drive_settings.shorter_drive_weight > 0, `alternatives["shorter_drive"]` on the primary (shorter_drive_alternative:
+    the journey again with that much effort added per driving minute, on the same KeptSearch); with accessibility,
+    the primary's `accessibility` (the effort to the destination on foot from every cell the search settled, the
+    rest unsettled or unreachable). The A* strategies give neither ranking nor field ("unavailable")."""
     search = search or Search()
     search.validate()
     drive_settings = drive_settings or settings_module.Drive()
@@ -602,6 +723,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     origin, destination = tuple(map(float, origin)), tuple(map(float, destination))
 
     # 1. Endpoints.
+    grid_in, network_in, vehicle_in = grid, network, vehicle
     given_network = network is not None
     barred = None
     if exclusions:
@@ -645,6 +767,14 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     probes, probe_points, probe_slack = edge_states(grid, network)
     if fixed_area or not drives:  # outside_stops needs the edge states' dist only for driving in an auto area
         probes, probe_points, probe_slack = probes[:0], probe_points[:0], probe_slack[:0]
+    edge_probes = len(probes)
+    reverse = search.strategy == "reverse_dijkstra"
+    stop_states = sorted({state for name in COMPARISONS for state, _, row, _ in plans[name] if row is not None})
+    if reverse and stop_states:  # ranked parking reads the effort to the goal at every stop (B3)
+        probes = np.concatenate([probes, np.array(stop_states, np.int64)])
+    weight = drive_settings.shorter_drive_weight if shorter_drive and drives else 0.
+    if weight > 0 and kept is None:  # the alternative's search starts from this one's (B3)
+        kept = native().KeptSearch()
     # A comparison without a seed (every way out of the origin refused) is answered here: nothing reaches the goal.
     active = [k for k, name in enumerate(COMPARISONS) if plans[name]]
 
@@ -745,7 +875,11 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
                            not fixed_area, probes, search.strategy, _guidance, kept, context, grid.directions,
                            progress=report if progress is not None or cancelled is not None else None,
-                           progress_interval_s=progress_interval_s)
+                           progress_interval_s=progress_interval_s, return_dist=accessibility)
+    out.setdefault("frontier", None)
+    out.setdefault("drained", False)
+    stop_dist = dict(zip(stop_states, out["probe_dist"][edge_probes:].tolist())) if reverse else {}
+    out["probe_dist"] = out["probe_dist"][:edge_probes]
     found = iter(out.get("comparisons", []))
     out["comparisons"] = [next(found) if k in active else dict(_UNSEEDED) for k in range(len(COMPARISONS))]
 
@@ -823,6 +957,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         if walked:
             totals = totals_of(legs, parking)
         results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))
+        if d is not None:
+            results[name].parking_options = rank_parking(
+                plans[name], stop_dist, out["frontier"], out["drained"], vehicle, d, prepared.access_min, dparams)
     primary = results["primary"]
     primary.comparisons = {name: results[name] for name in COMPARISONS[1:]}
     primary.stats["timing"] = {"primary_coverage_s": primary_coverage_s,
@@ -832,4 +969,12 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     primary.stats["native"] = {k: out[k] for k in (
         "cells_expanded", "vertices_expanded", "cells_reopened", "vertices_reopened", "index_s",
         "search_s", "heuristic_s", "coverage_s", "reconstruction_s", "seeds_s", "proof_s", "total_s")}
+    if accessibility:
+        primary.accessibility = accessibility_field(grid, out.get("dist"), out["frontier"], out["drained"])
+    if weight > 0 and not (cancelled is not None and cancelled()):
+        primary.alternatives[SHORTER_DRIVE] = shorter_drive_alternative(
+            primary, weight, lambda settings: journey(
+                grid_in, params, network_in, vehicle_in, origin, destination, remaining(), settings, network_info,
+                vehicle_info, fixed_area, origin_road_id, grid_info=grid_info, join_m=join_m, exclusions=exclusions,
+                _guidance=_guidance, kept=kept, cancelled=cancelled, time_settings=time_settings), drive_settings)
     return primary

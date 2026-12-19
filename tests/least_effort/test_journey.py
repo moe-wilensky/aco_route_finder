@@ -835,3 +835,223 @@ def test_exports_parse_back_to_the_legs_parking_and_endpoints(name):
         if one.legs:  # the journey runs from the requested origin to the requested destination
             assert near(lines[0]["geometry"]["coordinates"][0], wgs.transform(*case.origin))
             assert near(lines[-1]["geometry"]["coordinates"][-1], wgs.transform(*case.destination))
+
+
+# --- B3: extra answers from the same search ---
+
+def _j0_dist(case, prepared):
+    """J0's least effort to the goal from every state (a full reverse Dijkstra on the walking grid)."""
+    return reference.reverse(walking_grid(case), params(), prepared.goal, prepared.network,
+                             approach_grid=case.grid if prepared.endpoints.get("destination_exit") else None)
+
+
+def _j0_stop_totals(case, prepared, dist, policy):
+    """{stop vertex: J0's least total effort through it} (walk to the car, drive, parking, walk to the goal)."""
+    dparams = DriveParams.from_drive(case.drive)
+    access = j0_access(case, prepared)
+    reached = reference.drive(prepared.vehicle, dparams, prepared.start, policy)
+    totals = {}
+    for v, node, klass in prepared.vehicle.stops.tolist():
+        if v in reached and (policy != "conservative" or klass == PARKING_CONFIRMED) and node in dist:
+            totals[v] = min(totals.get(v, math.inf), access + reached[v][0] + dparams.parking_min + dist[node])
+    return totals
+
+
+def _check_ranking(ranking, totals, one=None):
+    listed = [(o["vertex"], o["effort_min"]) for o in ranking["options"]]
+    assert [o["rank"] for o in ranking["options"]] == list(range(1, len(listed) + 1))
+    assert len(listed) <= engine.PARKING_RANKS and len({v for v, _ in listed}) == len(listed)
+    assert [t for _, t in listed] == sorted(t for _, t in listed)
+    for v, t in listed:  # every listed stop at J0's total
+        assert t == pytest.approx(totals[v], rel=1e-9, abs=1e-12)
+    last = listed[-1][1] if len(listed) == engine.PARKING_RANKS else math.inf
+    missing = [t for v, t in totals.items() if v not in dict(listed) and t < last - 1e-9]
+    if ranking["status"] == "complete":  # exactly J0's cheapest stops
+        assert [t for _, t in listed] == pytest.approx(sorted(totals.values())[:engine.PARKING_RANKS], rel=1e-9)
+    else:  # a stop left out that ranks is one the search did not settle, no cheaper than its bound
+        assert ranking["status"] == "partial" and ranking["unsettled_bound_min"] < last
+        assert all(t >= ranking["unsettled_bound_min"] - 1e-9 for t in missing)
+    if one is not None and one.parking and one.stats["search_status"] == "optimal":
+        assert listed[0][0] == one.parking["vertex"] and listed[0][1] == pytest.approx(one.effort_min, rel=1e-9)
+
+
+@pytest.mark.parametrize("name", ["competing", "junction_budget", "parking_documented", "policies", "park_outside",
+                                  "gap_by_stop", "parallel_roads", "walk_wins", "excluded_road"])
+def test_ranked_parking_lists_the_cheapest_stops_at_j0s_totals(name):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    prepared = snapped(case)
+    dist = _j0_dist(case, prepared)
+    result = run(case)
+    for jname, one in _journeys(result).items():
+        policy = engine.POLICY[jname]
+        if policy is None or prepared.start is None:
+            assert one.parking_options == {}
+            continue
+        _check_ranking(one.parking_options, _j0_stop_totals(case, prepared, dist, policy), one)
+
+
+def test_a_limit_leaves_the_ranking_partial_and_every_listed_stop_exact(monkeypatch):
+    native()
+    _unlimited_drives(monkeypatch)
+    case = JOURNEY_FIXTURES["competing"]()
+    prepared = snapped(case)
+    dist = _j0_dist(case, prepared)
+    totals = _j0_stop_totals(case, prepared, dist, "primary")
+    total = run(case).stats["expanded"]
+    statuses = set()
+    for limit in range(1, total + 1, max(1, total // 40)):
+        ranking = run(case, search=Search(max_expansions=limit)).parking_options
+        statuses.add(ranking["status"])
+        _check_ranking(ranking, totals)
+    assert statuses == {"partial", "complete"}
+
+
+def test_a_drive_limit_leaves_the_ranking_partial_without_a_bound(monkeypatch):
+    native()
+    original = engine.drive
+    monkeypatch.setattr(engine, "drive", lambda vehicle, p, start, policy="primary", search=None, target=None:
+                        original(vehicle, p, start, policy, Search(max_expansions=2), target))
+    ranking = run(JOURNEY_FIXTURES["competing"]()).parking_options
+    assert ranking["status"] == "partial" and ranking["unsettled_bound_min"] is None and "drive" in ranking["reason"]
+
+
+@pytest.mark.parametrize("name", ["competing", "parallel_roads", "parking_documented", "gap_by_stop"])
+def test_a_kept_search_gives_the_same_ranking_and_field_on_its_next_query(name):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    prepared = snapped(case)
+    dist = _j0_dist(case, prepared)
+    kept = engine.native().KeptSearch()
+    run(case, kept=kept)
+    again = run(case, kept=kept, accessibility=True)  # decided at once from the kept labels
+    _check_ranking(again.parking_options, _j0_stop_totals(case, prepared, dist, "primary"), again)
+    field = again.accessibility
+    for (r, c), value in np.ndenumerate(field["effort_min"]):
+        if field["state"][r, c] == engine.SETTLED:
+            assert float(value) == pytest.approx(dist[(r, c)], rel=1e-6, abs=1e-6)
+        else:
+            assert dist.get((r, c), math.inf) >= field["frontier_min"] - 1e-9
+
+
+def test_ranked_parking_is_unavailable_for_the_a_star_strategies():
+    native()
+    result = run(JOURNEY_FIXTURES["competing"](), search=Search(strategy="forward_astar"))
+    assert result.parking_options["status"] == "unavailable" and result.parking_options["options"] == []
+
+
+@pytest.mark.parametrize("name", ["competing", "ringed_goal", "walled_origin", "steep_destination",
+                                  "destination_excluded", "gap_by_stop"])
+def test_the_accessibility_field_holds_j0s_effort_where_settled(name):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    prepared = snapped(case)
+    dist = _j0_dist(case, prepared)
+    field = run(case, accessibility=True).accessibility
+    assert field["status"] == "ok" and field["state"].shape == case.grid.shape
+    state, effort_ = field["state"], field["effort_min"]
+    for r, c in np.ndindex(case.grid.shape):
+        truth = dist.get((r, c), math.inf)
+        if state[r, c] == engine.SETTLED:
+            assert truth <= field["frontier_min"] + 1e-9
+            assert float(effort_[r, c]) == pytest.approx(truth, rel=1e-6, abs=1e-6)
+        else:
+            assert math.isnan(effort_[r, c]) and truth >= field["frontier_min"] - 1e-9
+            if state[r, c] == engine.UNREACHABLE:
+                assert math.isinf(truth), (r, c)
+    if field["drained"]:  # the heap ran empty: nothing is left unsettled
+        assert field["counts"]["unsettled"] == 0
+    assert sum(field["counts"].values()) == state.size
+    if name == "ringed_goal":  # the barrier ring: the search runs out and everything else is unreachable
+        assert field["drained"] and field["counts"]["settled"] == 1
+
+
+def test_an_accessibility_field_before_any_label_leaves_every_open_cell_unsettled(monkeypatch):
+    native()
+    _unlimited_drives(monkeypatch)
+    case = JOURNEY_FIXTURES["competing"]()
+    result = run(case, search=Search(memory_limit_mb=.01), accessibility=True)
+    assert result.stats["search_status"] == "limit"
+    field = result.accessibility
+    assert field["counts"]["settled"] == 0 and field["frontier_min"] is None
+    assert field["counts"]["unsettled"] == int((case.grid.movement == 0).sum())
+
+
+def test_the_shorter_drive_alternative_drives_less_on_the_same_search():
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    result = run(case, shorter_drive=True)
+    alternative = result.alternatives["shorter_drive"]
+    alt = alternative["journey"]
+    weight = case.drive.shorter_drive_weight
+    assert weight > 0 and alternative["weight"] == weight
+    # the same journey as a fresh search with weight effort minutes added per driving minute, at its true effort
+    weighted = replace(case.drive, shorter_drive_weight=0., **{f"{s}_effort": getattr(case.drive, f"{s}_effort") + weight
+                                                               for s in ("paved", "loose", "rough", "poor")})
+    fresh = run(case, drive=weighted)
+    assert alt.stats["states"] == fresh.stats["states"] and alt.stats["drive_edges"] == fresh.stats["drive_edges"]
+    assert alt.effort_min == pytest.approx(fresh.effort_min - weight * fresh.totals["driving_min"], rel=1e-9)
+    prepared = snapped(case)
+    replay = validation.replay_journey(case.grid, prepared.network, prepared.vehicle, params(),
+                                       DriveParams.from_drive(case.drive), "primary", alt.stats["states"],
+                                       alt.stats["drive_edges"], prepared.start, alt.stats["stop"],
+                                       origin=case.origin, goal=prepared.goal, path=alt.stats["origin_path"],
+                                       exit=alt.stats["origin_exit"])
+    assert replay.feasible and replay.effort_min == pytest.approx(alt.effort_min, rel=1e-9)
+    # A (7.2 min) for least effort; B (4.92 min) once driving time weighs more
+    assert [leg.road_ids for leg in result.legs if leg.kind == "drive"][0][-1] == "dra:A"
+    assert [leg.road_ids for leg in alt.legs if leg.kind == "drive"][0][-1] == "dra:B"
+    assert alternative["minutes_saved"] == pytest.approx(result.totals["driving_min"] - alt.totals["driving_min"])
+    assert alternative["minutes_saved"] > 2 and alternative["reduces_driving"]
+    assert alternative["extra_effort_min"] == pytest.approx(alt.effort_min - result.effort_min) and \
+        alternative["extra_effort_min"] >= 0  # the primary is the least effort
+    vehicle = prepared.vehicle
+    shared = set(result.stats["drive_edges"]) & set(alt.stats["drive_edges"])
+    assert alternative["shared_km"] == pytest.approx(sum(float(vehicle.length_m[e]) for e in shared) / 1000)
+    assert alternative["same_parking"] is False and alt.comparisons == {} and alternative["walks"] is False
+    # nothing of the weighted search's own figures is reported: they would bound the weighted effort, not this one
+    assert alt.parking_options == {} and alt.stats["trace"] is None
+    assert alt.stats["lower_bound_min"] == pytest.approx(alt.effort_min) and alt.stats["weighted_by"] == weight
+    assert not [f for f in to_geojson(result)["features"]
+                if f["properties"].get("journey") == "shorter_drive" and f["properties"]["kind"] == "parking_option"]
+
+
+def test_a_shorter_drive_that_walks_saves_every_driving_minute():
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    result = run(case, shorter_drive=True, drive=replace(case.drive, shorter_drive_weight=100.))
+    alternative = result.alternatives["shorter_drive"]
+    alt = alternative["journey"]
+    assert alternative["walks"] and not [leg for leg in alt.legs if leg.kind == "drive"]
+    assert alt.effort_min == pytest.approx(result.comparisons["walk_only"].effort_min, rel=1e-9)
+    assert alternative["minutes_saved"] == pytest.approx(result.totals["driving_min"]) and alternative["reduces_driving"]
+    assert alternative["shared_km"] == 0 and alternative["shared_share"] is None
+
+
+def test_no_shorter_drive_without_a_drive_or_a_weight():
+    native()
+    walks = run(JOURNEY_FIXTURES["walk_wins"](), shorter_drive=True).alternatives["shorter_drive"]
+    assert walks["status"] == "not_applicable" and walks["journey"] is None
+    case = JOURNEY_FIXTURES["competing"]()
+    assert run(case, shorter_drive=True, drive=replace(case.drive, shorter_drive_weight=0.)).alternatives == {}
+    assert run(case).alternatives == {}  # only when asked for
+
+
+def test_exports_carry_the_ranking_the_alternative_and_the_field_summary():
+    import json
+    native()
+    result = run(JOURNEY_FIXTURES["competing"](), shorter_drive=True, accessibility=True)
+    out = json.loads(json.dumps(to_json(result)))
+    assert out["parking_options"]["options"][0]["vertex"] == result.parking["vertex"]
+    assert out["alternatives"]["shorter_drive"]["journey"]["effort_min"] == pytest.approx(
+        result.alternatives["shorter_drive"]["journey"].effort_min)
+    assert set(out["accessibility"]) == {"status", "frontier_min", "drained", "counts"}
+    collection = json.loads(json.dumps(to_geojson(result)))
+    options = [f for f in collection["features"] if f["properties"]["kind"] == "parking_option"
+               and f["properties"]["journey"] == "primary"]
+    assert [f["properties"]["rank"] for f in options] == list(range(1, len(options) + 1))
+    assert any(f["properties"]["journey"] == "shorter_drive" for f in collection["features"])
+    assert collection["properties"]["alternatives"]["shorter_drive"]["reduces_driving"] is True
+    ns = {"g": "http://www.topografix.com/GPX/1/1"}
+    names = [t.find("g:name", ns).text for t in ET.fromstring(to_gpx(result)).findall("g:trk", ns)]
+    assert "shorter_drive 2 drive" in names

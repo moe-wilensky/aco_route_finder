@@ -250,7 +250,7 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
            const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance,
            KeptSearch* kept, const std::string& context, int directions, const py::object& progress,
-           double progress_interval_s) {
+           double progress_interval_s, bool return_dist) {
             GridView grid = view(elevation, mask, cell_m);
             if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
                 throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
@@ -412,6 +412,14 @@ PYBIND11_MODULE(least_effort_native, m) {
                 probe_dist.mutable_at(k) = state < r.dist.size() ? r.dist[state] : std::numeric_limits<double>::infinity();
             }
             py::dict out;
+            if (return_dist) {  // effort to the goal per state (B3), copied before a kept search takes the labels
+                Array<double> dist(std::vector<py::ssize_t>{static_cast<py::ssize_t>(r.dist.size())});
+                std::copy(r.dist.begin(), r.dist.end(), dist.mutable_data());
+                out["dist"] = dist;
+            }
+            const bool reverse = strategy == "reverse_dijkstra";
+            out["frontier"] = reverse ? py::cast(r.frontier) : py::none();
+            out["drained"] = reverse && r.drained;
             out["status"] = least_effort::status_name(r.status);
             out["limit"] = r.limit;
             out["limit_phase"] = r.limit_phase;
@@ -455,7 +463,7 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("probe_states").noconvert() = empty<std::int64_t>(),
         py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation",
         py::arg("kept") = nullptr, py::arg("context") = "", py::arg("directions") = 8,
-        py::arg("progress") = py::none(), py::arg("progress_interval_s") = 0.25);
+        py::arg("progress") = py::none(), py::arg("progress_interval_s") = 0.25, py::arg("return_dist") = false);
 
     m.def(
         "drive",

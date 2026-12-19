@@ -136,7 +136,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     std::vector<double> astar_cost;
     const bool astar = limits.guidance != Guidance::reverse && judging;
     // J1's best journey so far per comparison and a lower bound on its optimum (Candidate).
-    double frontier = 0.0;  // the last value settled: every state not yet settled lies at least this far
+    double& frontier = out.frontier;  // the last value settled: every state not yet settled lies at least this far
     const auto candidate = [&](std::size_t k) {
         Candidate c;
         c.comparison = k;
@@ -636,6 +636,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
     }
     Entry top;
     const bool complete = count && std::all_of(done.begin(), done.end(), [](auto x) { return x; });
+    bool broke = false;
     while (!complete && core.pop(top)) {
         if (const char* why = core.limit()) return stop(why);
         if (bounded && !needed(top)) continue;
@@ -667,7 +668,10 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         }
         if (recording_failed) return stop("memory");
         if (!close_ready()) return stop("time");
-        if (all_done && !dijkstra) break;
+        if (all_done && !dijkstra) {
+            broke = true;
+            break;
+        }
         // A later query may need paths through this final settled state.
         if (dijkstra) {
             core.settle(top.cell);
@@ -675,8 +679,12 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         }
         if (!core.expand<Direction::reverse>(top, border)) return stop("memory");
         if (recording_failed) return stop("memory");
-        if (all_done) break;
+        if (all_done) {
+            broke = true;
+            break;
+        }
     }
+    out.drained = !complete && !broke;
     // The heap is empty (or every comparison decided): every state that can reach g within a comparison's
     // cost is settled.
     for (std::size_t k = 0; k < count; ++k)

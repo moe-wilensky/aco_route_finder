@@ -647,7 +647,7 @@ def _indexed_tiles(root, keys):
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
             session=None, origin_road_id=None, progress=lambda text: None, *, rebuild=False,
             _guidance="elevation", observe=None, directions=8, terrain=None, repeat_origins=(), vegetation=None,
-            live=None, cancelled=None, live_interval_s=0.25):
+            live=None, cancelled=None, live_interval_s=0.25, accessibility=False, shorter_drive=True):
     """The least-effort journey from settings' start to its end (aco_router Settings: the endpoints, the area
     (buffer, bounds or search_polygon), work_dir) with least-effort `effort` Settings, on a grid at resolution_m
     (no_lidar_resolution_m when the first grid holds no LiDAR; every round keeps the first round's spacing),
@@ -684,6 +684,11 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
 
     origin_road_id: the DRA line (dra:<id>) the car starts on (endpoints.prepare).
 
+    shorter_drive (completion plan B3): every round's search keeps its work (a KeptSearch), and once growth has
+    ended the reported round's primary gets its shorter-drive alternative (engine.shorter_drive_alternative) on
+    that search, with its own [search] time_limit_s and outside the rounds' budget and times (context
+    `shorter_drive_s`); skipped when cancelled. accessibility: the primary's accessibility field (engine.journey).
+
     live (completion plan B1): live(update) receives engine.journey's progress updates, each with the round they
     belong to (`round`, `buffer_m`, `road_margin_m`, `grid` {crs, shape, cell_m}), at most every live_interval_s.
     cancelled(): asked between the
@@ -707,6 +712,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     lonlat = [[settings.start_lon, settings.start_lat], [settings.end_lon, settings.end_lat]]
     reach = effort.drive.max_drive_km * 1000
     spent, stopped, kept, water, new_area = 0., None, None, None, True
+    alternative = shorter_drive and effort.drive.enabled and effort.drive.shorter_drive_weight > 0
     if fetch and osm_vehicle.manifest(settings) is None:  # its boundary and cliffs are needed before the first grid
         progress("preparing the OpenStreetMap vehicle index")
         lons, lats = zip(*lonlat)
@@ -825,11 +831,14 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                      "grid": {"crs": grid.crs, "shape": list(grid.shape), "cell_m": grid.cell_m}}
             tagged = lambda update, where=where: live(update | where)
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
+        if kept is not None:  # one kept search at a time: a discarded grown round leaves the alternative a fresh one
+            kept["held"] = None
+        held = engine.native().KeptSearch() if alternative else None  # the shorter-drive alternative starts from it
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
                                 join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance,
                                 progress=tagged, cancelled=cancelled, progress_interval_s=live_interval_s,
-                                time_settings=effort.time)
+                                time_settings=effort.time, accessibility=accessibility, kept=held)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
@@ -857,7 +866,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
             break
         kept = {"result": result, "round": rounds[-1], "grid": grid, "info": info, "ped": ped, "ped_info": ped_info,
                 "vehicle": vehicle, "vehicle_info": vehicle_info, "origin": origin, "destination": destination,
-                "layer_settings": water, "exclusions": exclusions}
+                "layer_settings": water, "exclusions": exclusions, "held": held}
         if halted:
             stopped = "the search was cancelled"
             break
@@ -879,6 +888,17 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     kept["round"]["used"] = True
     rounds[-1]["stopped"] = stopped
     result = kept["result"]
+    alternative_s = None
+    if alternative and not (cancelled is not None and cancelled()):
+        at = time.monotonic()
+        k = kept
+        result.alternatives[engine.SHORTER_DRIVE] = engine.shorter_drive_alternative(
+            result, effort.drive.shorter_drive_weight, lambda drive_settings: engine.journey(
+                k["grid"], params, k["ped"], k["vehicle"], k["origin"], k["destination"], effort.search,
+                drive_settings, k["ped_info"], k["vehicle_info"], k["info"]["fixed_area"], origin_road_id,
+                grid_info=k["info"], join_m=effort.network.endpoint_join_m, exclusions=k["exclusions"],
+                _guidance=_guidance, kept=k["held"], cancelled=cancelled, time_settings=effort.time), effort.drive)
+        alternative_s = time.monotonic() - at
     for j in [result, *result.comparisons.values()]:
         j.coverage["growth"] = rounds
         if stopped:
@@ -887,7 +907,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                "network_info": kept["ped_info"], "vehicle": kept["vehicle"], "vehicle_info": kept["vehicle_info"],
                "origin": kept["origin"], "destination": kept["destination"], "origin_road_id": origin_road_id,
                "layer_settings": kept["layer_settings"], "exclusions": kept["exclusions"], "rounds": rounds,
-               "stopped": stopped}
+               "stopped": stopped, "shorter_drive_s": alternative_s}
     return result, context
 
 

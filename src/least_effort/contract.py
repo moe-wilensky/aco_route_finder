@@ -19,6 +19,8 @@ from .settings import (MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SUR
                        Settings)
 
 OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
+# A journey's alternative answers (Result.alternatives, completion plan B3); exports tag its journey so.
+SHORTER_DRIVE = "shorter_drive"
 # optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
 # infeasible: every permitted option exhausted with adequate coverage; incomplete_coverage: the answer
 # depends on data not loaded (a walk found is kept; Result.coverage says which gap applies).
@@ -515,6 +517,13 @@ class Result:
     totals: dict = field(default_factory=dict)
     endpoints: dict = field(default_factory=dict)
     comparisons: dict = field(default_factory=dict)
+    # Journeys (completion plan B3): `parking_options` (engine.rank_parking: the cheapest stops by total effort,
+    # `status` complete, partial or unavailable), `alternatives` ({"shorter_drive": ...} on the primary) and
+    # `accessibility` (engine.accessibility: effort to the destination on foot per cell, settled or not; only when
+    # asked for).
+    parking_options: dict = field(default_factory=dict)
+    alternatives: dict = field(default_factory=dict)
+    accessibility: dict | None = None
 
     def __post_init__(self):
         if self.status not in STATUSES:

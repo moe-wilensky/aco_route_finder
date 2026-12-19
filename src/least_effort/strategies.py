@@ -186,7 +186,8 @@ def trial(settings, effort, layers, payload, rebuild):
                                      layers, fetch=payload["fetch"] and rebuild, origin_road_id=road,
                                      rebuild=rebuild, _guidance=payload["guidance"], observe=observe,
                                      directions=payload.get("directions", 8), terrain=payload.get("reduction"),
-                                     repeat_origins=payload.get("origins", ()), vegetation=payload.get("vegetation"))
+                                     repeat_origins=payload.get("origins", ()), vegetation=payload.get("vegetation"),
+                                     shorter_drive=False)  # strategy timings: no kept search, no alternative
         elapsed = time.monotonic() - started - excluded
     if rebuild and payload.get("route_output"):
         from .results import to_geojson

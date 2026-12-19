@@ -470,6 +470,15 @@ def test_journey_benchmark_replays_every_journey_and_rescores_the_baseline(tmp_p
         primary = record["journeys"]["primary"]
         assert primary["parking"]["parking"] == "confirmed" and primary["totals"]["driving_km"] > 0
         assert primary["coverage_check"]["seeds"] > 1 and primary["coverage_check"]["outside_stops"] is not None
+        # B3: the ranked stops lead with the parking used; the shorter-drive alternative replays at its true effort
+        options = primary["parking_options"]
+        assert options["status"] in ("complete", "partial") and options["options"][0]["vertex"] == primary["parking"]["vertex"]
+        assert options["options"][0]["effort_min"] == pytest.approx(primary["effort_min"], rel=1e-9)
+        shorter = record["shorter_drive"]
+        assert shorter["weight"] == .25 and shorter["status"] in ("optimal", "incomplete_coverage")
+        assert shorter["effort_min"] is not None and shorter["minutes_saved"] >= -1e-9  # both cases drive
+        assert shorter["replay"]["feasible"] and shorter["replay"]["rel_diff"] < 1e-9
+        assert shorter["effort_min"] >= primary["effort_min"] - 1e-9
     assert walk_case["baseline_rescore"]["drive"] is None  # a walk: re-scored as a line, no parking
     effort = EffortSettings.from_ini(effort_ini)
     params, dparams = EffortParams.from_settings(effort), DriveParams.from_drive(effort.drive)
@@ -485,7 +494,7 @@ def test_journey_benchmark_replays_every_journey_and_rescores_the_baseline(tmp_p
     features = json.loads((root / drive_case["files"]["geojson"]).read_text())["features"]
     assert {f["properties"]["engine"] for f in features} == {"least_effort", "existing"}
     assert {f["properties"].get("journey") for f in features if f["properties"]["engine"] == "least_effort"} == {
-        "primary", "walk_only", "conservative"}
+        "primary", "walk_only", "conservative"} | ({"shorter_drive"} if drive_case["shorter_drive"]["effort_min"] else set())
     assert json.loads((root / "summary.json").read_text()) == json.loads(json.dumps(records))
     assert json.loads((root / "run.json").read_text())["engine"] == "journey"
     run = benchmark.benchmark  # the CLI, in-process

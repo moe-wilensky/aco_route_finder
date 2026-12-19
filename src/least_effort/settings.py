@@ -191,13 +191,17 @@ class Drive:
     # Roads are loaded over the walk grid's box plus road_margin_m, growing up to max_road_margin_m.
     road_margin_m: float = 10000.
     max_road_margin_m: float = 60000.
+    # The shorter-drive alternative (completion plan B3): the journey again with this much effort added per driving
+    # minute (on every surface); 0: none.
+    shorter_drive_weight: float = .25
 
     def validate(self):
         self.enabled = parse_bool(self.enabled)
         if self.vehicle and self.vehicle not in VEHICLES:
             raise ValueError(f"drive.vehicle must be one of {', '.join(VEHICLES)} or empty")
         for name in ("origin_snap_m", "max_drive_km", "max_drive_min", "parking_min",
-                     "osm_match_m", "parking_match_m", "road_margin_m", "max_road_margin_m"):
+                     "osm_match_m", "parking_match_m", "road_margin_m", "max_road_margin_m",
+                     "shorter_drive_weight"):
             if not 0 <= getattr(self, name) < math.inf:
                 raise ValueError(f"{name} must be finite and not negative")
         if self.max_road_margin_m < self.road_margin_m:

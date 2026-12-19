@@ -635,6 +635,22 @@ void test_journey() {
                   "forward reconstruction ends");
         }
     }
+    // B3: every state with dist <= frontier holds its final effort to the goal (that of a full reverse search).
+    check(!r.drained && r.frontier > 0, "the search stopped once every comparison was decided");
+    {
+        std::vector<Comparison> none;
+        const auto full = journey(field.view(), p, field.at(2, 19), none, Limits{});
+        check(full.drained, "a search without comparisons runs its heap empty");
+        std::size_t settled = 0;
+        for (std::size_t s = 0; s < r.dist.size(); ++s)
+            if (r.dist[s] <= r.frontier) {
+                ++settled;
+                check(near(r.dist[s], full.dist[s]), "a settled state holds its final dist");
+            } else {
+                check(full.dist[s] >= r.frontier, "an unsettled state lies at least the frontier away");
+            }
+        check(settled > 1, "states settled");
+    }
     Limits one;
     one.max_expansions = 1;
     const auto limited = journey(field.view(), p, field.at(2, 19), comparisons, one);

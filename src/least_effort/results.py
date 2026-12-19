@@ -8,13 +8,16 @@ journey (infeasible, a limit before any was found); at a limit it is the best fo
 properties; JSON stats) bounds the optimum from below. A GeoJSON feature's `assumed_bridges` are [lon, lat] points; JSON keeps the
 legs' own CRS. Walk legs carry (B2) `elevations`, `profile` ([3D metres, elevation m, effort minutes] from the leg's
 start), `ascent_m`, `descent_m`, `components` and `time_min` (walking time, None when unavailable); GPX track points
-carry their elevation (<ele>)."""
+carry their elevation (<ele>). B3: a journey's `parking_options` (JSON; GeoJSON Point features of kind
+"parking_option" with their rank), the primary's `alternatives` (JSON, its journey as a journey; GeoJSON features
+and GPX tracks of the shorter-drive journey tagged "shorter_drive") and the accessibility field's summary (JSON:
+status, counts, frontier; the arrays are not exported here)."""
 from dataclasses import asdict
 from xml.sax.saxutils import escape
 
 from pyproj import Transformer
 
-from .contract import Result
+from .contract import SHORTER_DRIVE, Result
 
 PRIMARY = "primary"
 
@@ -34,10 +37,19 @@ def _effort(result: Result):
 
 
 def _journeys(result: Result):
-    """(name, Result) of a journey and its comparisons; a walk alone as (None, result)."""
+    """(name, Result) of a journey, its comparisons and its shorter-drive alternative; a walk alone as
+    (None, result)."""
     if not result.totals:
         return [(None, result)]
-    return [(PRIMARY, result)] + list(result.comparisons.items())
+    alternative = (result.alternatives.get(SHORTER_DRIVE) or {}).get("journey")
+    return ([(PRIMARY, result)] + list(result.comparisons.items())
+            + ([(SHORTER_DRIVE, alternative)] if alternative is not None and alternative.legs else []))
+
+
+def _alternatives(result: Result):
+    return {name: {k: v for k, v in one.items() if k != "journey"}
+            | {"journey": to_json(one["journey"]) if one.get("journey") is not None else None}
+            for name, one in result.alternatives.items()}
 
 
 def to_json(result: Result):
@@ -45,7 +57,12 @@ def to_json(result: Result):
            "legs": [asdict(leg) | {"order": i} for i, leg in enumerate(result.legs)], "stats": result.stats,
            "coverage": result.coverage, "warnings": result.warnings}
     if result.totals:
-        out |= {"parking": result.parking, "totals": result.totals, "endpoints": result.endpoints}
+        out |= {"parking": result.parking, "totals": result.totals, "endpoints": result.endpoints,
+                "parking_options": result.parking_options}
+    if result.alternatives:
+        out["alternatives"] = _alternatives(result)
+    if result.accessibility is not None:
+        out["accessibility"] = {k: v for k, v in result.accessibility.items() if k not in ("effort_min", "state")}
     if result.comparisons:
         out["comparisons"] = {name: to_json(other) for name, other in result.comparisons.items()}
     return out
@@ -73,11 +90,20 @@ def to_geojson(result: Result):
                              "properties": tag | {"kind": "parking", "parking": one.parking["parking"],
                                                   "evidence": one.parking["evidence"],
                                                   "penalty_min": one.parking["penalty_min"]}})
+        for option in one.parking_options.get("options", []):
+            lon, lat = _transform(one).transform(*option["point"])
+            features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                             "properties": tag | {"kind": "parking_option"}
+                             | {k: v for k, v in option.items() if k != "point"}})
     properties = {"status": result.status, "effort_min": _effort(result),
                   "lower_bound_min": result.stats.get("lower_bound_min"), "coverage": result.coverage,
                   "warnings": result.warnings}
+    if result.alternatives:
+        properties["alternatives"] = {name: {k: v for k, v in one.items() if k != "journey"}
+                                      for name, one in result.alternatives.items()}
     if result.totals:
-        properties |= {"totals": result.totals,
+        properties |= {"parking_options": {k: v for k, v in result.parking_options.items() if k != "options"},
+                       "totals": result.totals,
                        "comparisons": {name: {"status": other.status, "effort_min": _effort(other),
                                               "lower_bound_min": other.stats.get("lower_bound_min"),
                                               "coverage": other.coverage, "warnings": other.warnings}

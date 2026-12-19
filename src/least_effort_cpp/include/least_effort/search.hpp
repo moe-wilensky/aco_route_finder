@@ -206,6 +206,11 @@ struct JourneyResult {
     // time spent judging them against each comparison's seeds (O(records x seeds)).
     std::size_t gap_records = 0, edge_records = 0;
     double records_s = 0.0;
+    // J1 (B3): the last value settled (every state with dist <= frontier holds its final effort to the goal; every
+    // other is at least this far), and whether the heap ran empty (then a state with an infinite dist cannot reach
+    // the goal). Not meaningful for the A* strategies.
+    double frontier = 0.0;
+    bool drained = false;
     std::vector<ComparisonResult> comparisons;
     std::vector<double> dist;
     std::vector<std::int8_t> next_dir;

@@ -33,7 +33,11 @@ def _summary(result):
             "stop": {"parking": parking.get("parking"), "point": parking.get("point")} if parking else None,
             "legs": [{"kind": leg.kind, "on": leg.on, "length_m": leg.length_m, "effort_min": leg.effort_min}
                      for leg in result.legs],
-            "coverage": {k: v for k, v in result.coverage.items() if k != "growth"}, "warnings": result.warnings}
+            "coverage": {k: v for k, v in result.coverage.items() if k != "growth"}, "warnings": result.warnings,
+            # B3: the ranked stops and the shorter-drive alternative (without its journey)
+            "parking_options": result.parking_options or None,
+            "alternatives": {name: {k: v for k, v in one.items() if k != "journey"}
+                             for name, one in result.alternatives.items()} or None}
 
 
 def journey(args, parser):
