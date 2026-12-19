@@ -133,22 +133,93 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         out.edge_records = edge_records.size();
         return std::move(out);
     };
+    std::vector<double> astar_cost;
+    const bool astar = limits.guidance != Guidance::reverse && judging;
+    // J1's best journey so far per comparison and a lower bound on its optimum (Candidate).
+    double frontier = 0.0;  // the last value settled: every state not yet settled lies at least this far
+    const auto candidate = [&](std::size_t k) {
+        Candidate c;
+        c.comparison = k;
+        c.cost = best[k];
+        c.seed = out.comparisons[k].seed;
+        double unsettled = kInf;
+        const auto& seeds = comparisons[k].seeds;
+        const bool labelled = out.dist.size() == states;
+        for (std::size_t j = 0; j < seeds.size(); ++j) {
+            if (settled[k][j]) continue;
+            unsettled = std::min(unsettled, seeds[j].access);
+            const double total = labelled ? seeds[j].access + out.dist[seeds[j].state] : kInf;
+            if (total < c.cost) {
+                c.cost = total;
+                c.seed = static_cast<std::int64_t>(j);
+            }
+        }
+        c.lower_bound = std::min(best[k], frontier + unsettled);
+        return c;
+    };
+    // The candidate's moves to the goal (not counted in peak_bytes: the caller's copy, as for a proven path).
+    const auto path_of = [&](const Candidate& c) -> std::shared_ptr<Path> {
+        if (c.seed < 0 || !std::isfinite(c.cost)) return nullptr;
+        return std::make_shared<Path>(reconstruct(grid, net, out.dist, out.next_dir, out.next_state,
+                                                  comparisons[c.comparison].seeds[c.seed].state, goal));
+    };
     const auto stop = [&](const char* why) {
         out.status = Status::kLimit;
         out.limit = why;
         out.limit_phase = phase;
+        const bool searching = !astar && std::string_view(phase) == "search";
         for (std::size_t k = 0; k < count; ++k) {
             if (done[k]) continue;
-            out.comparisons[k].path = {};
-            out.comparisons[k].seed = -1;
-            out.comparisons[k].status = Status::kLimit;
-            out.comparisons[k].limit = why;
-            out.comparisons[k].limit_phase = phase;
+            auto& result = out.comparisons[k];
+            const Candidate c = searching ? candidate(k) : Candidate{};
+            result.path = {};
+            result.seed = -1;
+            result.cost = kInf;
+            result.lower_bound = 0.0;
+            if (searching) {  // J1 keeps its best journey so far
+                result.lower_bound = c.lower_bound;
+                if (auto path = path_of(c)) {
+                    result.path = std::move(path);
+                    result.seed = c.seed;
+                    result.cost = c.cost;
+                }
+            }
+            result.status = Status::kLimit;
+            result.limit = why;
+            result.limit_phase = phase;
         }
         return finish();
     };
-    std::vector<double> astar_cost;
-    const bool astar = limits.guidance != Guidance::reverse && judging;
+    // Progress: J1 reports each comparison's candidate when it improves and once when it is proven; the
+    // A* strategies only let the caller cancel.
+    std::vector<double> reported(count, kInf);
+    std::vector<std::uint8_t> told(count, 0);
+    if (limits.progress) core.tick = [&] {
+        Progress progress;
+        progress.elapsed_s = elapsed();
+        if (!astar && std::string_view(phase) == "search") {
+            progress.lower_bounds.resize(count);
+            for (std::size_t k = 0; k < count; ++k) {
+                Candidate c;
+                if (done[k]) {
+                    c.comparison = k;
+                    c.cost = c.lower_bound = best[k];
+                    c.seed = out.comparisons[k].seed;
+                    c.proven = true;
+                } else {
+                    c = candidate(k);
+                }
+                progress.lower_bounds[k] = c.lower_bound;
+                if (told[k] || !(c.proven || c.cost < reported[k])) continue;
+                c.path = path_of(c);
+                if (!c.path) continue;
+                reported[k] = c.cost;
+                told[k] = c.proven;
+                progress.candidates.push_back(std::move(c));
+            }
+        }
+        return limits.progress(progress);
+    };
     auto* field = limits.field;
     auto* dijkstra = astar ? nullptr : field;
     if (astar || field) seed_bytes += ((states + 63) / 64) * sizeof(std::uint64_t);
@@ -557,6 +628,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         return true;
     };
     if (dijkstra && dijkstra->radius >= 0) {
+        frontier = dijkstra->radius;
         for (const auto& ref : refs)
             if (core.settled(ref.state)) consider(ref, out.dist[ref.state]);
         ready(dijkstra->radius);
@@ -569,6 +641,7 @@ JourneyResult journey(const GridView& grid, const EffortParams& params, std::siz
         if (bounded && !needed(top)) continue;
         expanded(top.cell);
         const double d = top.cost;
+        if (!astar) frontier = d;
         if (count && is_seed(top.cell)) {
             const auto first = std::lower_bound(refs.begin(), refs.end(), top.cell,
                                                 [](const SeedRef& ref, std::size_t s) { return ref.state < s; });
@@ -671,7 +744,9 @@ SearchResult as_walk(JourneyResult&& journey) {
         out.limit_phase = journey.limit_phase;
     } else {
         auto& walk = journey.comparisons.front();
-        if (walk.path) out.path = std::move(*walk.path);
+        // A walk reports no candidate at a limit: cost stays infinite unless kOptimal (SearchResult).
+        const bool proven = walk.status == Status::kOptimal;
+        if (walk.path && proven) out.path = std::move(*walk.path);
         out.search = walk.search;
         out.reopened = walk.reopened;
         out.trace = std::move(walk.trace);
@@ -679,7 +754,7 @@ SearchResult as_walk(JourneyResult&& journey) {
         out.status = walk.status;
         out.limit = walk.limit;
         out.limit_phase = walk.limit_phase;
-        out.cost = walk.cost;
+        out.cost = proven ? walk.cost : kInf;
         out.elevation_gap = walk.elevation_gap;
         out.grid_edge = walk.grid_edge;
         out.edge_join = walk.edge_join;

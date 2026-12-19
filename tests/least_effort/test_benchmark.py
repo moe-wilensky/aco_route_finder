@@ -654,3 +654,25 @@ def test_terrain_matrix_requires_one_complete_run(tmp_path):
     (root / "summary.json").write_text(json.dumps([record]))
     failed = next(rows([tmp_path], selected))
     assert failed["status"] == "error" and failed["failed_pieces"] is None
+
+
+def test_the_journey_gate_judges_order_on_proven_journeys_and_replays_a_limits_best(tmp_path):
+    # B1: at a limit a journey keeps its best candidate; that upper bound is replayed and reported, but the
+    # ordering checks compare proven journeys only.
+    pytest.importorskip("least_effort_native")
+    area, config, cases, saved, effort_ini = journey_setup(tmp_path)
+    effort = configparser.ConfigParser()
+    effort.read(effort_ini)
+    effort["search"]["max_expansions"] = "3000"  # primary proves; walk_only stops with a candidate
+    with effort_ini.open("w") as out:
+        effort.write(out)
+    _, records = benchmark.benchmark("journey", config, cases, ["drive"], seconds=30, output=tmp_path / "out",
+                                     isolate=False, effort_config=effort_ini, baselines=[saved],
+                                     no_lidar_resolution_m=10, fetch=False)
+    record = records[0]
+    walk, primary = record["journeys"]["walk_only"], record["journeys"]["primary"]
+    assert walk["search_status"] == "limit" and walk["effort_min"] is None
+    assert walk["candidate_effort_min"] >= walk["lower_bound_min"] > 0 and walk["replay"]["feasible"]
+    assert walk["replay"]["rel_diff"] < 1e-9
+    assert primary["search_status"] == "optimal" and primary["candidate_effort_min"] is None
+    assert record["checks"]["walk_only_ge_primary"] is None and record["checks"]["warm_equal"]

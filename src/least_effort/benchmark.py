@@ -472,7 +472,7 @@ def measure_journey(payload, name):
     for journey_name, one in journeys.items():
         proven = one.stats["search_status"] == "optimal"
         replay = None
-        if proven:
+        if proven or one.legs:  # a proven journey, or a limit's best candidate (B1)
             policy = engine.POLICY[journey_name]
             replayed = validation.replay_journey(context["grid"], ped, vehicle, params, dparams, policy,
                                                  one.stats["states"], one.stats.get("drive_edges"),
@@ -488,15 +488,19 @@ def measure_journey(payload, name):
         drive = one.stats.get("drive") or {}
         records[journey_name] = {
             "status": one.status, "search_status": one.stats["search_status"],
-            "effort_min": one.effort_min if proven else None, "totals": one.totals, "parking": one.parking,
+            # effort_min: proven only (the gate's ordering and warm checks rest on it); a limit's best journey is
+            # candidate_effort_min, an upper bound that depends on timing.
+            "effort_min": one.effort_min if proven else None,
+            "candidate_effort_min": one.effort_min if not proven and one.legs else None,
+            "lower_bound_min": one.stats.get("lower_bound_min"), "totals": one.totals, "parking": one.parking,
             "legs": [{"kind": leg.kind, "on": leg.on, "length_m": leg.length_m, "effort_min": leg.effort_min,
                       "road_ids": leg.road_ids, "assumed_bridges": leg.assumed_bridges} for leg in one.legs],
             "coverage": {k: v for k, v in one.coverage.items() if k != "growth"}, "warnings": one.warnings,
             "expanded": one.stats["expanded"], "peak_bytes": one.stats["peak_bytes"], "search_s": one.stats["runtime_s"],
             "drive_s": drive.get("runtime_s"), "drive_labels": drive.get("labels"),
             "coverage_check": one.stats.get("coverage_check"), "replay": replay,
-            "warm_equal": warm_journeys[journey_name].effort_min == one.effort_min
-            and warm_journeys[journey_name].status == one.status}
+            "warm_equal": warm_journeys[journey_name].status == one.status
+            and (not proven or warm_journeys[journey_name].effort_min == one.effort_min)}
     rounds = context["rounds"]
     last = next(r for r in warm_context["rounds"] if r["used"])  # the round reported
     latency = {"warm_s": warm_s, "warm_rounds": len(warm_context["rounds"]),

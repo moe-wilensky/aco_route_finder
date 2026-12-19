@@ -173,7 +173,8 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving
     if driving is not None and driving.get("outside") and not fixed_area and out["status"] != "limit":
         edge = True
     coverage = {"network": sources, "area": "fixed" if fixed_area else "auto",
-                "unknown_cells_on_path": sum(int(grid.mask[cell] == UNKNOWN) for cell in cells) if walked else None,
+                # A limit's best journey (B1) has cells too: their unknown ones are counted and warned about.
+                "unknown_cells_on_path": sum(int(grid.mask[cell] == UNKNOWN) for cell in cells) if walked or cells else None,
                 "elevation_gap": bool(out["elevation_gap"]) if walked else None, "grid_edge": edge}
     road_edge = None
     if driving is not None:
@@ -202,6 +203,9 @@ def _coverage(grid, network, network_info, out, cells, fixed_area=False, driving
                             "unknown (a water layer was not loaded).")
         if warnings:
             status = "incomplete_coverage"
+    elif coverage["unknown_cells_on_path"]:
+        warnings.append(f"The walk crosses {coverage['unknown_cells_on_path']} cells whose obstacles are "
+                        "unknown (a water layer was not loaded).")
     elif status == "incomplete_coverage":
         warnings.append("No walk exists on the data as loaded, but cells or network nodes without elevation "
                         "may hide one.")
@@ -477,7 +481,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
             destination, search: Search | None = None, drive_settings=None, network_info: dict | None = None,
             vehicle_info: dict | None = None, fixed_area: bool = False, origin_road_id: str | None = None,
             *, grid_info: dict | None = None, join_m: float | None = None, exclusions=None, _guidance="elevation",
-            kept=None):
+            kept=None, progress=None, cancelled=None, progress_interval_s: float = 0.25):
     """The least-effort journey from `origin` to `destination` ((x, y) in the grid's CRS, both inside the grid):
     drive, park, walk; with the comparisons walk_only and conservative (COMPARISONS) as full journeys.
 
@@ -513,6 +517,16 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
 
     Each comparison's trace includes access and parking in effort. Its clock starts with the native
     walking search, after driving. An improvement in the trace does not imply a proven result.
+
+    Live routes (completion plan B1, J1 only): progress(update) is called at most every progress_interval_s while
+    the walking search runs, whenever a journey's best so far improves or is proven: update = {"elapsed_s" (since
+    this call began), "lower_bounds" {journey: no journey of it costs less (None when its drive stopped early)},
+    "journeys" {journey: Result}}; each Result holds the candidate's legs, parking, totals and endpoints, stats
+    `lower_bound_min`, and status "optimal" when proven on the data as loaded (its coverage is judged only at the
+    end; coverage and warnings are empty) or "limit". cancelled() is asked at the same rate; True stops the search
+    (limit "cancelled"). A limit (time, expansions, memory, cancelled) keeps each unproven journey's best
+    candidate: status "limit", its legs and stats `lower_bound_min`, and a warning; a journey whose drive stopped
+    early (limit_phase "drive") keeps the walking search's best over the stops it reached, without a lower bound.
     search: limits shared by the drives and the walking search (time_limit_s is one deadline over all of them).
     network_info, vehicle_info: the networks' info (their sources' status; None: taken as complete).
     fixed_area, grid_info: as walk's."""
@@ -577,6 +591,67 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         probes, probe_points, probe_slack = probes[:0], probe_points[:0], probe_slack[:0]
     # A comparison without a seed (every way out of the origin refused) is answered here: nothing reaches the goal.
     active = [k for k, name in enumerate(COMPARISONS) if plans[name]]
+
+    def assemble(name, c):
+        """(legs, parking, stats, cells walked before the search's path) of a comparison's path, proven or a
+        candidate: c holds the winning `seed` and the path's states, dist, cumulative_m and edges."""
+        d = drives.get(POLICY[name])
+        states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in c["states"]]
+        stats = {"cells": [s for s in states if isinstance(s, tuple)], "states": states}
+        legs, parking = [], None
+        _, access_, row, seed = plans[name][c["seed"]]
+        stats |= {"seed": c["seed"], "stop": row, "origin_path": seed.path if seed is not None else None,
+                  "origin_exit": (seed.exit if seed is not None
+                                  else (endpoints.get("origin_exit") or {}).get("exit"))}
+        if row is not None:
+            v, node, klass = (int(x) for x in vehicle.stops[row])
+            path = d.path_to(v)
+            if prepared.access is not None and prepared.access.length_m > 0:
+                legs.append(prepared.access)
+            legs.append(_drive_leg(grid, vehicle, d, path, v))
+            stats["drive_edges"] = path
+            parking = {"point": list(map(float, vehicle.nodes[v])), "penalty_min": dparams.parking_min,
+                       "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain",
+                       "evidence": _parking_evidence(vehicle, v, klass), "stop": row, "vertex": v, "node": node}
+            extra_cells = prepared.access_cells
+        else:
+            legs += seed.legs
+            extra_cells = seed.cells
+        walk_legs = _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
+        if (row is None and legs and walk_legs and legs[-1].on == walk_legs[0].on == "network"
+                and net.edge_flags[c["edges"][0]] & ASSUMED_BRIDGE):  # one run of assumed bridge: one point
+            legs[-1] = dataclasses.replace(legs[-1], assumed_bridges=[])
+        return _joined(legs + walk_legs), parking, stats, extra_cells
+
+    def totals_of(legs, parking):
+        drove = [leg for leg in legs if leg.kind == "drive"]
+        walks = [leg for leg in legs if leg.kind == "walk"]
+        return {"driving_min": sum(leg.time_min for leg in drove), "driving_km": sum(leg.length_m for leg in drove) / 1000,
+                "effort": {"driving": sum(leg.effort_min for leg in drove),
+                           "parking": parking["penalty_min"] if parking else 0.,
+                           "walking": sum(leg.effort_min for leg in walks)},
+                "walk_m": sum(leg.length_m for leg in walks)}
+
+    def drive_stopped(name):
+        d = drives.get(POLICY[name])
+        return d is not None and d.status == "limit"
+
+    def report(update):
+        """The native search's progress: candidates to Results for `progress`; False cancels."""
+        if progress is not None and update["candidates"]:
+            journeys = {}
+            for one in update["candidates"]:
+                name = COMPARISONS[active[one["comparison"]]]
+                legs, parking, stats, _ = assemble(name, one)
+                stopped = drive_stopped(name)
+                stats |= {"journey": name, "lower_bound_min": None if stopped else float(one["lower_bound"])}
+                journeys[name] = Result("optimal" if one["proven"] and not stopped else "limit", grid.crs, legs,
+                                        stats, {}, [], parking, totals_of(legs, parking), dict(endpoints))
+            progress({"elapsed_s": time.monotonic() - started,
+                      "lower_bounds": {COMPARISONS[active[k]]: None if drive_stopped(COMPARISONS[active[k]])
+                                       else float(bound) for k, bound in enumerate(update["lower_bounds"])},
+                      "journeys": journeys})
+        return not (cancelled is not None and cancelled())
     seed_rows = [(state, access_, i) for i, k in enumerate(active) for state, access_, _, _ in plans[COMPARISONS[k]]]
     context = ""
     if kept is not None:
@@ -600,7 +675,9 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            params.surface_factors if given_network
                            else np.full(len(params.surface_factors), params.off_network_factor),
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                           not fixed_area, probes, search.strategy, _guidance, kept, context, grid.directions)
+                           not fixed_area, probes, search.strategy, _guidance, kept, context, grid.directions,
+                           progress=report if progress is not None or cancelled is not None else None,
+                           progress_interval_s=progress_interval_s)
     found = iter(out.get("comparisons", []))
     out["comparisons"] = [next(found) if k in active else dict(_UNSEEDED) for k in range(len(COMPARISONS))]
 
@@ -625,35 +702,17 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
         if d is not None and d.status == "limit":  # stops the drive did not settle may be cheaper: not proven
             c["status"] = "limit"
             stats |= {"search_status": "limit", "limit": d.stats["limit"], "limit_phase": "drive"}
-        walked = c["status"] == "optimal"
-        states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in c["states"]] if walked else []
-        stats |= {"cells": [s for s in states if isinstance(s, tuple)], "states": states}
-        legs, parking = [], None
-        extra_cells = []
+        # A proven path, or at a limit the best candidate (J1).
+        walked = c["seed"] >= 0 and len(c["states"]) > 0
+        # No journey costs less: its optimum when proven; at a limit the search's bound (None after a drive limit).
+        stats["lower_bound_min"] = (float(c["cost"]) if walked and c["status"] == "optimal" else
+                                    float(c["lower_bound"]) if c["status"] == "limit" and not drive_stopped(name)
+                                    and "lower_bound" in c else None)
+        stats |= {"cells": [], "states": []}
+        legs, parking, extra_cells = [], None, []
         if walked:
-            _, access_, row, seed = plans[name][c["seed"]]
-            stats |= {"seed": c["seed"], "stop": row, "origin_path": seed.path if seed is not None else None,
-                      "origin_exit": (seed.exit if seed is not None
-                                      else (endpoints.get("origin_exit") or {}).get("exit"))}
-            if row is not None:
-                v, node, klass = (int(x) for x in vehicle.stops[row])
-                path = d.path_to(v)
-                if prepared.access is not None and prepared.access.length_m > 0:
-                    legs.append(prepared.access)
-                legs.append(_drive_leg(grid, vehicle, d, path, v))
-                stats["drive_edges"] = path
-                parking = {"point": list(map(float, vehicle.nodes[v])), "penalty_min": dparams.parking_min,
-                           "parking": "confirmed" if klass == PARKING_CONFIRMED else "uncertain",
-                           "evidence": _parking_evidence(vehicle, v, klass), "stop": row, "vertex": v, "node": node}
-                extra_cells = prepared.access_cells
-            else:
-                legs += seed.legs
-                extra_cells = seed.cells
-            walk_legs = _legs(grid, net, states, c["dist"], c["cumulative_m"], c["edges"])
-            if (row is None and legs and walk_legs and legs[-1].on == walk_legs[0].on == "network"
-                    and net.edge_flags[c["edges"][0]] & ASSUMED_BRIDGE):  # one run of assumed bridge: one point
-                legs[-1] = dataclasses.replace(legs[-1], assumed_bridges=[])
-            legs = _joined(legs + walk_legs)
+            legs, parking, more, extra_cells = assemble(name, c)
+            stats |= more
         coverage_start = time.monotonic()
         driving = {"sources": "off", "missing": [], "road_edge": None}
         # The coverage checks' size and time: the native search's records (judged per comparison of several
@@ -671,8 +730,13 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                        "road_edge": road_edge(vehicle, d, dparams, walk_per_m, goal_xy, c["coverage_cost"],
                                               prepared.access_min), "outside": found}
         stats["coverage_check"] = check
-        crossed = list(dict.fromkeys(extra_cells + _crossed(grid, net, states, c["edges"]))) if walked else []
+        crossed = list(dict.fromkeys(extra_cells + _crossed(grid, net, stats["states"], c["edges"]))) if walked else []
         status, coverage, warnings = _coverage(grid, network, network_info, c, crossed, fixed_area, driving, grid_info)
+        if walked and c["status"] == "limit":
+            bound = stats["lower_bound_min"]
+            warnings.append(f"The search stopped ({stats['limit']}) before proving this journey: it is the best found"
+                            + (f"; no journey costs less than {bound:.1f} min." if bound is not None else
+                               "; the drive stopped early, so cheaper parking cannot be ruled out."))
         _report_water(legs, network_info, [origin, goal_xy], c["status"], coverage, warnings)
         coverage_s += time.monotonic() - coverage_start
         if k == 0:
@@ -687,13 +751,7 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                                 f"({way_out['status'].removeprefix('refused: ')}).")
         totals = {"driving_min": None, "driving_km": None, "effort": None, "walk_m": None}
         if walked:
-            drove = [leg for leg in legs if leg.kind == "drive"]
-            walks = [leg for leg in legs if leg.kind == "walk"]
-            totals = {"driving_min": sum(leg.time_min for leg in drove), "driving_km": sum(leg.length_m for leg in drove) / 1000,
-                      "effort": {"driving": sum(leg.effort_min for leg in drove),
-                                 "parking": parking["penalty_min"] if parking else 0.,
-                                 "walking": sum(leg.effort_min for leg in walks)},
-                      "walk_m": sum(leg.length_m for leg in walks)}
+            totals = totals_of(legs, parking)
         results[name] = Result(status, grid.crs, legs, stats, coverage, warnings, parking, totals, dict(endpoints))
     primary = results["primary"]
     primary.comparisons = {name: results[name] for name in COMPARISONS[1:]}

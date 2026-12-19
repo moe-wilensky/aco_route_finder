@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <memory>
@@ -47,6 +48,26 @@ struct Path {
 
 enum class Guidance { reverse, none, flat, elevation };
 
+// A comparison's best journey so far (J1): the least access + dist over its seeds with a label, settled or not
+// (a label's moves lead to the goal at exactly that cost), and a lower bound on every journey of that comparison
+// (the least of its settled best and the last value settled + the least access of its unsettled seeds).
+struct Candidate {
+    std::size_t comparison = 0;
+    std::int64_t seed = -1;
+    double cost = std::numeric_limits<double>::infinity();
+    double lower_bound = 0.0;
+    bool proven = false;  // the comparison is decided: cost is its optimum
+    std::shared_ptr<Path> path;
+};
+
+// What a throttled progress call sees: per comparison its lower bound (the optimum where proven), and the
+// candidates that improved or were proven since the last call, each with its path.
+struct Progress {
+    double elapsed_s = 0.0;
+    std::vector<double> lower_bounds;
+    std::vector<Candidate> candidates;
+};
+
 struct Limits {
     double time_limit_s = std::numeric_limits<double>::infinity();
     std::size_t max_expansions = 0;      // 0: none
@@ -60,6 +81,10 @@ struct Limits {
     const std::int64_t* probes = nullptr;
     std::size_t probe_count = 0;
     struct ReverseField* field = nullptr;  // exclusive to one fixed walking problem
+    // Called at most every progress_interval_s while a search settles states (all strategies; candidates
+    // only from J1); returning false stops the search with limit "cancelled".
+    std::function<bool(const Progress&)> progress;
+    double progress_interval_s = 0.25;  // 0: at every state settled (tests)
 };
 
 struct SearchResult {
@@ -69,7 +94,7 @@ struct SearchResult {
     std::vector<std::pair<double, double>> trace;  // (elapsed seconds, effort) at each strict improvement
     std::size_t seeds_settled = 0;  // seed entries evaluated before this comparison finished
     Status status = Status::kExhausted;
-    const char* limit = "";  // "time", "expansions" or "memory" when status is kLimit
+    const char* limit = "";  // "time", "expansions", "memory" or "cancelled" when status is kLimit
     const char* limit_phase = "";  // kLimit: "graph" (walk: building the network graph), "search", or
                                    // "coverage" when the flood stopped (the graph as loaded has no walk)
     double cost = std::numeric_limits<double>::infinity();  // dist[source]; infinite unless kOptimal
@@ -150,8 +175,12 @@ struct ComparisonResult {
     Status status = Status::kExhausted;
     const char* limit = "";
     const char* limit_phase = "";
-    double cost = std::numeric_limits<double>::infinity();  // the least access + walk; finite when kOptimal
-    std::int64_t seed = -1;                                  // the winning seed's index (kOptimal)
+    // kOptimal: the least access + walk and the winning seed's index. kLimit (J1, a limit in the search phase):
+    // the best candidate found (Candidate; infinite and -1 when none), its path, and lower_bound below which no
+    // journey of this comparison lies.
+    double cost = std::numeric_limits<double>::infinity();
+    std::int64_t seed = -1;
+    double lower_bound = 0.0;
     double coverage_cost = std::numeric_limits<double>::infinity();  // summed in reverse order for strict probes
     // As SearchResult's, with L_k(x) = min over the comparison's seeds p of (access_p + L(p, x)), L the
     // EffortBound, over the states settled with dist <= cost (none when cost is 0).

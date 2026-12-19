@@ -643,10 +643,45 @@ void test_journey() {
     comparisons[0].seeds.push_back({field.at(2, 19), 100.});
     const auto stopped = journey(field.view(), p, field.at(2, 19), comparisons, one);
     const auto& candidate = stopped.comparisons[0];
-    check(candidate.status == Status::kLimit && candidate.seed == -1 && !std::isfinite(candidate.cost),
-          "a tentative winner remains unproven at the expansion limit");
+    check(candidate.status == Status::kLimit && candidate.seed == 1 && candidate.cost == 100. &&
+          candidate.path && candidate.path->states.size() == 1 && candidate.lower_bound == 0.,
+          "a limit keeps the best journey found, unproven, with a lower bound");
     check(candidate.seeds_settled == 1 && candidate.trace.size() == 1 && candidate.trace[0].second == 100.,
-          "a limit retains the incumbent only in the trace");
+          "the trace holds the candidate");
+    for (std::size_t k = 1; k < comparisons.size(); ++k)
+        check(stopped.comparisons[k].seed == -1 && !stopped.comparisons[k].path, "no candidate before one is found");
+
+    // Progress (B1): candidates only improve, lower bounds only rise, both bracket the optimum; proven once.
+    Limits live;
+    live.progress_interval_s = 0;
+    std::vector<double> last(comparisons.size(), kInf), lowest(comparisons.size(), 0.);
+    std::vector<int> proven(comparisons.size(), 0);
+    bool sound = true;
+    live.progress = [&](const Progress& report) {
+        for (std::size_t k = 0; k < report.lower_bounds.size(); ++k) {
+            sound = sound && report.lower_bounds[k] >= lowest[k] && report.lower_bounds[k] <= c[k].cost + 1e-12;
+            lowest[k] = report.lower_bounds[k];
+        }
+        for (const auto& one : report.candidates) {
+            sound = sound && (one.proven ? one.cost <= last[one.comparison] : one.cost < last[one.comparison]) &&
+                    one.cost >= c[one.comparison].cost - 1e-12 && (!one.proven || one.cost == c[one.comparison].cost) &&
+                    one.path && one.path->states.back() == field.at(2, 19) &&
+                    one.path->states.front() == comparisons[one.comparison].seeds[one.seed].state &&
+                    near(one.path->dist.front() + comparisons[one.comparison].seeds[one.seed].access, one.cost);
+            last[one.comparison] = one.cost;
+            proven[one.comparison] += one.proven;
+        }
+        return true;
+    };
+    const auto watched = journey(field.view(), p, field.at(2, 19), comparisons, live);
+    check(sound && watched.status == Status::kOptimal, "progress brackets each optimum");
+    check(std::count(proven.begin(), proven.end(), 1) >= 1 && std::count(proven.begin(), proven.end(), 2) == 0,
+          "a proven journey is reported once");
+    std::size_t calls = 0;
+    live.progress = [&](const Progress&) { return ++calls < 3; };
+    const auto cancelled = journey(field.view(), p, field.at(2, 19), comparisons, live);
+    check(cancelled.status == Status::kLimit && std::strcmp(cancelled.limit, "cancelled") == 0 && calls == 3,
+          "returning false cancels the search");
 }
 
 int main() {

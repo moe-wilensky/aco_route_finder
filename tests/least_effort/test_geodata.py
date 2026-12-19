@@ -676,3 +676,32 @@ def test_a_reduced_journey_keeps_the_cells_of_an_exclusion_fine_so_an_origin_ins
     assert result.endpoints["origin_exit"]["status"] == "ok"
     assert result.endpoints["origin_exit"]["distance_m"] == pytest.approx(15., abs=.5)
     assert math.isfinite(result.effort_min)
+
+
+def test_live_updates_carry_their_round_and_cancelling_keeps_the_round_before(tmp_path):
+    pytest.importorskip("least_effort_native")
+    area = _journey_area(tmp_path)
+    _grown_water(area, 400.)
+    updates = []
+    result, context = geodata.journey(area.settings, _growing(), 10, fetch=False, live=updates.append,
+                                      live_interval_s=0)
+    assert {u["round"] for u in updates} == {0, 1}
+    for u in updates:
+        r = context["rounds"][u["round"]]
+        assert (u["buffer_m"], u["road_margin_m"], u["grid"]["shape"]) == (r["buffer_m"], r["road_margin_m"], r["shape"])
+        assert u["grid"]["crs"] == context["grid"].crs and u["grid"]["cell_m"] == 10
+    # Cancelled during the grown round: round 0 (proven) is kept.
+    seen = []
+    kept, grown = geodata.journey(area.settings, _growing(), 10, fetch=False, live=seen.append, live_interval_s=0,
+                                  cancelled=lambda: any(u["round"] == 1 for u in seen))
+    assert [r["used"] for r in grown["rounds"]] == [True, False]
+    assert grown["stopped"] == "the search was cancelled: the round before is kept"
+    assert kept.stats["search_status"] == "optimal" and kept.effort_min == grown["rounds"][0]["flags"]["primary"]["effort_min"]
+    # Cancelled in round 0's search: its best so far, unproven, and no growth.
+    calls = iter(range(10**9))
+    early, ctx = geodata.journey(area.settings, _growing(), 10, fetch=False,
+                                 cancelled=lambda: next(calls) >= 3)  # past the preparation checks of round 0
+    assert len(ctx["rounds"]) == 1 and ctx["stopped"] == "the search was cancelled"
+    assert early.status == "limit" and early.stats["limit"] == "cancelled"
+    with pytest.raises(InterruptedError):  # before anything searched
+        geodata.journey(area.settings, _growing(), 10, fetch=False, cancelled=lambda: True)

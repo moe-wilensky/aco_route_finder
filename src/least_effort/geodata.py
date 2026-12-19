@@ -646,7 +646,8 @@ def _indexed_tiles(root, keys):
 
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
             session=None, origin_road_id=None, progress=lambda text: None, *, rebuild=False,
-            _guidance="elevation", observe=None, directions=8, terrain=None, repeat_origins=(), vegetation=None):
+            _guidance="elevation", observe=None, directions=8, terrain=None, repeat_origins=(), vegetation=None,
+            live=None, cancelled=None, live_interval_s=0.25):
     """The least-effort journey from settings' start to its end (aco_router Settings: the endpoints, the area
     (buffer, bounds or search_polygon), work_dir) with least-effort `effort` Settings, on a grid at resolution_m
     (no_lidar_resolution_m when the first grid holds no LiDAR; every round keeps the first round's spacing),
@@ -683,6 +684,12 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
 
     origin_road_id: the DRA line (dra:<id>) the car starts on (endpoints.prepare).
 
+    live (completion plan B1): live(update) receives engine.journey's progress updates, each with the round they
+    belong to (`round`, `buffer_m`, `road_margin_m`, `grid` {crs, shape, cell_m}), at most every live_interval_s.
+    cancelled(): asked between the
+    preparation steps and during the search; True stops: the round before is kept when it was proven, else the
+    cancelled round's best (status "limit"); before any round searched, InterruptedError.
+
     Returns (result, context): context holds the reported round's grid, grid_info, network, network_info,
     vehicle, vehicle_info, origin and destination (grid CRS), layer_settings (whose area's water layers it used),
     origin_road_id, the rounds and `stopped`."""
@@ -713,7 +720,17 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     def proven(found):
         return found.stats["search_status"] == "optimal"
 
+    def stop_now():
+        if cancelled is None or not cancelled():
+            return False
+        if kept is None:
+            raise InterruptedError("Cancelled")
+        return True
+
     while True:
+        if stop_now():
+            stopped = "the search was cancelled: the round before is kept"
+            break
         began = time.monotonic()
         current = settings if fixed else replace_settings(settings, buffer_m=buffer)
         if new_area:  # the first round, or a grown grid: its elevation and water (else the round before's)
@@ -771,6 +788,9 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
             # Always attach the new area's parking to the original, unsplit graph.
             base_ped = ped if not (fetch or terrain) else None
         area = road_area(grid, margin, origin, reach)
+        if stop_now():
+            stopped = "the search was cancelled: the round before is kept"
+            break
         progress(f"preparing the vehicle network (road margin {margin:g} m)")
         vehicle, ped, vehicle_info = prepare_vehicle_network(current, grid, info, ped, ped_info, effort.drive, area,
                                                              fetch, session, rebuild=rebuild, tiles=tiles,
@@ -794,12 +814,21 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
             if vegetation:
                 reduction["vegetation"] = cover
                 del classes
+        if stop_now():
+            stopped = "the search was cancelled: the round before is kept"
+            break
         progress(f"searching {grid.shape[0]} x {grid.shape[1]} cells")
         searched = time.monotonic()
+        tagged = None
+        if live is not None:
+            where = {"round": len(rounds), "buffer_m": buffer, "road_margin_m": margin,
+                     "grid": {"crs": grid.crs, "shape": list(grid.shape), "cell_m": grid.cell_m}}
+            tagged = lambda update, where=where: live(update | where)
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
         result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
                                 ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
-                                join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance)
+                                join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance,
+                                progress=tagged, cancelled=cancelled, progress_interval_s=live_interval_s)
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
@@ -819,13 +848,18 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                     "network_info": ped_info, "vehicle": vehicle, "vehicle_info": vehicle_info,
                     "origin": origin, "destination": destination, "origin_road_id": origin_road_id,
                     "layer_settings": water, "exclusions": exclusions}, began)
+        halted = cancelled is not None and cancelled()
         if kept and proven(kept["result"]) and not proven(result):
-            stopped = (f"the grown round's primary journey ended {result.stats['search_status']}: "
+            stopped = ("the search was cancelled: the round before is kept" if halted else
+                       f"the grown round's primary journey ended {result.stats['search_status']}: "
                        "the round before is kept")
             break
         kept = {"result": result, "round": rounds[-1], "grid": grid, "info": info, "ped": ped, "ped_info": ped_info,
                 "vehicle": vehicle, "vehicle_info": vehicle_info, "origin": origin, "destination": destination,
                 "layer_settings": water, "exclusions": exclusions}
+        if halted:
+            stopped = "the search was cancelled"
+            break
         grow_grid = (not fixed and buffer < effort.area.max_buffer_m
                      and any(f["grid_edge"] for f in flags.values()))
         wider = min(max(2 * margin, ROAD_TILE_M), effort.drive.max_road_margin_m)

@@ -73,6 +73,7 @@ class SearchCore {
     std::function<double(std::size_t)> heuristic;
     std::vector<bool> closed;
     ComparisonResult* current = nullptr;
+    double next_tick = 0.0;
 
     double elapsed() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -190,9 +191,18 @@ public:
         if (scanned % 256 == 0 && elapsed() > limits.time_limit_s) throw Deadline{};
     }
 
-    const char* limit() const {
+    // Set by the search: reports progress (Limits::progress); false cancels.
+    std::function<bool()> tick;
+
+    const char* limit() {
         if (limits.max_expansions && out.expanded >= limits.max_expansions) return "expansions";
-        if (out.expanded % (limits.reverse_astar ? 16 : kTimeCheckEvery) == 0 && elapsed() > limits.time_limit_s) return "time";
+        const bool due = out.expanded % (limits.reverse_astar ? 16 : kTimeCheckEvery) == 0;
+        if (due && elapsed() > limits.time_limit_s) return "time";
+        // An interval of 0 reports at every state settled (for tests on small grids).
+        if (tick && (due || !(limits.progress_interval_s > 0)) && elapsed() >= next_tick) {
+            if (!tick()) return "cancelled";
+            next_tick = elapsed() + limits.progress_interval_s;
+        }
         return nullptr;
     }
 

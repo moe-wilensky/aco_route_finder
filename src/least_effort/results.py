@@ -3,8 +3,9 @@ start = goal, gives an empty FeatureCollection and a GPX without tracks).
 
 A journey (a Result with `totals`, from engine.journey) exports the primary journey and each comparison: its
 features carry `journey` (primary, walk_only, conservative) and a Point feature marks its parking; its GPX tracks
-are named "<journey> <n> <drive|walk on ...>" and its parking is a waypoint. effort_min is None without a proven
-walk or journey (infeasible, a limit). A GeoJSON feature's `assumed_bridges` are [lon, lat] points; JSON keeps the
+are named "<journey> <n> <drive|walk on ...>" and its parking is a waypoint. effort_min is None without a walk or
+journey (infeasible, a limit before any was found); at a limit it is the best found, and lower_bound_min (GeoJSON
+properties; JSON stats) bounds the optimum from below. A GeoJSON feature's `assumed_bridges` are [lon, lat] points; JSON keeps the
 legs' own CRS."""
 from dataclasses import asdict
 from xml.sax.saxutils import escape
@@ -67,11 +68,13 @@ def to_geojson(result: Result):
                              "properties": tag | {"kind": "parking", "parking": one.parking["parking"],
                                                   "evidence": one.parking["evidence"],
                                                   "penalty_min": one.parking["penalty_min"]}})
-    properties = {"status": result.status, "effort_min": _effort(result), "coverage": result.coverage,
+    properties = {"status": result.status, "effort_min": _effort(result),
+                  "lower_bound_min": result.stats.get("lower_bound_min"), "coverage": result.coverage,
                   "warnings": result.warnings}
     if result.totals:
         properties |= {"totals": result.totals,
                        "comparisons": {name: {"status": other.status, "effort_min": _effort(other),
+                                              "lower_bound_min": other.stats.get("lower_bound_min"),
                                               "coverage": other.coverage, "warnings": other.warnings}
                                        for name, other in result.comparisons.items()}}
     return {"type": "FeatureCollection", "features": features, "properties": properties}

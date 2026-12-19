@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -248,7 +249,8 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
            const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance,
-           KeptSearch* kept, const std::string& context, int directions) {
+           KeptSearch* kept, const std::string& context, int directions, const py::object& progress,
+           double progress_interval_s) {
             GridView grid = view(elevation, mask, cell_m);
             if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
                 throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
@@ -280,6 +282,37 @@ PYBIND11_MODULE(least_effort_native, m) {
             limits.memory_limit_bytes = memory_limit_bytes;
             limits.guidance = mode(strategy, guidance);
             limits.reverse_astar = strategy == "reverse_astar";
+            // progress(report) with the GIL held; an exception it raises cancels the search and is raised here.
+            std::exception_ptr raised;
+            if (!progress.is_none()) {
+                if (!(progress_interval_s >= 0)) throw std::invalid_argument("progress_interval_s must not be negative");
+                limits.progress_interval_s = progress_interval_s;
+                limits.progress = [&](const least_effort::Progress& p) {
+                    py::gil_scoped_acquire acquire;
+                    try {
+                        py::list candidates;
+                        for (const auto& c : p.candidates) {
+                            py::dict one;
+                            one["comparison"] = c.comparison;
+                            one["seed"] = c.seed;
+                            one["cost"] = c.cost;
+                            one["lower_bound"] = c.lower_bound;
+                            one["proven"] = c.proven;
+                            put_path(one, *c.path);
+                            candidates.append(one);
+                        }
+                        py::dict report;
+                        report["elapsed_s"] = p.elapsed_s;
+                        report["lower_bounds"] = p.lower_bounds;
+                        report["candidates"] = candidates;
+                        const py::object go_on = progress(report);  // None: go on
+                        return go_on.is_none() || py::cast<bool>(go_on);
+                    } catch (...) {
+                        raised = std::current_exception();
+                        return false;
+                    }
+                };
+            }
             least_effort::JourneyResult r;
             limits.probes = probe_states.data();
             limits.probe_count = probes;
@@ -334,6 +367,10 @@ PYBIND11_MODULE(least_effort_native, m) {
                 py::gil_scoped_release release;
                 least_effort::Graph graph;
                 r = least_effort::journey(grid, params, goal, list, limits, net, graph, judge_edge);
+                if (raised) {
+                    py::gil_scoped_acquire acquire;
+                    std::rethrow_exception(raised);
+                }
                 for (std::size_t k = 0; k < comparisons; ++k)
                     if (r.comparisons[k].status == least_effort::Status::kOptimal) {
                         if (strategy != "reverse_dijkstra") continue;
@@ -360,6 +397,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 one["cost"] = c.cost;
                 one["coverage_cost"] = c.coverage_cost;
                 one["seed"] = c.seed;
+                one["lower_bound"] = c.lower_bound;
                 one["elevation_gap"] = c.elevation_gap;
                 one["grid_edge"] = c.grid_edge;
                 one["edge_join"] = c.edge_join;
@@ -416,7 +454,8 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
         py::arg("probe_states").noconvert() = empty<std::int64_t>(),
         py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation",
-        py::arg("kept") = nullptr, py::arg("context") = "", py::arg("directions") = 8);
+        py::arg("kept") = nullptr, py::arg("context") = "", py::arg("directions") = 8,
+        py::arg("progress") = py::none(), py::arg("progress_interval_s") = 0.25);
 
     m.def(
         "drive",

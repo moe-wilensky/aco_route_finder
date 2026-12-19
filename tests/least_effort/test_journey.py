@@ -584,3 +584,134 @@ def test_the_replay_judges_the_destinations_approach_walks_against_the_exclusion
     lip = shapely.union(case.exclusions.region, shapely.box(450, -103, 454, -97))
     refused = validation.replay_journey(*args, **at, exclusions=lip)
     assert not refused.feasible and "runs inside an exclusion" in refused.reason
+
+
+# --- Live routes (completion plan B1) ---
+
+def _replays(case, name, one):
+    """The journey replays (validation.replay_journey) to its own effort."""
+    prepared = snapped(case)
+    replay = validation.replay_journey(case.grid, prepared.network, prepared.vehicle, params(),
+                                       DriveParams.from_drive(case.drive), engine.POLICY[name], one.stats["states"],
+                                       one.stats.get("drive_edges"), prepared.start, one.stats["stop"],
+                                       origin=case.origin, goal=prepared.goal, path=one.stats["origin_path"],
+                                       exclusions=case.exclusions.region if case.exclusions else None,
+                                       exit=one.stats["origin_exit"])
+    assert replay.feasible, replay.reason
+    assert replay.effort_min == pytest.approx(one.effort_min, rel=1e-9, abs=1e-12)
+    assert one.legs[0].coordinates[0] == pytest.approx(case.origin)
+    assert one.legs[-1].coordinates[-1] == pytest.approx(case.destination)
+
+
+def _journeys(result):
+    return {"primary": result} | result.comparisons
+
+
+def _unlimited_drives(monkeypatch):
+    """Drives run without the walking search's limits, so a limit falls in the walking search."""
+    original = engine.drive
+    monkeypatch.setattr(engine, "drive", lambda vehicle, p, start, policy="primary", search=None, target=None:
+                        original(vehicle, p, start, policy, Search(), target))
+
+
+@pytest.mark.parametrize("name", ["competing", "gap_by_stop", "walk_wins", "park_outside", "parking_documented",
+                                  "riverbank_no_access"])
+def test_a_limit_keeps_the_best_journey_found_and_a_lower_bound_on_the_optimum(name, monkeypatch):
+    native()
+    _unlimited_drives(monkeypatch)
+    case = JOURNEY_FIXTURES[name]()
+    optimum = {n: j.effort_min for n, j in _journeys(run(case)).items() if j.stats["search_status"] == "optimal"}
+    total = run(case).stats["expanded"]
+    best, lower, candidates = {}, {}, 0
+    for limit in range(1, total + 1):
+        journeys = _journeys(run(case, search=Search(max_expansions=limit)))
+        for n, one in journeys.items():
+            if one.stats["search_status"] == "optimal":
+                assert one.effort_min == pytest.approx(optimum[n], rel=1e-12)
+                continue
+            if one.stats["search_status"].startswith("exhausted"):  # nothing reaches the goal: decided before the limit
+                assert n not in optimum and not one.legs
+                continue
+            assert one.status == "limit" and one.stats["limit"] == "expansions"
+            bound = one.stats["lower_bound_min"]
+            assert bound is not None and bound <= optimum.get(n, math.inf) * (1 + 1e-12)
+            assert bound >= lower.get(n, 0.)  # the bound only rises
+            lower[n] = bound
+            if limit == 1:  # before any candidate
+                assert one.legs == [] and to_json(one)["effort_min"] is None
+            if not one.legs:
+                assert n not in best  # a candidate, once found, is kept
+                continue
+            candidates += 1
+            assert one.effort_min >= optimum[n] * (1 - 1e-12) and one.effort_min <= best.get(n, math.inf) * (1 + 1e-12)
+            best[n] = one.effort_min
+            assert one.effort_min >= bound * (1 - 1e-12)
+            assert any("before proving this journey" in w for w in one.warnings)
+            assert to_json(one)["effort_min"] == one.effort_min
+            _replays(case, n, one)
+    if name in ("competing", "gap_by_stop", "park_outside", "parking_documented"):
+        assert candidates  # a stop's journey is found before it is proven
+
+
+def test_a_drive_stopped_early_keeps_the_walk_over_the_stops_it_reached(monkeypatch):
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    full = _journeys(run(case))
+    original = engine.drive
+    monkeypatch.setattr(engine, "drive", lambda vehicle, p, start, policy="primary", search=None, target=None:
+                        original(vehicle, p, start, policy, Search(max_expansions=4), target))
+    journeys = _journeys(run(case))
+    assert journeys["walk_only"].status == full["walk_only"].status
+    for n in ("primary", "conservative"):
+        one = journeys[n]
+        assert one.status == "limit" and one.stats["limit_phase"] == "drive"
+        assert one.stats["lower_bound_min"] is None and one.legs
+        assert one.effort_min >= full[n].effort_min * (1 - 1e-12)
+        assert any("the drive stopped early" in w for w in one.warnings)
+        _replays(case, n, one)
+
+
+@pytest.mark.parametrize("name", ["competing", "parking_documented", "walk_wins"])
+def test_progress_reports_each_better_journey_until_it_is_proven(name, monkeypatch):
+    native()
+    case = JOURNEY_FIXTURES[name]()
+    updates = []
+    result = run(case, progress=updates.append, progress_interval_s=0)
+    final = _journeys(result)
+    for n, one in _journeys(run(case)).items():  # watching does not change the answer
+        assert (final[n].status, final[n].effort_min, final[n].stats["states"]) == (one.status, one.effort_min, one.stats["states"])
+    seen = {}
+    for update in updates:
+        for n, one in update["journeys"].items():
+            bound = update["lower_bounds"][n]
+            assert one.stats["lower_bound_min"] == bound <= final[n].effort_min * (1 + 1e-12)
+            assert one.effort_min >= final[n].effort_min * (1 - 1e-12)
+            last = seen.get(n, (math.inf,))[0]  # only improvements are reported, and the proof once
+            assert one.effort_min < last or (one.status == "optimal" and one.effort_min == last)
+            assert one.status in ("limit", "optimal") and one.coverage == {} and one.warnings == []
+            seen[n] = (one.effort_min, one.status)
+            _replays(case, n, one)
+    for n, (effort, status) in seen.items():  # the last report of a journey is its proof
+        if status == "optimal":
+            assert effort == pytest.approx(final[n].effort_min, rel=1e-12)
+    assert seen  # at least one journey was reported before the search ended
+
+
+def test_cancelling_or_a_failing_progress_call_stops_the_search():
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    for one in _journeys(run(case, cancelled=lambda: True)).values():
+        assert one.status == "limit" and one.stats["limit"] == "cancelled" and one.legs == []
+
+    def fail(update):
+        raise KeyError("from progress")
+    with pytest.raises(KeyError, match="from progress"):
+        run(case, progress=fail, progress_interval_s=0)
+    calls = []  # stopping after the first candidate keeps it
+    first = _journeys(run(case, progress=calls.append, progress_interval_s=0,
+                          cancelled=lambda: any(u["journeys"] for u in calls)))
+    found = [one for one in first.values() if one.legs]
+    assert found and all(one.stats["limit"] == "cancelled" or one.status != "limit" for one in first.values())
+    for n, one in first.items():
+        if one.legs:
+            _replays(case, n, one)
