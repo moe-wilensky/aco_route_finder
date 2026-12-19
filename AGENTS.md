@@ -131,6 +131,7 @@ Only the first seven rows enter the geometric mean.
 - Run from the project root (`config.ini`, `benchmarks/cases.json` are cwd-relative).
 - First Numba use compiles for a few seconds (cached in `__pycache__` afterwards).
 - Offline (or with `TRAIL_PLANNER_OFFLINE`), uncached water layers are absent and routes may cross lakes; the result warns about this.
+- Offline least-effort journeys need the water layers (lakes, rivers, streams) cached for every buffer a case can grow to (5, 10 and 20 km from an `auto` cap of 5 km): a first round without them leaves cells UNKNOWN (`incomplete_coverage`), a grown round without them stops growth and keeps the round before (`stopped`). Fetch them with `aco_router.geodata.load_layers(replace(benchmark.existing_settings(base, case), buffer_m=B), fetch=True, names=least_effort.geodata.WATER)`. Cached for all ten gate cases at their first round and for remote-wilderness, remote-drive-walk and dense-logging-roads up to 20 km (completion plan A4); 30km-north-west's 10 and 20 km are not.
 - Automatic acquisition downloads every LiDAR tile intersecting the search bounds (nearest the route first), even when a coarser class is chosen; the first run in a new area can take minutes.
 - Valley endpoints often fall inside lake/river polygons or are cut off by rivers; check warnings for a blocked start/end cell.
 - The WFS paging needs `sortBy=OBJECTID` (the recreation layer errors without it).
