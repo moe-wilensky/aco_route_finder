@@ -348,6 +348,13 @@ def test_least_effort_mode(least_effort_server, page, tmp_path):
     page.click('#le_exclude')
     expect(page.locator('#le_exclusions')).to_contain_text('1 excluded area')
     assert page.evaluate('area') is None and len(page.evaluate('lePayload().least_effort.area.exclusions')) == 1
+    # a blank search limit leaves the settings file's (the engine refuses 0), and the server accepts it
+    minutes = page.input_value('#le_minutes')
+    page.fill('#le_minutes', '')
+    assert page.evaluate('lePayload().least_effort.search') == {}
+    from least_effort import service
+    service.settings_of(page.evaluate('lePayload()'))
+    page.fill('#le_minutes', minutes)
     expect(page.locator('.le-exclusion')).to_have_count(1)
     page.click('#leSearch')
     _finished(page)

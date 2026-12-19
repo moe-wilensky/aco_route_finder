@@ -1,4 +1,5 @@
 """Local-only HTTP interface; CPU searches run in a separate process."""
+import configparser
 from contextlib import asynccontextmanager
 import json
 import multiprocessing
@@ -276,7 +277,7 @@ def create_app(defaults=None):
         job = {k:payload.get(k) for k in ("settings","least_effort","options") if payload.get(k) is not None}
         try:
             existing,_,_ = service.settings_of(job)
-        except (ValueError,TypeError,AttributeError) as exc:
+        except (ValueError,TypeError,AttributeError,configparser.Error) as exc:
             raise HTTPException(422,str(exc)) from exc
         return existing,job
 

@@ -67,7 +67,8 @@ function lePayload() {
   const overrides = {
     effort: {profile: $('le_profile').value},
     drive: {enabled: $('le_drive').checked, vehicle: $('le_vehicle').value},
-    search: {time_limit_s: $('le_minutes').value ? Number($('le_minutes').value) * 60 : 0},
+    // blank: the settings file's limit (the engine has no time-unlimited search)
+    search: $('le_minutes').value ? {time_limit_s: Number($('le_minutes').value) * 60} : {},
     area: {exclusions: LE.exclusions}
   };
   return {kind: 'least_effort', settings: settings(), least_effort: overrides,
@@ -425,7 +426,8 @@ async function leCompare() {
       const row = document.createElement('tr');
       row.dataset.source = line.source;
       row.append(text('th', LE.names[line.name] || (line.name === 'trail_alignment' ? 'Trail alignment' : line.name)),
-        text('td', leMin(line.effort_min)), text('td', leKm(w.length_m)), text('td', w.ascent_m != null ? Math.round(w.ascent_m) + ' m' : '–'),
+        // a line over a limit is scored on its feasible pieces only: its effort is at least this
+        text('td', (w.feasible === false ? '≥ ' : '') + leMin(line.effort_min)), text('td', leKm(w.length_m)), text('td', w.ascent_m != null ? Math.round(w.ascent_m) + ' m' : '–'),
         text('td', problems), text('td', line.trail_cost_m != null ? line.trail_cost_m.toFixed(0) : ''));
       table.append(row);
       if (line.source !== 'least_effort') for (const coordinates of line.geometry) L.polyline(coordinates.map(([lon, lat]) => [lat, lon]), {

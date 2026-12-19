@@ -38,6 +38,14 @@ def test_describe_reports_the_engine_its_defaults_and_that_it_is_uncalibrated(mo
     assert hidden["available"] is False and "not installed" in hidden["reason"]
 
 
+def test_a_least_effort_ini_that_does_not_parse_hides_the_mode_with_the_reason(tmp_path):
+    for name, text in (("nohead.ini", "time_limit_s = 60\n[search]\n"),
+                       ("duplicate.ini", "[search]\ntime_limit_s = 60\ntime_limit_s = 90\n")):
+        (tmp_path / name).write_text(text)
+        out = service.describe(str(tmp_path / name))
+        assert out["available"] is False and out["defaults"] is None and out["reason"].startswith("least_effort.ini:")
+
+
 def test_a_payload_overrides_the_defaults_by_section_and_unknown_options_are_refused(tmp_path):
     area = local_area(tmp_path)
     existing, effort, options = service.settings_of(_payload(area, resolution_m=20))

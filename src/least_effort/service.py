@@ -4,6 +4,7 @@
 Imports nothing heavy at module level: aco_router.web asks `describe()` whether the native engine is installed
 (without it the mode is hidden and the rest of the app works) and imports the engine only inside `run`.
 """
+import configparser
 import importlib.util
 import json
 import math
@@ -44,7 +45,7 @@ def describe(config=None):
            "profiles": sorted(HIKING_PROFILES), "vehicles": sorted(VEHICLES)}
     try:
         out["defaults"] = defaults(config).to_dict()
-    except (OSError, ValueError) as exc:  # a broken least_effort.ini hides the mode, with the reason
+    except (OSError, ValueError, configparser.Error) as exc:  # a broken least_effort.ini hides the mode, with the reason
         out |= {"available": False, "reason": f"least_effort.ini: {exc}", "defaults": None}
     return out
 
