@@ -23,6 +23,9 @@ from .planner import find_routes, geojson, gpx
 LOG_LIMIT = 5_000_000
 # Job kinds besides searches and calibrations.
 VERIFY = "verify_coverage"
+# The least-effort journey (least_effort.service, completion plan C1): runs in one persistent worker process that
+# keeps the last search, so a job changing only the origin starts from it.
+LEAST_EFFORT = "least_effort"
 # Phase-log entries and stage routes kept per job for the live view.
 MAX_PHASES = 200
 MAX_STAGES = 200
@@ -41,7 +44,7 @@ def diagnostic(log_file, **record):
         pass
 
 
-def run_job(directory, payload, kind, log_file=None):
+def run_job(directory, payload, kind, log_file=None, memo=None):
     directory = Path(directory)
     started = time.time()
     def log(**record):
@@ -72,6 +75,13 @@ def run_job(directory, payload, kind, log_file=None):
         if 'settings' in result:
             atomic_json(directory/"settings.json",result['settings'])
     try:
+        if kind==LEAST_EFFORT:
+            from least_effort import service
+            result = service.run(directory,payload,cancelled=cancelled,progress=progress,memo=memo)
+            publish(result)
+            atomic_json(status_file,{"state":"finished","outcome":result.get("status"),"kind":kind,"phases":view["phases"],"stage_count":0})
+            log(event="finished",outcome=result.get("status"),warnings=result.get("warnings"),kept_reused=result.get("kept_reused"))
+            return
         settings = Settings.from_dict(payload)
         if kind==VERIFY:
             result = verify_coverage(settings,cancelled=cancelled,progress=progress)
@@ -92,19 +102,40 @@ def run_job(directory, payload, kind, log_file=None):
         log(event="failed",error=str(exc),traceback=traceback.format_exc())
 
 
+def serve_least_effort(jobs, log_file=None):
+    """The persistent least-effort worker: runs (directory, payload) jobs from the queue in turn, keeping the last
+    search between them (run_job's memo); None stops it."""
+    import queue
+    memo = {}
+    while True:
+        try:
+            job = jobs.get(timeout=5)
+        except queue.Empty:  # a server killed without stopping it leaves the worker nothing to serve
+            if not multiprocessing.parent_process().is_alive():
+                return
+            continue
+        if job is None:
+            return
+        run_job(*job, LEAST_EFFORT, log_file, memo)
+
+
 def create_app(defaults=None):
     defaults = defaults or Settings()
     root = Path(defaults.work_dir).resolve()/"jobs"
     root.mkdir(parents=True,exist_ok=True)
     log_file = Path(defaults.work_dir).resolve()/"logs"/"diagnostics.jsonl"
     processes = {}
+    worker = {}  # the persistent least-effort worker: process and job queue
     lock = threading.Lock()
     @asynccontextmanager
     async def lifespan(app):
         yield
         for job_id,process in processes.items():
+            if running(job_id,process): (root/job_id/"cancel").touch()
+        if worker:
+            worker["queue"].put(None)
+        for process in {id(p):p for p in processes.values()}.values():  # the worker once, though it ran many jobs
             if process.is_alive():
-                (root/job_id/"cancel").touch()
                 process.join(timeout=2)
                 if process.is_alive(): process.terminate(); process.join(timeout=2)
     app = FastAPI(title="Trail Planner",lifespan=lifespan)
@@ -163,7 +194,9 @@ def create_app(defaults=None):
 
     @app.get("/api/settings")
     def get_settings():
-        return {"defaults":defaults.to_dict(),"profiles":PROFILES,"profile_notice":"Provisional planning presets; not ability certifications."}
+        from least_effort import service
+        return {"defaults":defaults.to_dict(),"profiles":PROFILES,"profile_notice":"Provisional planning presets; not ability certifications.",
+                "least_effort":service.describe()}
 
     @app.post("/api/coverage")
     def coverage(payload:dict):
@@ -226,11 +259,35 @@ def create_app(defaults=None):
         remember_tiles(settings,tiles)
         return {"tiles":tiles}
 
+    def running(job_id,process):
+        """A job still running: its process is alive and its status says so (the least-effort worker outlives its jobs)."""
+        if not process.is_alive(): return False
+        try:
+            return json.loads((root/job_id/"status.json").read_text()).get("state")=="running"
+        except OSError:  # a job directory removed: its own process still runs, the worker does not run it
+            return process is not worker.get("process")
+        except ValueError:
+            return True
+
+    def least_effort_job(payload):
+        from least_effort import service
+        ok,reason = service.available()
+        if not ok: raise HTTPException(409,reason)
+        job = {k:payload.get(k) for k in ("settings","least_effort","options") if payload.get(k) is not None}
+        try:
+            existing,_,_ = service.settings_of(job)
+        except (ValueError,TypeError,AttributeError) as exc:
+            raise HTTPException(422,str(exc)) from exc
+        return existing,job
+
     @app.post("/api/jobs",status_code=202)
     def create_job(payload:dict):
         kind = payload.get("kind","search")
-        if kind not in ("search",VERIFY,*(f"calibrate_{k}" for k in KINDS)): raise HTTPException(422,"Unknown job kind")
-        settings = settings_for(payload.get("settings",{}))
+        if kind not in ("search",VERIFY,LEAST_EFFORT,*(f"calibrate_{k}" for k in KINDS)): raise HTTPException(422,"Unknown job kind")
+        if kind==LEAST_EFFORT:
+            settings,job = least_effort_job(payload)
+        else:
+            settings = settings_for(payload.get("settings",{}))
         if kind.startswith("calibrate_"):
             try:
                 variants(settings,kind.removeprefix("calibrate_"))
@@ -238,15 +295,24 @@ def create_app(defaults=None):
                 raise HTTPException(422,str(exc)) from exc
         diagnostic(log_file,source="server",event="job_settings",kind=kind,settings=settings.to_dict())
         with lock:
-            if any(p.is_alive() for p in processes.values()):
+            if any(running(j,p) for j,p in processes.items()):
                 raise HTTPException(409,"Another job is active. Cancel it or wait for completion.")
             job_id = str(uuid.uuid4())
             directory = root/job_id
             directory.mkdir()
             atomic_json(directory/"settings.json",settings.to_dict())
             atomic_json(directory/"status.json",{"state":"running","kind":kind,"progress":{"phase":"starting"}})
-            process = multiprocessing.get_context("spawn").Process(target=run_job,args=(str(directory),settings.to_dict(),kind,str(log_file)))
-            process.start()
+            if kind==LEAST_EFFORT:
+                if not worker or not worker["process"].is_alive():
+                    context = multiprocessing.get_context("spawn")
+                    worker["queue"] = context.Queue()
+                    worker["process"] = context.Process(target=serve_least_effort,args=(worker["queue"],str(log_file)),daemon=True)
+                    worker["process"].start()
+                worker["queue"].put((str(directory),job))
+                process = worker["process"]
+            else:
+                process = multiprocessing.get_context("spawn").Process(target=run_job,args=(str(directory),settings.to_dict(),kind,str(log_file)))
+                process.start()
             processes[job_id] = process
         diagnostic(log_file,source="server",event="job_started",job=job_id,kind=kind)
         return {"id":job_id}
@@ -283,6 +349,12 @@ def create_app(defaults=None):
         if not path.exists(): raise HTTPException(409,"No result yet")
         result = json.loads(path.read_text())
         if format=="json": return FileResponse(path,media_type="application/json",filename=prefix+"trail-result.json")
+        if result.get("kind")==LEAST_EFFORT:  # written beside the result by least_effort.service
+            files = {"geojson":("journey.geojson","application/geo+json"),"gpx":("journey.gpx","application/gpx+xml")}
+            if format not in files: raise HTTPException(404,"Unknown export format")
+            name,media = files[format]
+            if not (directory/name).exists(): raise HTTPException(409,"No journey available")
+            return FileResponse(directory/name,media_type=media,filename=prefix+name)
         if not any(r.get("validated") for r in result.get("routes",[])): raise HTTPException(409,"No validated route available")
         if format=="geojson": return Response(json.dumps(geojson(result)),media_type="application/geo+json",headers={"Content-Disposition":f"attachment; filename={prefix}routes.geojson"})
         if format=="gpx": return Response(gpx(result),media_type="application/gpx+xml",headers={"Content-Disposition":f"attachment; filename={prefix}routes.gpx"})

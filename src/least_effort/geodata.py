@@ -647,7 +647,8 @@ def _indexed_tiles(root, keys):
 def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_settings=None, fetch=True,
             session=None, origin_road_id=None, progress=lambda text: None, *, rebuild=False,
             _guidance="elevation", observe=None, directions=8, terrain=None, repeat_origins=(), vegetation=None,
-            live=None, cancelled=None, live_interval_s=0.25, accessibility=False, shorter_drive=True):
+            live=None, cancelled=None, live_interval_s=0.25, accessibility=False, shorter_drive=True,
+            kept_searches=None):
     """The least-effort journey from settings' start to its end (aco_router Settings: the endpoints, the area
     (buffer, bounds or search_polygon), work_dir) with least-effort `effort` Settings, on a grid at resolution_m
     (no_lidar_resolution_m when the first grid holds no LiDAR; every round keeps the first round's spacing),
@@ -688,6 +689,11 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
     ended the reported round's primary gets its shorter-drive alternative (engine.shorter_drive_alternative) on
     that search, with its own [search] time_limit_s and outside the rounds' budget and times (context
     `shorter_drive_s`); skipped when cancelled. accessibility: the primary's accessibility field (engine.journey).
+    kept_searches (completion plan C1, the app's persistent worker): a dict holding the last round's KeptSearch by
+    what its labels depend on (the grid, the pedestrian network, the destination, the strategy and the effort
+    settings but [drive], [time] and [search]); a round with the same key starts from it (a journey changing
+    only its origin, on a fixed area or the same grid), and the dict then holds the latest round's alone (context
+    `kept_reused`: the reported round started from a held search).
 
     live (completion plan B1): live(update) receives engine.journey's progress updates, each with the round they
     belong to (`round`, `buffer_m`, `road_margin_m`, `grid` {crs, shape, cell_m}), at most every live_interval_s.
@@ -833,12 +839,35 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
         search = replace_settings(effort.search, time_limit_s=effort.search.time_limit_s - spent)
         if kept is not None:  # one kept search at a time: a discarded grown round leaves the alternative a fresh one
             kept["held"] = None
-        held = engine.native().KeptSearch() if alternative else None  # the shorter-drive alternative starts from it
-        result = engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
-                                ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
-                                join_m=effort.network.endpoint_join_m, exclusions=exclusions, _guidance=_guidance,
-                                progress=tagged, cancelled=cancelled, progress_interval_s=live_interval_s,
-                                time_settings=effort.time, accessibility=accessibility, kept=held)
+        memo_key = None
+        if kept_searches is not None:
+            memo_key = repr((info["cache_key"], ped_info["cache_key"], tuple(map(float, destination)),
+                             effort.search.strategy, _guidance, grid.directions,
+                             json.dumps({k: v for k, v in effort.to_dict().items() if k not in ("drive", "time", "search")},
+                                        sort_keys=True, default=str)))
+        held = kept_searches.get(memo_key) if memo_key is not None else None
+        reused = held is not None
+        if kept_searches is not None and not reused:
+            kept_searches.clear()  # one kept search at a time: free the last one before this search allocates
+        if held is None and (alternative or kept_searches is not None):
+            held = engine.native().KeptSearch()  # the shorter-drive alternative and the next job start from it
+        call = lambda held: engine.journey(grid, params, ped, vehicle, origin, destination, search, effort.drive,
+                                           ped_info, vehicle_info, info["fixed_area"], origin_road_id, grid_info=info,
+                                           join_m=effort.network.endpoint_join_m, exclusions=exclusions,
+                                           _guidance=_guidance, progress=tagged, cancelled=cancelled,
+                                           progress_interval_s=live_interval_s, time_settings=effort.time,
+                                           accessibility=accessibility, kept=held)
+        try:
+            result = call(held)
+        except ValueError as exc:  # a held search the engine finds made for another problem: start afresh
+            if not reused or "kept search" not in str(exc):
+                raise
+            kept_searches.pop(memo_key, None)  # only reused searches come from the memo
+            held, reused = engine.native().KeptSearch(), False
+            result = call(held)
+        if kept_searches is not None:
+            kept_searches.clear()
+            kept_searches[memo_key] = held
         spent += time.monotonic() - searched
         journeys = {"primary": result} | result.comparisons
         flags = {name: {"grid_edge": j.coverage["grid_edge"], "road_edge": j.coverage["road_edge"],
@@ -866,7 +895,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
             break
         kept = {"result": result, "round": rounds[-1], "grid": grid, "info": info, "ped": ped, "ped_info": ped_info,
                 "vehicle": vehicle, "vehicle_info": vehicle_info, "origin": origin, "destination": destination,
-                "layer_settings": water, "exclusions": exclusions, "held": held}
+                "layer_settings": water, "exclusions": exclusions, "held": held, "reused": reused}
         if halted:
             stopped = "the search was cancelled"
             break
@@ -907,7 +936,7 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                "network_info": kept["ped_info"], "vehicle": kept["vehicle"], "vehicle_info": kept["vehicle_info"],
                "origin": kept["origin"], "destination": kept["destination"], "origin_road_id": origin_road_id,
                "layer_settings": kept["layer_settings"], "exclusions": kept["exclusions"], "rounds": rounds,
-               "stopped": stopped, "shorter_drive_s": alternative_s}
+               "stopped": stopped, "shorter_drive_s": alternative_s, "kept_reused": kept["reused"]}
     return result, context
 
 

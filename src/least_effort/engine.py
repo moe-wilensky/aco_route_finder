@@ -612,12 +612,14 @@ def shorter_drive_alternative(primary, weight, run, drive_settings):
     """The shorter-drive alternative (B3): the journey again (`run(settings)`, on the primary's KeptSearch) with
     `weight` effort minutes added per driving minute on every surface; its journey is reported at its true
     effort (the added term taken off its drive legs; the weighted search's lower bound, trace and parking ranking
-    are dropped). `minutes_saved` = the primary's driving minutes less the alternative's (all of them when it
+    are dropped: they bound the weighted effort, so `lower_bound_min` is None and a limit's warning gives no bound). `minutes_saved` = the primary's driving minutes less the alternative's (all of them when it
     walks: `walks`), `reduces_driving` when positive, `extra_effort_min` the effort it costs, `shared_km` the
     driven length both drive (the same road edges), `same_parking`."""
     out = {"weight": weight, "status": "not_applicable", "journey": None}
     drove = any(leg.kind == "drive" for leg in primary.legs)
-    if primary.status not in ("optimal", "incomplete_coverage") or not drove or "drive_edges" not in primary.stats:
+    if primary.status not in ("optimal", "incomplete_coverage"):
+        return out | {"reason": "the primary journey was not proven"}
+    if not drove or "drive_edges" not in primary.stats:
         return out | {"reason": "the primary journey does not drive"}
     weighted = dataclasses.replace(drive_settings, shorter_drive_weight=0., **{
         f"{s}_effort": getattr(drive_settings, f"{s}_effort") + weight for s in ROAD_SURFACES})
@@ -626,8 +628,11 @@ def shorter_drive_alternative(primary, weight, run, drive_settings):
         if leg.kind == "drive":
             leg.effort_min -= weight * leg.time_min
     alt.comparisons, alt.parking_options = {}, {}
-    alt.stats |= {"lower_bound_min": alt.effort_min if alt.stats["search_status"] == "optimal" and alt.legs
-                  else None, "trace": None, "weighted_by": weight}
+    alt.stats |= {"lower_bound_min": None, "trace": None, "weighted_by": weight}
+    if alt.status == "limit":  # the weighted search's warning bounds the weighted effort: say it without a number
+        alt.warnings = [w for w in alt.warnings if not w.startswith("The search stopped")] + [
+            f"The shorter-drive search stopped ({alt.stats.get('limit') or 'limit'}) before proving its answer: it is "
+            "the best found."]
     if alt.totals.get("effort"):
         alt.totals["effort"]["driving"] = sum(leg.effort_min for leg in alt.legs if leg.kind == "drive")
     out |= {"status": alt.status, "journey": alt}
@@ -853,8 +858,11 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
     seed_rows = [(state, access_, i) for i, k in enumerate(active) for state, access_, _, _ in plans[COMPARISONS[k]]]
     context = ""
     if kept is not None:
-        # Metadata outside the native views, including the unsnapped endpoint.
-        context = repr((grid.crs, destination, join_m, network is None, network_info, vehicle_info,
+        # Metadata outside the native views, including the unsnapped endpoint. The vehicle network only seeds the
+        # walking search, and a network info's cache hits and timings change between runs (C1: the app's worker
+        # keeps a search across jobs): neither is part of it.
+        stable = {k: v for k, v in (network_info or {}).items() if k != "cache_hit" and not k.endswith("_s")}
+        context = repr((grid.crs, destination, join_m, network is None, stable if network_info is not None else None,
                         net.source_ids, hashlib.sha256(net.edge_sources).hexdigest(),
                         exclusions.rings if exclusions else None))
     module = native()

@@ -503,6 +503,22 @@ def test_kept_search_refuses_changed_problem(strategy):
         run(case, **kw)
 
 
+def test_a_kept_search_serves_another_vehicle_network_and_cache_state():
+    # C1: the app's worker keeps a search across jobs; the vehicle network (another origin's road area) and a
+    # network info's cache hit or timings leave the walking labels as they were
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    kept = engine.native().KeptSearch()
+    first = run(case, kept=kept, network_info={"sources": {"dra": {"status": "available"}}, "complete": True, "cache_hit": False,
+                                               "load_s": 1.})
+    again = run(case, kept=kept, network_info={"sources": {"dra": {"status": "available"}}, "complete": True, "cache_hit": True,
+                                               "load_s": 2.},
+                vehicle_info={"sources": {"dra": {"status": "available"}}, "complete": True, "area": [0, 1, 2, 3]})
+    assert again.stats["expanded"] == 0 and again.effort_min == pytest.approx(first.effort_min, rel=1e-12)
+    with pytest.raises(ValueError, match="kept search"):  # a source's status does count
+        run(case, kept=kept, network_info={"sources": {"dra": {"status": "unavailable"}}, "complete": False})
+
+
 @pytest.mark.parametrize("strategy", ["reverse_dijkstra", "reverse_astar"])
 def test_kept_equal_cost_paths_preserve_unknown_coverage(strategy):
     native()
@@ -1011,9 +1027,32 @@ def test_the_shorter_drive_alternative_drives_less_on_the_same_search():
     assert alternative["same_parking"] is False and alt.comparisons == {} and alternative["walks"] is False
     # nothing of the weighted search's own figures is reported: they would bound the weighted effort, not this one
     assert alt.parking_options == {} and alt.stats["trace"] is None
-    assert alt.stats["lower_bound_min"] == pytest.approx(alt.effort_min) and alt.stats["weighted_by"] == weight
+    assert alt.stats["lower_bound_min"] is None and alt.stats["weighted_by"] == weight
     assert not [f for f in to_geojson(result)["features"]
                 if f["properties"].get("journey") == "shorter_drive" and f["properties"]["kind"] == "parking_option"]
+
+
+def test_a_shorter_drive_stopped_by_a_limit_claims_no_bound():
+    # the weighted search's lower bound bounds the weighted effort, not the true one the alternative reports
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    primary = run(case)
+    weight = case.drive.shorter_drive_weight
+    full = engine.shorter_drive_alternative(primary, weight, lambda ds: run(case, drive=ds), case.drive)
+    limited = []
+    for n in range(1, full["journey"].stats["expanded"], 7):
+        out = engine.shorter_drive_alternative(primary, weight, lambda ds: run(case, drive=ds,
+                                                                               search=Search(max_expansions=n)), case.drive)
+        if out["status"] == "limit" and out["journey"].legs:
+            limited.append(out)
+    assert limited
+    for out in limited:
+        alt = out["journey"]
+        assert alt.stats["lower_bound_min"] is None and alt.effort_min >= full["journey"].effort_min * (1 - 1e-12)
+        assert not [w for w in alt.warnings if "costs less" in w]
+        assert [w for w in alt.warnings if w.startswith("The shorter-drive search stopped")]
+    assert engine.shorter_drive_alternative(limited[0]["journey"], weight, None, case.drive)["reason"] == \
+        "the primary journey was not proven"
 
 
 def test_a_shorter_drive_that_walks_saves_every_driving_minute():
