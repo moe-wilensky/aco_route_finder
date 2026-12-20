@@ -15,7 +15,7 @@ Outcome: an opt-in "least effort" mode in the existing app whose routes are feas
 ### Your decisions (2026-12-17)
 1. **Water.** Assume drivable roads have a bridge, and flag crossings without clear evidence. On foot, streams of magnitude under 100 may be crossed without a documented bridge. The threshold is a setting, to be refined later.
 2. **Parking.** Unchanged: a roadside stop on a confirmed road counts as confirmed. The result will say what that rests on.
-3. **GPX.** Use `sample_routes/` for calibration, local only.
+3. **GPX.** Use `sample_routes/` for calibration. Local only at first; committed to the repository on 2026-12-20 at the user's request.
 4. **Order.** Correctness → live delivery → UI → terrain accuracy and calibration.
 
 Added while building A1 (same day):

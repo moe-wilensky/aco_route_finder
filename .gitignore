@@ -16,7 +16,6 @@ CLAUDE.md
 .vscode/
 .pytest_cache/
 .trail-planner/
-/sample_routes/
 *.egg-info/
 build/
 dist/
