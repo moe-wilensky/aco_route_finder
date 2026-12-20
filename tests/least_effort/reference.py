@@ -77,6 +77,8 @@ def _needs_elevation(grid, a, b):
     an end inside the grid without elevation."""
     if not (validation._inside(grid, a) and validation._inside(grid, b)) or any(grid.movement[c] in CLOSED for c in (a, b)):
         return False
+    if grid.step_closed(a, b):  # closed by the fine terrain, not by missing data
+        return False
     if grid.directions == 16 and grid.interior(a, b):
         cells = (a, b, *grid.interior(a, b))
         return all(grid.movement[c] not in CLOSED for c in cells) and any(validation._height(grid, c) is None for c in cells)

@@ -105,6 +105,22 @@ def test_result_status_is_checked():
     assert OPEN == 0 and BARRIER == 1
 
 
+def test_closed_steps_are_checked_and_saved(tmp_path):
+    z = np.zeros((2, 3), np.float32)
+    closed = np.array([[0, 1 << 4, 0], [0, 0, 1 << 7]])
+    g = TerrainGrid(z, np.zeros((2, 3), np.uint8), 10., 0., 0., "EPSG:32611", closed_steps=closed)
+    assert g.closed_steps.dtype == np.uint16
+    assert g.step_closed((0, 1), (0, 2)) and not g.step_closed((0, 2), (0, 1)) and g.step_closed((1, 2), (2, 3))
+    g.save(tmp_path / "grid.npz")
+    np.testing.assert_array_equal(TerrainGrid.load(tmp_path / "grid.npz").closed_steps, closed)
+    with pytest.raises(ValueError, match="shape"):
+        TerrainGrid(z, np.zeros((2, 3), np.uint8), 10., 0., 0., "EPSG:32611", closed_steps=np.zeros((3, 2)))
+    with pytest.raises(ValueError, match="bits"):  # a knight move's bit on an 8-direction grid
+        TerrainGrid(z, np.zeros((2, 3), np.uint8), 10., 0., 0., "EPSG:32611", closed_steps=np.full((2, 3), 1 << 8))
+    assert TerrainGrid(z, np.zeros((2, 3), np.uint8), 10., 0., 0., "EPSG:32611", 16,
+                       closed_steps=np.full((2, 3), 1 << 15)).step_closed((0, 0), (2, 1))
+
+
 def test_terrain_grid_saves_and_loads(tmp_path):
     z = np.array([[1., np.nan], [3., 4.]], np.float32)
     g = TerrainGrid(z, [[0, BARRIER], [UNKNOWN, 0]], 2.5, 1000., 2000., "EPSG:3005")

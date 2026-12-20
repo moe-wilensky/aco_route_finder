@@ -654,6 +654,51 @@ def _save_atomic(network, path):
             os.unlink(name)
 
 
+PASSABLE_VERSION = 3  # bump when least_effort.passable or the native builder changes what it closes
+
+
+def passable_steps(settings, grid, grid_info, params, window_m, rebuild=False, progress=None):
+    """(grid with closed_steps, info) for a grid from prepare_grid: least_effort.passable.closed_steps under the
+    grade limits of `params` (EffortParams) over `window_m`, from the cached LidarBC tiles the grid overlaps,
+    cached under <work_dir>/least-effort/passable/<key>/ (keyed by the grid, the window, the limits, the
+    directions, every tile's size and time, PASSABLE_VERSION). info: passable's plus cache_key, cache_hit."""
+    from aco_router import geodata
+
+    from . import passable
+    began = time.monotonic()
+    box = grid_box(grid)
+    every = passable.lidar_tiles(settings.work_dir)
+    tiles = [t for t, (w, s, e, n) in zip(every, passable._boxes(every, grid.crs))
+             if w < box[2] and e > box[0] and s < box[3] and n > box[1]]
+    key = geodata.cache_key([grid_info["cache_key"], float(window_m), params.max_uphill_grade, params.max_downhill_grade,
+                             grid.directions, passable.FINE_PER_CELL, [[str(p), stamp] for p, _, _, stamp in tiles],
+                             PASSABLE_VERSION])
+    root = Path(settings.work_dir) / "least-effort" / "passable" / key
+    hit = not rebuild and (root / "closed.npz").exists() and (root / "info.json").exists()
+    if hit:
+        try:
+            with np.load(root / "closed.npz") as data:
+                closed = data["closed"]
+            info = json.loads((root / "info.json").read_text())
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            hit = False
+    if not hit:
+        closed, info = passable.closed_steps(grid, params, window_m, tiles, progress=progress)
+        root.mkdir(parents=True, exist_ok=True)
+        import tempfile
+        fd, name = tempfile.mkstemp(dir=root, suffix=".npz")
+        os.close(fd)
+        try:
+            np.savez_compressed(name, closed=closed)
+            os.replace(name, root / "closed.npz")
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        info = info | {"cache_key": key}
+        geodata.atomic_json(root / "info.json", info)
+    return replace(grid, closed_steps=closed), info | {"cache_hit": hit, "load_s": time.monotonic() - began}
+
+
 def _fill_elevation(settings, session, progress):
     """The national 30 m DEM for settings' area where local data leave it without elevation (as
     aco_router.geodata.acquire_data fetches it; no LiDAR is downloaded here). A failed download leaves the gap,
@@ -816,6 +861,11 @@ def journey(settings, effort, resolution_m, no_lidar_resolution_m=None, layer_se
                                           rebuild=rebuild, tiles=tiles)
             if directions != 8:
                 grid = replace(grid, directions=directions)
+            if effort.effort.fine_grade_window_m and not terrain:  # D1: steps judged on LiDAR (not on reduced grids)
+                progress("judging steps on the fine terrain")
+                grid, fine = passable_steps(current, grid, info, params, effort.effort.fine_grade_window_m,
+                                            rebuild=rebuild, progress=progress)
+                info = info | {"fine_steps": fine}
             spacing = grid.cell_m
             origin, destination = to_grid_xy(grid, lonlat)
             exclusions = Exclusions.from_rings(effort.area.exclusions, grid.crs) if effort.area.exclusions else None

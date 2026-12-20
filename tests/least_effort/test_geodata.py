@@ -374,6 +374,41 @@ def _growing():
     return effort
 
 
+def test_a_journey_closes_the_steps_cached_lidar_does_not_allow(tmp_path):
+    # D1: with fine_grade_window_m (default 10 m) every round's grid gets closed_steps from the cached LidarBC tiles
+    # (a 6 m cliff in the north-east here); 0 turns it off
+    import json
+    from pathlib import Path
+
+    import rasterio
+    from fixtures import X0, Y0
+    from rasterio.transform import from_origin
+
+    from least_effort.settings import Settings as EffortSettings
+    pytest.importorskip("least_effort_native")
+    area = _journey_area(tmp_path)
+    downloads = Path(area.settings.work_dir) / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    rows, cols = np.mgrid[0:900, 0:1300]
+    z = np.where((cols - 200 >= 300) & (rows - 200 <= 100), 6., 0.).astype(np.float32)
+    with rasterio.open(downloads / "tile.tif", "w", driver="GTiff", width=1300, height=900, count=1, dtype="float32",
+                       crs="EPSG:32611", transform=from_origin(X0 - 200, Y0 + 200, 1, 1), nodata=-9999) as out:
+        out.write(z, 1)
+    (downloads / "tile.json").write_text(json.dumps({"product": "test tile"}))
+    effort = EffortSettings()
+    effort.area.max_buffer_m = 200.
+    effort.drive.road_margin_m = effort.drive.max_road_margin_m = 1000.
+    assert effort.effort.fine_grade_window_m == 10
+    _, context = geodata.journey(area.settings, effort, 10, fetch=False)
+    fine = context["grid_info"]["fine_steps"]
+    assert fine["tiles"] == 1 and fine["closed_steps"] > 0 and fine["window_m"] == 10
+    closed = context["grid"].closed_steps
+    assert int(np.unpackbits(closed.view(np.uint8)).sum()) == fine["closed_steps"]
+    effort.effort.fine_grade_window_m = 0.
+    _, off = geodata.journey(area.settings, effort, 10, fetch=False)
+    assert "fine_steps" not in off["grid_info"] and off["grid"].closed_steps is None
+
+
 def test_a_journey_grows_the_grid_and_the_road_area_up_to_their_caps(tmp_path):
     pytest.importorskip("least_effort_native")
     area = _journey_area(tmp_path)

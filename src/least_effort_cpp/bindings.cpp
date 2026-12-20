@@ -13,6 +13,7 @@
 #include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
+#include "least_effort/passable.hpp"
 #include "least_effort/routing.hpp"
 #include "least_effort/search.hpp"
 #include "least_effort/terrain.hpp"
@@ -109,6 +110,15 @@ void put_path(py::dict& out, const least_effort::Path& path) {
     out["length_m"] = path.length_m;
 }
 
+// closed_steps (one uint16 per cell, or empty: none) onto the grid view.
+void set_closed_steps(GridView& grid, const Array<std::uint16_t>& closed_steps) {
+    if (closed_steps.size() == 0) return;
+    if (closed_steps.ndim() != 2 || static_cast<std::size_t>(closed_steps.shape(0)) != grid.rows ||
+        static_cast<std::size_t>(closed_steps.shape(1)) != grid.cols)
+        throw std::invalid_argument("closed_steps must have the grid's shape");
+    grid.closed_steps = closed_steps.data();
+}
+
 std::size_t index(const GridView& grid, const Cell& cell) {
     if (!grid.inside(cell.first, cell.second)) throw std::invalid_argument("source or goal lies outside the grid");
     return grid.index(cell.first, cell.second);
@@ -183,8 +193,10 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Curve& surface_factors, const Array<double>& nodes, const Array<double>& node_z,
            const Array<std::int32_t>& edges, const Array<std::int8_t>& edge_surface,
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
-           const std::string& strategy, const std::string& guidance, int directions) {
+           const std::string& strategy, const std::string& guidance, int directions,
+           const Array<std::uint16_t>& closed_steps) {
             GridView grid = view(elevation, mask, cell_m);
+            set_closed_steps(grid, closed_steps);
             if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
                 throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
             grid.directions = directions;
@@ -236,7 +248,8 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("edges").noconvert() = empty<std::int32_t>(2), py::arg("edge_surface").noconvert() = empty<std::int8_t>(),
         py::arg("edge_flags").noconvert() = empty<std::uint8_t>(),
         py::arg("connectors").noconvert() = empty<std::int32_t>(3), py::arg("judge_edge") = true,
-        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation", py::arg("directions") = 8);
+        py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation", py::arg("directions") = 8,
+        py::arg("closed_steps").noconvert() = empty<std::uint16_t>());
 
     m.def(
         "journey",
@@ -250,8 +263,9 @@ PYBIND11_MODULE(least_effort_native, m) {
            const Array<std::uint8_t>& edge_flags, const Array<std::int32_t>& connectors, bool judge_edge,
            const Array<std::int64_t>& probe_states, const std::string& strategy, const std::string& guidance,
            KeptSearch* kept, const std::string& context, int directions, const py::object& progress,
-           double progress_interval_s, bool return_dist) {
+           double progress_interval_s, bool return_dist, const Array<std::uint16_t>& closed_steps) {
             GridView grid = view(elevation, mask, cell_m);
+            set_closed_steps(grid, closed_steps);
             if (directions != 8 && (directions != 16 || strategy != "reverse_dijkstra"))
                 throw std::invalid_argument("extended terrain requires 16 directions and reverse_dijkstra");
             grid.directions = directions;
@@ -340,6 +354,7 @@ PYBIND11_MODULE(least_effort_native, m) {
                 add(edge_surface);
                 add(edge_flags);
                 add(connectors);
+                add(closed_steps);
                 const auto key = hash.attr("hexdigest")().cast<std::string>();
                 if (kept->busy) throw std::invalid_argument("kept search already in use");
                 if (!kept->key.empty() && kept->key != key)
@@ -463,7 +478,50 @@ PYBIND11_MODULE(least_effort_native, m) {
         py::arg("probe_states").noconvert() = empty<std::int64_t>(),
         py::arg("strategy") = "reverse_dijkstra", py::arg("guidance") = "elevation",
         py::arg("kept") = nullptr, py::arg("context") = "", py::arg("directions") = 8,
-        py::arg("progress") = py::none(), py::arg("progress_interval_s") = 0.25, py::arg("return_dist") = false);
+        py::arg("progress") = py::none(), py::arg("progress_interval_s") = 0.25, py::arg("return_dist") = false,
+        py::arg("closed_steps").noconvert() = empty<std::uint16_t>());
+
+    m.def(
+        "passable_steps",
+        [](const Elevation& elevation, const MaskArray& mask, int directions, const Elevation& fine, long row0,
+           long col0, int k, double max_uphill_grade, double max_downhill_grade, double half_window, double spacing_m,
+           long r0, long r1, long c0, long c1, int threads) {
+            GridView grid = view(elevation, mask);
+            if (directions != 8 && directions != 16) throw std::invalid_argument("directions must be 8 or 16");
+            grid.directions = directions;
+            if (fine.ndim() != 2) throw std::invalid_argument("fine heights must be 2-D");
+            const least_effort::FineView view_fine{fine.data(), static_cast<std::size_t>(fine.shape(0)),
+                                                   static_cast<std::size_t>(fine.shape(1)), row0, col0, k};
+            const least_effort::PassableParams params{max_uphill_grade, max_downhill_grade, half_window, spacing_m};
+            least_effort::StepFlags flags;
+            {
+                py::gil_scoped_release release;  // the arrays stay referenced by the caller
+                flags = least_effort::passable_steps(grid, view_fine, params, r0, r1, c0, c1, threads);
+            }
+            const std::vector<py::ssize_t> shape{r1 - r0, c1 - c0};
+            Array<std::uint16_t> closed(shape), unknown(shape);
+            std::copy(flags.closed.begin(), flags.closed.end(), closed.mutable_data());
+            std::copy(flags.unknown.begin(), flags.unknown.end(), unknown.mutable_data());
+            py::dict out;
+            out["closed"] = closed;
+            out["unknown"] = unknown;
+            return out;
+        },
+        "Steps fine terrain does not allow (least_effort/passable.hpp), for cells [r0, r1) x [c0, c1).",
+        py::arg("elevation").noconvert(), py::arg("mask").noconvert(), py::arg("directions"), py::arg("fine").noconvert(),
+        py::arg("row0"), py::arg("col0"), py::arg("k"), py::arg("max_uphill_grade"), py::arg("max_downhill_grade"),
+        py::arg("half_window"), py::arg("spacing_m"), py::arg("r0"), py::arg("r1"), py::arg("c0"), py::arg("c1"),
+        py::arg("threads") = 1);
+
+    m.def(
+        "fine_grade",
+        [](const Elevation& fine, long i, long j, int e, double half_window, double spacing_m) {
+            if (fine.ndim() != 2 || e < 0 || e >= least_effort::kDirections) throw std::invalid_argument("bad arguments");
+            const least_effort::FineView view_fine{fine.data(), static_cast<std::size_t>(fine.shape(0)),
+                                                   static_cast<std::size_t>(fine.shape(1)), 0, 0, 2};
+            return least_effort::fine_grade(view_fine, {1.0, 1.0, half_window, spacing_m}, i, j, e);
+        },
+        py::arg("fine").noconvert(), py::arg("i"), py::arg("j"), py::arg("e"), py::arg("half_window"), py::arg("spacing_m"));
 
     m.def(
         "drive",

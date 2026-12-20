@@ -9,8 +9,10 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # Core library: no Python, no application settings, no cache paths.
-add_library(least_effort_core STATIC src/terrain.cpp src/effort.cpp src/network.cpp src/search.cpp src/routing.cpp src/drive.cpp)
+add_library(least_effort_core STATIC src/terrain.cpp src/effort.cpp src/network.cpp src/search.cpp src/routing.cpp src/drive.cpp src/passable.cpp)
 target_include_directories(least_effort_core PUBLIC include)
+find_package(Threads REQUIRED)
+target_link_libraries(least_effort_core PUBLIC Threads::Threads)
 target_compile_options(least_effort_core PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(least_effort_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

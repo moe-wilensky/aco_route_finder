@@ -27,6 +27,8 @@ def test_unknown_sections_and_keys_are_rejected():
     {"effort": {"cross_slope_curve": "0:1, nan:1.5, 50:2"}},
     {"effort": {"cross_slope_curve": "0:1, inf:2"}},
     {"effort": {"off_network_factor": 0.5}},
+    {"effort": {"fine_grade_window_m": 0.5}},  # 0 (off) or at least 1 m
+    {"effort": {"fine_grade_window_m": -10}},
     {"effort": {"good_road_factor": 0.99}},
     {"effort": {"abandoned_road_factor": "inf"}},
     {"network": {"grade_smoothing_m": -1}},

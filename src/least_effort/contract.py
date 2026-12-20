@@ -19,6 +19,10 @@ from .settings import (MAX_GRADE_PCT, POLICIES, ROAD_CLASSES, ROAD_SURFACES, SUR
                        Settings)
 
 OPEN, BARRIER, UNKNOWN, INACTIVE = 0, 1, 2, 3
+# Neighbour directions as (row, col) offsets in the native order (terrain.hpp kDr/kDc): eight ordinary, then eight
+# knight moves of a 16-direction grid; a direction is its index (TerrainGrid.closed_steps' bits).
+DIRECTIONS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1),
+              (-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1))
 # A journey's alternative answers (Result.alternatives, completion plan B3); exports tag its journey so.
 SHORTER_DRIVE = "shorter_drive"
 # optimal: proven graph optimum with adequate coverage; limit: stopped by time, expansions or memory;
@@ -74,6 +78,9 @@ class TerrainGrid:
     crs: str
     directions: int = 8
     movement_mask: np.ndarray | None = None
+    # Optional uint16 per cell: bit d closes the step from that cell in direction d (the native kDr/kDc order;
+    # steps fine terrain does not allow, completion plan D1, built by least_effort.passable). None: none.
+    closed_steps: np.ndarray | None = None
 
     @property
     def movement(self):
@@ -93,6 +100,13 @@ class TerrainGrid:
             self.movement_mask = movement
         if self.mask.shape != self.elevation.shape:
             raise ValueError(f"mask shape {self.mask.shape} differs from elevation {self.elevation.shape}")
+        if self.closed_steps is not None:
+            closed = np.asarray(self.closed_steps)
+            if closed.shape != self.mask.shape:
+                raise ValueError("closed_steps must have the grid's shape")
+            if closed.size and (closed.min() < 0 or closed.max() >= 1 << self.directions):
+                raise ValueError("closed_steps may only set bits of the grid's directions")
+            self.closed_steps = np.ascontiguousarray(closed, dtype=np.uint16)
         if not (np.isfinite(self.cell_m) and self.cell_m > 0):
             raise ValueError("cell_m must be positive")
         if not self.crs:
@@ -116,6 +130,12 @@ class TerrainGrid:
             return ((a[0], a[1] + dc//2), (b[0], a[1] + dc//2))
         return ()
 
+    def step_closed(self, a, b):
+        """Whether closed_steps closes the step from cell a to neighbouring cell b."""
+        if self.closed_steps is None:
+            return False
+        return bool(int(self.closed_steps[a]) >> DIRECTIONS.index((b[0] - a[0], b[1] - a[1])) & 1)
+
     def centre(self, row, col):
         return self.origin_x + (col + .5) * self.cell_m, self.origin_y - (row + .5) * self.cell_m
 
@@ -123,13 +143,15 @@ class TerrainGrid:
         """A prepared grid as .npz (the arrays plus cell_m, origin_x, origin_y and crs)."""
         np.savez_compressed(path, elevation=self.elevation, mask=self.mask, cell_m=self.cell_m,
                             **({"movement_mask": self.movement_mask} if self.movement_mask is not None else {}),
+                            **({"closed_steps": self.closed_steps} if self.closed_steps is not None else {}),
                             origin_x=self.origin_x, origin_y=self.origin_y, crs=self.crs, directions=self.directions)
 
     @classmethod
     def load(cls, path):
         with np.load(path, allow_pickle=False) as data:
             return cls(data["elevation"], data["mask"], float(data["cell_m"]), float(data["origin_x"]),
-                       float(data["origin_y"]), str(data["crs"]), int(data.get("directions", 8)), data.get("movement_mask"))
+                       float(data["origin_y"]), str(data["crs"]), int(data.get("directions", 8)), data.get("movement_mask"),
+                       data.get("closed_steps"))
 
 
 @dataclass

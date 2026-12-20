@@ -30,6 +30,7 @@ bool corner_barrier(const GridView& grid, long row, long col, int dir) {
 bool step_open(const GridView& grid, long row, long col, int dir) {
     const long r = row + kDr[dir], c = col + kDc[dir];
     if (!grid.standable(row, col) || !grid.standable(r, c)) return false;
+    if (grid.step_flagged(row, col, dir)) return false;
     if (dir < 8) return !corner_barrier(grid, row, col, dir);
     for (int i : {0, 1}) {
         const auto j = grid.interior(row, col, dir, i);
@@ -42,6 +43,7 @@ bool step_needs_elevation(const GridView& grid, long row, long col, int dir) {
     const long r = row + kDr[dir], c = col + kDc[dir];
     const auto usable = [&](long rr, long cc) { return grid.standable(rr, cc) || grid.lacks_elevation(rr, cc); };
     if (!usable(row, col) || !usable(r, c)) return false;
+    if (grid.step_flagged(row, col, dir)) return false;
     if (dir >= 8) {
         for (int i : {0, 1})
             if (grid.closed(grid.interior(row, col, dir, i))) return false;

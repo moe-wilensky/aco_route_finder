@@ -98,6 +98,9 @@ class Effort:
     # Effort factor by cross slope (%), "slope:factor" pairs from 0, linear between them, the last
     # factor beyond (calibration hypothesis).
     cross_slope_curve: tuple = ((0., 1.), (15., 1.), (30., 1.15), (50., 1.5), (70., 2.), (100., 3.))
+    # Steps judged on cached LiDAR (completion plan D1, least_effort.passable): a step no fine path makes with grade
+    # measured over this window (m) is closed (10 m: the user's decision, 2026-12-19). 0: off.
+    fine_grade_window_m: float = 10.
 
     def validate(self):
         if self.profile and self.profile not in HIKING_PROFILES:
@@ -107,6 +110,8 @@ class Effort:
         for name in ("max_uphill_grade_pct", "max_downhill_grade_pct"):
             if not 0 < getattr(self, name) <= MAX_GRADE_PCT:
                 raise ValueError(f"{name} must be in (0, {MAX_GRADE_PCT:g}] (the range of Minetti's fit)")
+        if not (self.fine_grade_window_m == 0 or 1 <= self.fine_grade_window_m < math.inf):
+            raise ValueError("fine_grade_window_m must be 0 (off) or at least 1")
         for name in ("off_network_factor",) + SURFACE_FACTORS:
             if not 1 <= getattr(self, name) < math.inf:
                 raise ValueError(f"{name} must be at least 1")

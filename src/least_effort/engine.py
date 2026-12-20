@@ -47,6 +47,11 @@ def checksum(grid: TerrainGrid):
     return dict(native().checksum(grid.elevation, grid.mask))
 
 
+def _closed_steps(grid):
+    """The grid's closed_steps for the native search (an empty array: none)."""
+    return grid.closed_steps if grid.closed_steps is not None else np.zeros(0, np.uint16)
+
+
 def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search | None = None,
          network: Network | None = None, network_info: dict | None = None, fixed_area: bool = False, *, grid_info: dict | None = None,
          _guidance="elevation", time_settings=None):
@@ -80,7 +85,7 @@ def walk(grid: TerrainGrid, params: EffortParams, source, goal, search: Search |
                         int(search.memory_limit_mb * 2**20), grid.origin_x, grid.origin_y,
                         params.surface_factors if network is not None else np.zeros(0),  # none: terrain's bound
                         net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
-                        not fixed_area, search.strategy, _guidance, grid.directions)
+                        not fixed_area, search.strategy, _guidance, grid.directions, _closed_steps(grid))
     n, cols = grid.elevation.size, grid.shape[1]
     states = [(int(s) // cols, int(s) % cols) if s < n else int(s) - n for s in out["states"]]
     stats = {"reopened": out["reopened"], "searches": [out["search"]],
@@ -883,7 +888,8 @@ def journey(grid: TerrainGrid, params: EffortParams, network: Network | None, ve
                            net.nodes, net.node_z, net.edges, net.edge_surface, net.edge_flags, net.connectors,
                            not fixed_area, probes, search.strategy, _guidance, kept, context, grid.directions,
                            progress=report if progress is not None or cancelled is not None else None,
-                           progress_interval_s=progress_interval_s, return_dist=accessibility)
+                           progress_interval_s=progress_interval_s, return_dist=accessibility,
+                           closed_steps=_closed_steps(grid))
     out.setdefault("frontier", None)
     out.setdefault("drained", False)
     stop_dist = dict(zip(stop_states, out["probe_dist"][edge_probes:].tolist())) if reverse else {}

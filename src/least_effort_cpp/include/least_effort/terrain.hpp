@@ -27,6 +27,9 @@ struct GridView {
     double origin_x = 0.0;
     double origin_y = 0.0;
     int directions = kDirections;
+    // Optional, one uint16 per cell: bit d closes the step from that cell in direction d (steps fine terrain does
+    // not allow, completion plan D1; least_effort.contract.TerrainGrid.closed_steps). Null: none.
+    const std::uint16_t* closed_steps = nullptr;
 
     // A knight move crosses two intermediate cells in this order.
     std::size_t interior(long r, long c, int dir, int i) const {
@@ -48,14 +51,18 @@ struct GridView {
     bool standable(long row, long col) const;
     // A cell a path could stand on if it had elevation: inside, not closed, elevation missing.
     bool lacks_elevation(long row, long col) const;
+    // Whether closed_steps closes the step from (row, col) in direction dir.
+    bool step_flagged(long row, long col, int dir) const {
+        return closed_steps && (closed_steps[index(row, col)] >> dir & 1u);
+    }
 };
 
 // Whether the step from (row, col) in direction dir is allowed by the grid alone (grade aside):
-// both cells standable and, on a diagonal, neither orthogonal corner cell a barrier.
+// both cells standable, on a diagonal neither orthogonal corner cell a barrier, and closed_steps does not close it.
 bool step_open(const GridView& grid, long row, long col, int dir);
 
 // Whether that step is closed only by missing elevation: neither end closed, no barrier corner on a
-// diagonal, and at least one end inside the grid without elevation. Data that were not loaded, not terrain.
+// diagonal, not closed by closed_steps, and at least one end inside the grid without elevation. Data that were not loaded, not terrain.
 bool step_needs_elevation(const GridView& grid, long row, long col, int dir);
 
 struct Checksum {

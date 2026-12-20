@@ -12,6 +12,7 @@
 #include "least_effort/drive.hpp"
 #include "least_effort/effort.hpp"
 #include "least_effort/network.hpp"
+#include "least_effort/passable.hpp"
 #include "least_effort/routing.hpp"
 #include "least_effort/search.hpp"
 #include "least_effort/terrain.hpp"
@@ -700,6 +701,57 @@ void test_journey() {
           "returning false cancels the search");
 }
 
+// Fine terrain (D1): a 5 x 5 grid of 10 m cells over a 1 m lattice (51 x 51 nodes, node (i, j) at x = j, y = -i);
+// the steps judged are the east step from cell (2, 1) to (2, 2) and its reverse, across a band at column 20.
+struct Fine {
+    std::vector<float> z = std::vector<float>(51 * 51, 0.f);
+    float& at(long i, long j) { return z[static_cast<std::size_t>(i * 51 + j)]; }
+    FineView view() const { return {z.data(), 51, 51, 0, 0, 10}; }
+};
+
+std::uint16_t flags_of(const Fine& fine, long r, long c, double up, double down, bool unknown = false) {
+    const Grid grid(5, 5);
+    const auto out = passable_steps(grid.view(), fine.view(), {up, down, 5.0, 1.0}, r, r + 1, c, c + 1, 2);
+    return unknown ? out.unknown[0] : out.closed[0];
+}
+
+void test_passable() {
+    constexpr int kWest = 3;
+    Fine cliff;  // 5 m sharp step at column 20: 50 % over any 10 m window across it
+    for (long i = 0; i < 51; ++i)
+        for (long j = 20; j < 51; ++j) cliff.at(i, j) = 5.f;
+    check(std::abs(fine_grade(cliff.view(), {1, 1, 5.0, 1.0}, 25, 19, kEast) - 0.5) < 1e-12, "window grade over a cliff");
+    check(flags_of(cliff, 2, 1, .45, .45) >> kEast & 1u, "a 5 m cliff closes the step up it");
+    check(flags_of(cliff, 2, 2, .45, .45) >> kWest & 1u, "and the step down it");
+    check(!(flags_of(cliff, 2, 1, .45, .45) >> 1 & 1u), "a step along the foot of the cliff stays open");
+    check(!(flags_of(cliff, 2, 1, .55, .55) >> kEast & 1u), "open where the limits allow 50 %");
+    Fine low = cliff;  // 4 m: 40 % up, under 45 % down but over 30 % up
+    for (auto& v : low.z) v = v > 0 ? 4.f : 0.f;
+    check(flags_of(low, 2, 1, .30, .45) >> kEast & 1u, "directed: uphill over its limit is closed");
+    check(!(flags_of(low, 2, 2, .30, .45) >> kWest & 1u), "directed: downhill within its limit is open");
+    Fine ramp = cliff;  // a 3 m wide ramp through the cliff, 5 m over 16 m (31 %)
+    for (long i = 24; i <= 26; ++i)
+        for (long j = 12; j <= 28; ++j) ramp.at(i, j) = static_cast<float>(5.0 * (j - 12) / 16.0);
+    check(!(flags_of(ramp, 2, 1, .45, .45) >> kEast & 1u), "a narrow ramp keeps the step open");
+    Fine gap = cliff;  // heights missing along the cliff: not judged, left open
+    for (long i = 0; i < 51; ++i) gap.at(i, 20) = std::numeric_limits<float>::quiet_NaN();
+    check(!(flags_of(gap, 2, 1, .45, .45) >> kEast & 1u) && (flags_of(gap, 2, 1, .45, .45, true) >> kEast & 1u),
+          "missing fine heights leave the step unknown, not closed");
+    // The flag closes the step in the search's cost; the reverse step keeps its cost.
+    Grid flat(3, 3);
+    std::vector<std::uint16_t> closed(9, 0);
+    closed[flat.at(1, 1)] = 1u << kEast;
+    GridView view = flat.view();
+    view.closed_steps = closed.data();
+    const auto p = defaults();
+    check(std::isinf(step_effort(view, p, 1, 1, kEast)), "a flagged step is closed");
+    check(std::isfinite(step_effort(view, p, 1, 2, kWest)), "its reverse is not");
+    flat.z[flat.at(1, 2)] = std::numeric_limits<float>::quiet_NaN();  // the step's end lacks elevation
+    check(!step_needs_elevation(view, 1, 1, kEast), "a flagged step is no elevation gap");
+    view.closed_steps = nullptr;
+    check(step_needs_elevation(view, 1, 1, kEast), "unflagged, the same step is one");
+}
+
 int main() {
     test_checksum();
     test_step_effort();
@@ -709,6 +761,7 @@ int main() {
     test_coverage();
     test_drive();
     test_journey();
+    test_passable();
     if (failures) return EXIT_FAILURE;
     std::puts("ok");
     return EXIT_SUCCESS;

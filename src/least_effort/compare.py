@@ -12,7 +12,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 MAX_GPX_BYTES = 20_000_000
-WALK_KMH = 12.  # a GPX stretch faster than this is not on foot (the plan's assumption until D4 settles it)
+WALK_KMH = 12.  # a GPX stretch faster than this is not on foot (the user's decision, 2026-12-19)
 LINE_KEYS = ("feasible", "effort_min", "length_m", "horizontal_m", "ascent_m", "descent_m", "infeasible_pieces",
              "infeasible_m", "outside_pieces", "outside_m", "barrier_samples", "unknown_samples")
 

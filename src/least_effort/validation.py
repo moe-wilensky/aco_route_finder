@@ -193,6 +193,8 @@ def _cell_step(grid, a, b, params):
     """The step between neighbouring cells a -> b as a movement record (see _movement), or why it is infeasible."""
     if blocked := _blocked(grid, b):
         return f"cell {b}: {blocked}"
+    if grid.step_closed(a, b):
+        return f"step {a} -> {b}: no path on the fine terrain within the grade limits"
     if grid.directions == 16 and grid.interior(a, b):
         return _long_step(grid, a, b, params)
     diagonal = a[0] != b[0] and a[1] != b[1]

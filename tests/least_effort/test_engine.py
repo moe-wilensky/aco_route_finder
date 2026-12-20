@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import reference
-from fixtures import CELL, COVERAGE_FIXTURES, EXHAUSTED_FIXTURES, FIXTURES, NETWORK_FIXTURES, RIDGE_ROWS, enclosed_goal
+from fixtures import CELL, COVERAGE_FIXTURES, Case, EXHAUSTED_FIXTURES, FIXTURES, NETWORK_FIXTURES, RIDGE_ROWS, enclosed_goal
 from least_effort import __main__ as cli
 from least_effort import effort, engine, results, validation
 from least_effort.contract import BARRIER, BRIDGE, UNKNOWN, EffortParams, Network, TerrainGrid
@@ -90,6 +90,30 @@ def _check_coverage(case, params, result):
     reasons = sum(flags.values()) + bool(unknown)
     assert result.status == ("incomplete_coverage" if reasons else "optimal") and len(result.warnings) == reasons
     return flags
+
+
+def test_closed_steps_turn_the_walk_one_way_only():
+    # D1: steps fine terrain does not allow are closed in the search, in J0 and in the replay, in their own
+    # direction: east-going steps out of column 9 in rows 4-16 closed, so the walk east goes round them and the
+    # walk west keeps the straight line.
+    pytest.importorskip("least_effort_native")
+    from least_effort.contract import DIRECTIONS
+    case, params = FIXTURES["flat"](), defaults()
+    plain = engine.walk(case.grid, params, case.source, case.goal)
+    closed = np.zeros(case.grid.shape, np.uint16)
+    closed[4:17, 9] = sum(1 << DIRECTIONS.index(d) for d in ((-1, 1), (0, 1), (1, 1)))
+    flagged = TerrainGrid(case.grid.elevation, case.grid.mask, case.grid.cell_m, 0., 0., case.grid.crs, closed_steps=closed)
+    east = engine.walk(flagged, params, case.source, case.goal)
+    j0_cost, _ = reference.walk(flagged, params, case.source, case.goal)
+    assert east.stats["search_status"] == "optimal" and east.effort_min == pytest.approx(j0_cost, rel=1e-9)
+    assert east.effort_min > plain.effort_min * 1.05
+    cells = east.stats["cells"]
+    assert not any(flagged.step_closed(a, b) for a, b in zip(cells, cells[1:]))
+    assert validation.replay(flagged, cells, params).effort_min == pytest.approx(east.effort_min, rel=1e-9)
+    assert not validation.replay(flagged, plain.stats["cells"], params).feasible  # the straight line uses a closed step
+    _check_coverage(Case(flagged, case.source, case.goal, True), params, east)
+    west = engine.walk(flagged, params, case.goal, case.source)
+    assert west.effort_min == pytest.approx(engine.walk(case.grid, params, case.goal, case.source).effort_min, rel=1e-12)
 
 
 @pytest.mark.parametrize("name", FIXTURES)

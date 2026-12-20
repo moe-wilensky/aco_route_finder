@@ -519,6 +519,32 @@ def test_a_kept_search_serves_another_vehicle_network_and_cache_state():
         run(case, kept=kept, network_info={"sources": {"dra": {"status": "unavailable"}}, "complete": False})
 
 
+def _closed_at_random(case, share, seed):
+    """The case on its grid with `share` of the directed steps closed (closed_steps, completion plan D1)."""
+    rng = np.random.default_rng(seed)
+    closed = sum((rng.random(case.grid.shape) < share).astype(np.uint16) << d for d in range(case.grid.directions))
+    # what the case is about (its expected roads) need not survive random closures; parity must
+    return replace(case, grid=replace(case.grid, closed_steps=closed.astype(np.uint16)), expect={})
+
+
+@pytest.mark.parametrize("name", ["competing", "walk_wins", "parallel_roads"])
+def test_journeys_on_closed_steps_equal_j0_and_replay(name):
+    # D1: steps closed by the fine terrain bind the native search, J0 and every replay alike
+    native()
+    case = _closed_at_random(JOURNEY_FIXTURES[name](), .15, len(name))
+    assert int(np.count_nonzero(case.grid.closed_steps)) > 0
+    check_journey(case)
+
+
+def test_a_kept_search_requires_the_same_closed_steps():
+    native()
+    case = JOURNEY_FIXTURES["competing"]()
+    kept = engine.native().KeptSearch()
+    run(case, kept=kept)
+    with pytest.raises(ValueError, match="kept search"):
+        run(_closed_at_random(case, .05, 1), kept=kept)
+
+
 @pytest.mark.parametrize("strategy", ["reverse_dijkstra", "reverse_astar"])
 def test_kept_equal_cost_paths_preserve_unknown_coverage(strategy):
     native()
